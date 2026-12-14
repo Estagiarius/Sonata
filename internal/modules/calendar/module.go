@@ -1,0 +1,1062 @@
+package calendar
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+	"unicode"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"tui-workspace/internal/contracts"
+	"tui-workspace/internal/ui"
+)
+
+var (
+	_ contracts.WorkspaceModule     = (*Module)(nil)
+	_ contracts.SubTabsProvider     = (*Module)(nil)
+	_ contracts.InputCaptureChecker = (*Module)(nil)
+)
+
+type viewMode int
+
+const (
+	modeDaily viewMode = iota
+	modeWeekly
+	modeMonthly
+)
+
+type modalState int
+
+const (
+	modalNone modalState = iota
+	modalNewEvent
+	modalImportICS
+)
+
+const (
+	fieldTitle = iota
+	fieldContext
+	fieldStart
+	fieldDuration
+	fieldCount
+)
+
+// Config configures the Calendar module dependencies and behavior thresholds.
+type Config struct {
+	Styles            *ui.Styles
+	Bus               contracts.EventBus
+	Calendar          contracts.CalendarStore
+	Links             contracts.LinkGraph
+	ICSExportDir      string
+	DailyLimitHours   float64
+	TransitionMinutes int
+}
+
+// Module implements the Calendar WorkspaceModule (Alt+2).
+type Module struct {
+	styles            *ui.Styles
+	bus               contracts.EventBus
+	calendar          contracts.CalendarStore
+	links             contracts.LinkGraph
+	icsExportDir      string
+	dailyLimitHours   float64
+	transitionMinutes int
+
+	mode             viewMode
+	modal            modalState
+	selectedDate     time.Time
+	events           []contracts.CalendarEvent
+	dailyCursor      int
+	dailyScroll      int
+	dayEventCursor   int
+	preferFirstEvent bool
+	selectEventID    int64
+	nextLocalID      int64
+
+	linksByEventID   map[int64][]contracts.SearchItem
+	completedLessons map[int64]bool
+
+	form        newEventForm
+	importInput textInput
+	importErr   string
+
+	lastExportPath   string
+	statusMsg        string
+	errMsg           string
+	transitionBanner string
+
+	width  int
+	height int
+
+	reloadPending atomic.Bool
+}
+
+type newEventForm struct {
+	field    int
+	title    textInput
+	ctxIdx   int
+	start    textInput
+	duration textInput
+	errText  string
+}
+
+type eventsLoadedMsg struct {
+	events []contracts.CalendarEvent
+	err    error
+}
+
+type eventCreatedMsg struct {
+	event        contracts.CalendarEvent
+	isTransition bool
+	persisted    bool
+}
+
+type eventDeletedMsg struct {
+	id        int64
+	persisted bool
+}
+
+type linksLoadedMsg struct {
+	eventID int64
+	items   []contracts.SearchItem
+	err     error
+}
+
+type icsExportedMsg struct {
+	path  string
+	count int
+}
+
+type icsImportedMsg struct {
+	path     string
+	events   []contracts.CalendarEvent
+	imported int
+	updated  int
+}
+
+type lessonCompletedMsg struct {
+	eventID int64
+	title   string
+}
+
+type calendarErrMsg struct {
+	err error
+}
+
+// New constructs a new Calendar module instance from cfg.
+func New(cfg Config) *Module {
+	styles := cfg.Styles
+	if styles == nil {
+		styles = ui.NewStyles(nil)
+	}
+	exportDir := strings.TrimSpace(cfg.ICSExportDir)
+	if exportDir == "" {
+		exportDir = os.TempDir()
+	}
+	dailyLimit := cfg.DailyLimitHours
+	if dailyLimit <= 0 {
+		dailyLimit = 8.0
+	}
+	transMins := cfg.TransitionMinutes
+	if transMins <= 0 {
+		transMins = 15
+	}
+
+	m := &Module{
+		styles:            styles,
+		bus:               cfg.Bus,
+		calendar:          cfg.Calendar,
+		links:             cfg.Links,
+		icsExportDir:      exportDir,
+		dailyLimitHours:   dailyLimit,
+		transitionMinutes: transMins,
+		mode:              modeDaily,
+		selectedDate:      normalizeDate(time.Now()),
+		preferFirstEvent:  true,
+		linksByEventID:    make(map[int64][]contracts.SearchItem),
+		completedLessons:  make(map[int64]bool),
+		width:             100,
+		height:            28,
+	}
+
+	if m.bus != nil {
+		m.bus.Subscribe(contracts.EvtTaskScheduled, func(ev contracts.DomainEvent) {
+			m.reloadPending.Store(true)
+		})
+	}
+
+	return m
+}
+
+// ID returns contracts.ModCalendar.
+func (m *Module) ID() contracts.ModuleID {
+	return contracts.ModCalendar
+}
+
+// Title returns the module header title.
+func (m *Module) Title() string {
+	return "CALENDARIO"
+}
+
+// ContextColorToken returns the semantic context token for the module.
+func (m *Module) ContextColorToken() string {
+	return "ctx_doc"
+}
+
+// SubTabsHeader returns the RNF-02 compliant mode indicator for the top header bar.
+func (m *Module) SubTabsHeader() string {
+	switch m.mode {
+	case modeWeekly:
+		return "[d]Diario [s]Semanal* [m]Mensal"
+	case modeMonthly:
+		return "[d]Diario [s]Semanal [m]Mensal*"
+	default:
+		return "[d]Diario* [s]Semanal [m]Mensal"
+	}
+}
+
+// IsCapturingText reports whether a modal text input is currently active.
+func (m *Module) IsCapturingText() bool {
+	return m.modal != modalNone
+}
+
+// Init implements contracts.WorkspaceModule.
+func (m *Module) Init() tea.Cmd {
+	return m.loadEventsCmd()
+}
+
+// OnFocus implements contracts.WorkspaceModule.
+func (m *Module) OnFocus() tea.Cmd {
+	m.reloadPending.Store(false)
+	return m.loadEventsCmd()
+}
+
+// OnBlur implements contracts.WorkspaceModule.
+func (m *Module) OnBlur() tea.Cmd {
+	return nil
+}
+
+// ContextualHints returns 4-5 primary shortcuts for the dynamic footer.
+func (m *Module) ContextualHints() []contracts.KeyHint {
+	switch m.modal {
+	case modalNewEvent:
+		return []contracts.KeyHint{
+			{Key: "Tab", Desc: "Campo"},
+			{Key: "Space", Desc: "Contexto"},
+			{Key: "Enter", Desc: "Salvar"},
+			{Key: "Esc", Desc: "Cancelar"},
+		}
+	case modalImportICS:
+		return []contracts.KeyHint{
+			{Key: "Enter", Desc: "Importar"},
+			{Key: "Esc", Desc: "Cancelar"},
+		}
+	default:
+		return []contracts.KeyHint{
+			{Key: "h/j/k/l", Desc: "Nav"},
+			{Key: "d/s/m", Desc: "Modo"},
+			{Key: "n", Desc: "Novo"},
+			{Key: "t", Desc: "Transicao"},
+			{Key: "e/i/x", Desc: "ICS/Aula"},
+		}
+	}
+}
+
+// Update implements contracts.WorkspaceModule.
+func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
+	var cmds []tea.Cmd
+
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		if msg.Width > 0 {
+			m.width = msg.Width
+		}
+		if msg.Height > 0 {
+			m.height = msg.Height
+		}
+
+	case contracts.DomainEvent:
+		if msg.Topic == contracts.EvtTaskScheduled {
+			m.reloadPending.Store(false)
+			cmds = append(cmds, m.loadEventsCmd())
+		}
+
+	case eventsLoadedMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+		} else {
+			m.errMsg = ""
+			m.events = msg.events
+			m.syncSelectionAfterLoad(&cmds)
+		}
+
+	case eventCreatedMsg:
+		m.errMsg = ""
+		if !msg.persisted {
+			m.events = append(m.events, msg.event)
+		}
+		m.selectEventID = msg.event.ID
+		m.preferFirstEvent = false
+		if !msg.isTransition {
+			dayEvs := eventsForDay(m.selectedDate, m.events)
+			if diff, otherCtx := detectAdjacentContextDiff(msg.event, dayEvs, m.transitionMinutes); diff {
+				norm := normalizeContextCode(msg.event.Context, false)
+				m.transitionBanner = fmt.Sprintf("Contexto %s/%s: use [t] para margem %dm", norm, otherCtx, m.transitionMinutes)
+			} else {
+				m.transitionBanner = ""
+			}
+			m.statusMsg = "Evento criado: " + sanitizeRNF02(msg.event.Title)
+		}
+		if msg.persisted {
+			cmds = append(cmds, m.loadEventsCmd())
+		} else {
+			m.syncSelectionAfterLoad(&cmds)
+		}
+
+	case eventDeletedMsg:
+		m.errMsg = ""
+		if !msg.persisted {
+			filtered := m.events[:0]
+			for _, ev := range m.events {
+				if ev.ID != msg.id {
+					filtered = append(filtered, ev)
+				}
+			}
+			m.events = filtered
+		}
+		m.statusMsg = "Evento removido"
+		if msg.persisted {
+			cmds = append(cmds, m.loadEventsCmd())
+		} else {
+			m.syncSelectionAfterLoad(&cmds)
+		}
+
+	case linksLoadedMsg:
+		if msg.err == nil {
+			m.linksByEventID[msg.eventID] = msg.items
+		}
+
+	case icsExportedMsg:
+		m.errMsg = ""
+		m.lastExportPath = msg.path
+		m.statusMsg = fmt.Sprintf("Exportado (%d ev): %s", msg.count, msg.path)
+
+	case icsImportedMsg:
+		m.errMsg = ""
+		if m.calendar == nil && len(msg.events) > 0 {
+			for _, ev := range msg.events {
+				m.nextLocalID++
+				ev.ID = m.nextLocalID
+				m.events = append(m.events, ev)
+			}
+		}
+		m.statusMsg = fmt.Sprintf("Importado .ics: %d novo(s), %d atualizados", msg.imported, msg.updated)
+		if m.calendar != nil {
+			cmds = append(cmds, m.loadEventsCmd())
+		} else {
+			m.syncSelectionAfterLoad(&cmds)
+		}
+
+	case lessonCompletedMsg:
+		m.errMsg = ""
+		m.completedLessons[msg.eventID] = true
+		m.statusMsg = "Aula ministrada: " + sanitizeRNF02(msg.title)
+
+	case calendarErrMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+		}
+
+	case tea.KeyMsg:
+		if cmd := m.handleKey(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+
+	if m.reloadPending.Swap(false) {
+		cmds = append(cmds, m.loadEventsCmd())
+	}
+
+	if len(cmds) == 0 {
+		return m, nil
+	}
+	if len(cmds) == 1 {
+		return m, cmds[0]
+	}
+	return m, tea.Batch(cmds...)
+}
+
+// View implements contracts.WorkspaceModule.
+func (m *Module) View(width, height int) string {
+	if width <= 0 || height <= 0 {
+		return ""
+	}
+	base := m.renderBaseView(width, height)
+	switch m.modal {
+	case modalNewEvent:
+		return m.renderNewEventModal(base, width, height)
+	case modalImportICS:
+		return m.renderImportICSModal(base, width, height)
+	default:
+		return base
+	}
+}
+
+func (m *Module) handleKey(msg tea.KeyMsg) tea.Cmd {
+	switch m.modal {
+	case modalNewEvent:
+		return m.handleNewEventModalKey(msg)
+	case modalImportICS:
+		return m.handleImportModalKey(msg)
+	}
+
+	m.errMsg = ""
+
+	switch msg.String() {
+	case "d", "D":
+		m.mode = modeDaily
+		m.preferFirstEvent = true
+		return m.loadEventsCmd()
+	case "s", "S", "w", "W":
+		m.mode = modeWeekly
+		m.dayEventCursor = 0
+		return m.loadEventsCmd()
+	case "m", "M":
+		m.mode = modeMonthly
+		m.dayEventCursor = 0
+		return m.loadEventsCmd()
+
+	case "j", "down":
+		return m.moveVertical(1)
+	case "k", "up":
+		return m.moveVertical(-1)
+	case "h", "left":
+		return m.moveDay(-1)
+	case "l", "right":
+		return m.moveDay(1)
+	case "enter":
+		if m.mode != modeDaily {
+			m.mode = modeDaily
+			m.preferFirstEvent = true
+			return m.loadEventsCmd()
+		}
+
+	case "n":
+		m.openNewEventModal()
+		return nil
+
+	case "t":
+		return m.insertTransitionBuffer()
+
+	case "e":
+		return exportICSCmd(m.calendar, m.events, m.icsExportDir, m.selectedDate)
+
+	case "i":
+		m.openImportICSModal()
+		return nil
+
+	case "x":
+		return m.completeSelectedDOCLesson()
+
+	case "delete":
+		return m.deleteSelectedEvent()
+	}
+
+	return nil
+}
+
+func (m *Module) moveVertical(delta int) tea.Cmd {
+	switch m.mode {
+	case modeDaily:
+		rows := buildDailyRows(m.selectedDate, m.events, m.transitionMinutes)
+		if len(rows) == 0 {
+			return nil
+		}
+		m.preferFirstEvent = false
+		m.selectEventID = 0
+		m.dailyCursor += delta
+		if m.dailyCursor < 0 {
+			m.dailyCursor = 0
+		}
+		if m.dailyCursor >= len(rows) {
+			m.dailyCursor = len(rows) - 1
+		}
+		if !rows[m.dailyCursor].isSlot && m.links != nil {
+			ev := rows[m.dailyCursor].event
+			if _, ok := m.linksByEventID[ev.ID]; !ok {
+				return loadLinksCmd(m.links, ev.ID)
+			}
+		}
+		return nil
+
+	case modeWeekly:
+		evs := eventsForDay(m.selectedDate, m.events)
+		if len(evs) == 0 {
+			return nil
+		}
+		m.dayEventCursor += delta
+		if m.dayEventCursor < 0 {
+			m.dayEventCursor = 0
+		}
+		if m.dayEventCursor >= len(evs) {
+			m.dayEventCursor = len(evs) - 1
+		}
+		return nil
+
+	case modeMonthly:
+		return m.moveDay(delta * 7)
+	}
+	return nil
+}
+
+func (m *Module) moveDay(deltaDays int) tea.Cmd {
+	prevMonth := m.selectedDate.Month()
+	prevYear := m.selectedDate.Year()
+	m.selectedDate = m.selectedDate.AddDate(0, 0, deltaDays)
+	m.dailyCursor = 0
+	m.dailyScroll = 0
+	m.dayEventCursor = 0
+	m.selectEventID = 0
+	m.preferFirstEvent = true
+	m.transitionBanner = ""
+
+	if m.selectedDate.Month() != prevMonth || m.selectedDate.Year() != prevYear {
+		return m.loadEventsCmd()
+	}
+	var cmds []tea.Cmd
+	m.syncSelectionAfterLoad(&cmds)
+	if len(cmds) == 1 {
+		return cmds[0]
+	}
+	if len(cmds) > 1 {
+		return tea.Batch(cmds...)
+	}
+	return nil
+}
+
+func (m *Module) openNewEventModal() {
+	m.modal = modalNewEvent
+	m.form = newEventForm{
+		field:    fieldTitle,
+		ctxIdx:   0,
+		start:    newTextInput("09:00"),
+		duration: newTextInput("60"),
+	}
+
+	if m.mode == modeDaily {
+		rows := buildDailyRows(m.selectedDate, m.events, m.transitionMinutes)
+		idx := m.clampDailyCursor(rows)
+		if idx >= 0 && idx < len(rows) {
+			if rows[idx].isSlot {
+				m.form.start.SetValue(rows[idx].startTime.Format("15:04"))
+			} else if !rows[idx].event.EndTime.IsZero() {
+				m.form.start.SetValue(rows[idx].event.EndTime.Format("15:04"))
+			}
+		}
+	}
+}
+
+func (m *Module) handleNewEventModalKey(msg tea.KeyMsg) tea.Cmd {
+	switch msg.Type {
+	case tea.KeyEsc:
+		m.modal = modalNone
+		m.form.errText = ""
+		return nil
+
+	case tea.KeyTab, tea.KeyDown:
+		m.form.field = (m.form.field + 1) % fieldCount
+		return nil
+
+	case tea.KeyShiftTab, tea.KeyUp:
+		m.form.field = (m.form.field - 1 + fieldCount) % fieldCount
+		return nil
+
+	case tea.KeyEnter:
+		return m.submitNewEventForm()
+	}
+
+	switch m.form.field {
+	case fieldTitle:
+		m.form.title.Update(msg)
+	case fieldContext:
+		switch {
+		case msg.Type == tea.KeyRight || msg.Type == tea.KeySpace || msg.String() == " " || msg.String() == "l":
+			m.form.ctxIdx = (m.form.ctxIdx + 1) % len(validContexts)
+		case msg.Type == tea.KeyLeft || msg.String() == "h":
+			m.form.ctxIdx = (m.form.ctxIdx - 1 + len(validContexts)) % len(validContexts)
+		}
+	case fieldStart:
+		m.form.start.Update(msg)
+	case fieldDuration:
+		m.form.duration.Update(msg)
+	}
+	return nil
+}
+
+func (m *Module) submitNewEventForm() tea.Cmd {
+	title := strings.TrimSpace(m.form.title.Value())
+	if title == "" {
+		m.form.errText = "Titulo obrigatorio"
+		m.form.field = fieldTitle
+		return nil
+	}
+
+	hh, mm, err := parseHHMM(m.form.start.Value())
+	if err != nil {
+		m.form.errText = "Hora invalida (use HH:MM)"
+		m.form.field = fieldStart
+		return nil
+	}
+
+	durStr := strings.TrimSpace(m.form.duration.Value())
+	durMins, err := strconv.Atoi(durStr)
+	if err != nil || durMins <= 0 || durMins > 24*60 {
+		m.form.errText = "Duracao invalida (min > 0)"
+		m.form.field = fieldDuration
+		return nil
+	}
+
+	d := normalizeDate(m.selectedDate)
+	start := time.Date(d.Year(), d.Month(), d.Day(), hh, mm, 0, 0, d.Location())
+	end := start.Add(time.Duration(durMins) * time.Minute)
+	ctx := validContexts[m.form.ctxIdx%len(validContexts)]
+
+	ev := contracts.CalendarEvent{
+		Title:     title,
+		Context:   ctx,
+		StartTime: start,
+		EndTime:   end,
+	}
+
+	m.modal = modalNone
+	m.form.errText = ""
+	return m.createEventCmd(ev, false)
+}
+
+func (m *Module) openImportICSModal() {
+	m.modal = modalImportICS
+	m.importErr = ""
+	defaultPath := m.lastExportPath
+	if defaultPath == "" {
+		defaultPath = filepath.Join(m.icsExportDir, fmt.Sprintf("agenda-%s.ics", m.selectedDate.Format("2006-01")))
+	}
+	m.importInput = newTextInput(defaultPath)
+}
+
+func (m *Module) handleImportModalKey(msg tea.KeyMsg) tea.Cmd {
+	switch msg.Type {
+	case tea.KeyEsc:
+		m.modal = modalNone
+		m.importErr = ""
+		return nil
+	case tea.KeyEnter:
+		path := strings.TrimSpace(m.importInput.Value())
+		if path == "" {
+			m.importErr = "Informe o caminho do arquivo .ics"
+			return nil
+		}
+		m.modal = modalNone
+		m.importErr = ""
+		return importICSCmd(m.calendar, path)
+	default:
+		m.importInput.Update(msg)
+		return nil
+	}
+}
+
+func (m *Module) insertTransitionBuffer() tea.Cmd {
+	sel := m.selectedEvent()
+	if sel == nil {
+		m.statusMsg = "Selecione um evento para inserir transicao"
+		return nil
+	}
+	if sel.IsTransitionBuffer {
+		m.statusMsg = "Evento selecionado ja e margem de transicao"
+		return nil
+	}
+
+	dayEvs := eventsForDay(m.selectedDate, m.events)
+	for _, ev := range dayEvs {
+		if ev.IsTransitionBuffer && ev.StartTime.Equal(sel.EndTime) {
+			m.statusMsg = "Margem de transicao ja existe apos este evento"
+			m.transitionBanner = ""
+			return nil
+		}
+	}
+
+	dur := time.Duration(m.transitionMinutes) * time.Minute
+	trans := contracts.CalendarEvent{
+		Title:              "Margem de Transicao",
+		Context:            "---",
+		StartTime:          sel.EndTime,
+		EndTime:            sel.EndTime.Add(dur),
+		IsTransitionBuffer: true,
+	}
+	m.transitionBanner = ""
+	m.statusMsg = fmt.Sprintf("Margem de Transicao (%dm) inserida", m.transitionMinutes)
+	return m.createEventCmd(trans, true)
+}
+
+func (m *Module) completeSelectedDOCLesson() tea.Cmd {
+	sel := m.selectedEvent()
+	if sel == nil {
+		m.statusMsg = "Selecione um evento [DOC]"
+		return nil
+	}
+	if normalizeContextCode(sel.Context, sel.IsTransitionBuffer) != contracts.CtxDOC || sel.IsTransitionBuffer {
+		m.statusMsg = "Acao [x] disponivel apenas para eventos [DOC]"
+		return nil
+	}
+	evCopy := *sel
+	bus := m.bus
+	links := m.links
+
+	return func() tea.Msg {
+		var planID int64
+		var classID int64
+		if links != nil {
+			if items, err := links.GetLinks("event", strconv.FormatInt(evCopy.ID, 10)); err == nil {
+				for _, item := range items {
+					if strings.EqualFold(item.EntityType, "lesson") {
+						if parsed, ok := parseTrailingInt64(item.ID); ok {
+							planID = parsed
+							break
+						}
+					}
+				}
+			}
+		}
+
+		if bus != nil {
+			bus.Publish(contracts.DomainEvent{
+				Topic:     contracts.EvtLessonCompleted,
+				Source:    contracts.ModCalendar,
+				Timestamp: time.Now(),
+				Payload: contracts.LessonCompletedPayload{
+					PlanID:  planID,
+					ClassID: classID,
+					Date:    evCopy.StartTime,
+					Topic:   evCopy.Title,
+				},
+			})
+		}
+
+		return lessonCompletedMsg{
+			eventID: evCopy.ID,
+			title:   evCopy.Title,
+		}
+	}
+}
+
+func (m *Module) deleteSelectedEvent() tea.Cmd {
+	sel := m.selectedEvent()
+	if sel == nil {
+		return nil
+	}
+	id := sel.ID
+	store := m.calendar
+	return func() tea.Msg {
+		if store == nil {
+			return eventDeletedMsg{id: id, persisted: false}
+		}
+		if err := store.DeleteEvent(id); err != nil {
+			return calendarErrMsg{err: fmt.Errorf("remover evento: %w", err)}
+		}
+		return eventDeletedMsg{id: id, persisted: true}
+	}
+}
+
+func (m *Module) loadEventsCmd() tea.Cmd {
+	store := m.calendar
+	d := normalizeDate(m.selectedDate)
+	firstOfMonth := time.Date(d.Year(), d.Month(), 1, 0, 0, 0, 0, d.Location())
+	rangeStart := firstOfMonth.AddDate(0, 0, -7)
+	rangeEnd := firstOfMonth.AddDate(0, 1, 7)
+
+	return func() tea.Msg {
+		if store == nil {
+			return eventsLoadedMsg{events: nil}
+		}
+		events, err := store.ListEventsBetween(rangeStart, rangeEnd)
+		if err != nil {
+			return eventsLoadedMsg{err: fmt.Errorf("carregar agenda: %w", err)}
+		}
+		return eventsLoadedMsg{events: events}
+	}
+}
+
+func (m *Module) createEventCmd(ev contracts.CalendarEvent, isTransition bool) tea.Cmd {
+	store := m.calendar
+	if store == nil {
+		m.nextLocalID++
+		ev.ID = m.nextLocalID
+		return func() tea.Msg {
+			return eventCreatedMsg{
+				event:        ev,
+				isTransition: isTransition,
+				persisted:    false,
+			}
+		}
+	}
+
+	return func() tea.Msg {
+		created, err := store.CreateEvent(ev)
+		if err != nil {
+			return calendarErrMsg{err: fmt.Errorf("salvar evento: %w", err)}
+		}
+		return eventCreatedMsg{
+			event:        created,
+			isTransition: isTransition,
+			persisted:    true,
+		}
+	}
+}
+
+func loadLinksCmd(graph contracts.LinkGraph, eventID int64) tea.Cmd {
+	return func() tea.Msg {
+		if graph == nil {
+			return linksLoadedMsg{eventID: eventID}
+		}
+		items, err := graph.GetLinks("event", strconv.FormatInt(eventID, 10))
+		return linksLoadedMsg{
+			eventID: eventID,
+			items:   items,
+			err:     err,
+		}
+	}
+}
+
+func (m *Module) syncSelectionAfterLoad(cmds *[]tea.Cmd) {
+	rows := buildDailyRows(m.selectedDate, m.events, m.transitionMinutes)
+	if len(rows) == 0 {
+		m.dailyCursor = 0
+		return
+	}
+
+	if m.selectEventID != 0 {
+		for i, r := range rows {
+			if !r.isSlot && r.event.ID == m.selectEventID {
+				m.dailyCursor = i
+				m.selectEventID = 0
+				m.preferFirstEvent = false
+				if m.links != nil {
+					*cmds = append(*cmds, loadLinksCmd(m.links, r.event.ID))
+				}
+				return
+			}
+		}
+		m.selectEventID = 0
+	}
+
+	if m.preferFirstEvent {
+		found := false
+		for i, r := range rows {
+			if !r.isSlot {
+				m.dailyCursor = i
+				found = true
+				break
+			}
+		}
+		if !found {
+			m.dailyCursor = 0
+		}
+	}
+
+	m.dailyCursor = m.clampDailyCursor(rows)
+	if !rows[m.dailyCursor].isSlot && m.links != nil {
+		*cmds = append(*cmds, loadLinksCmd(m.links, rows[m.dailyCursor].event.ID))
+	}
+}
+
+func (m *Module) selectedEvent() *contracts.CalendarEvent {
+	if m.mode == modeDaily {
+		rows := buildDailyRows(m.selectedDate, m.events, m.transitionMinutes)
+		idx := m.clampDailyCursor(rows)
+		if idx >= 0 && idx < len(rows) && !rows[idx].isSlot {
+			ev := rows[idx].event
+			return &ev
+		}
+		return nil
+	}
+
+	evs := eventsForDay(m.selectedDate, m.events)
+	if len(evs) == 0 {
+		return nil
+	}
+	idx := m.clampDayEventCursor(evs)
+	ev := evs[idx]
+	return &ev
+}
+
+func (m *Module) clampDailyCursor(rows []timelineRow) int {
+	if len(rows) == 0 {
+		return 0
+	}
+	c := m.dailyCursor
+	if c < 0 {
+		c = 0
+	}
+	if c >= len(rows) {
+		c = len(rows) - 1
+	}
+	return c
+}
+
+func (m *Module) clampDayEventCursor(evs []contracts.CalendarEvent) int {
+	if len(evs) == 0 {
+		return 0
+	}
+	c := m.dayEventCursor
+	if c < 0 {
+		c = 0
+	}
+	if c >= len(evs) {
+		c = len(evs) - 1
+	}
+	return c
+}
+
+func parseHHMM(raw string) (int, int, error) {
+	s := strings.TrimSpace(raw)
+	parts := strings.Split(s, ":")
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("invalid HH:MM")
+	}
+	hh, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	mm, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err1 != nil || err2 != nil || hh < 0 || hh > 23 || mm < 0 || mm > 59 {
+		return 0, 0, fmt.Errorf("out of range")
+	}
+	return hh, mm, nil
+}
+
+func parseTrailingInt64(raw string) (int64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if idx := strings.LastIndexByte(s, ':'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+// textInput is an RNF-02 compliant single-line input buffer.
+type textInput struct {
+	runes []rune
+	pos   int
+}
+
+func newTextInput(initial string) textInput {
+	r := []rune(initial)
+	return textInput{runes: r, pos: len(r)}
+}
+
+func (ti *textInput) Value() string {
+	return string(ti.runes)
+}
+
+func (ti *textInput) SetValue(s string) {
+	ti.runes = []rune(s)
+	ti.pos = len(ti.runes)
+}
+
+func (ti *textInput) Update(msg tea.KeyMsg) {
+	switch msg.Type {
+	case tea.KeyLeft, tea.KeyCtrlB:
+		if ti.pos > 0 {
+			ti.pos--
+		}
+	case tea.KeyRight, tea.KeyCtrlF:
+		if ti.pos < len(ti.runes) {
+			ti.pos++
+		}
+	case tea.KeyHome, tea.KeyCtrlA:
+		ti.pos = 0
+	case tea.KeyEnd, tea.KeyCtrlE:
+		ti.pos = len(ti.runes)
+	case tea.KeyBackspace, tea.KeyCtrlH:
+		if ti.pos > 0 {
+			ti.runes = append(ti.runes[:ti.pos-1], ti.runes[ti.pos:]...)
+			ti.pos--
+		}
+	case tea.KeyDelete, tea.KeyCtrlD:
+		if ti.pos < len(ti.runes) {
+			ti.runes = append(ti.runes[:ti.pos], ti.runes[ti.pos+1:]...)
+		}
+	case tea.KeyCtrlU:
+		if ti.pos > 0 {
+			ti.runes = append([]rune{}, ti.runes[ti.pos:]...)
+			ti.pos = 0
+		}
+	case tea.KeyCtrlW:
+		if ti.pos > 0 {
+			i := ti.pos
+			for i > 0 && unicode.IsSpace(ti.runes[i-1]) {
+				i--
+			}
+			for i > 0 && !unicode.IsSpace(ti.runes[i-1]) {
+				i--
+			}
+			ti.runes = append(ti.runes[:i], ti.runes[ti.pos:]...)
+			ti.pos = i
+		}
+	case tea.KeySpace:
+		ti.insert([]rune{' '})
+	case tea.KeyRunes:
+		if len(msg.Runes) > 0 {
+			ti.insert(msg.Runes)
+		}
+	}
+}
+
+func (ti *textInput) insert(in []rune) {
+	var clean []rune
+	for _, r := range in {
+		if r == '\n' || r == '\r' || r == '\t' {
+			clean = append(clean, ' ')
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		clean = append(clean, r)
+	}
+	if len(clean) == 0 {
+		return
+	}
+	head := make([]rune, ti.pos)
+	copy(head, ti.runes[:ti.pos])
+	tail := make([]rune, len(ti.runes)-ti.pos)
+	copy(tail, ti.runes[ti.pos:])
+	ti.runes = append(append(head, clean...), tail...)
+	ti.pos += len(clean)
+}
+
+func (ti *textInput) ViewText(placeholder string, focused bool) string {
+	val := sanitizeRNF02(string(ti.runes))
+	if val == "" {
+		if focused {
+			return "| " + sanitizeRNF02(placeholder)
+		}
+		return sanitizeRNF02(placeholder)
+	}
+	if !focused {
+		return val
+	}
+	if ti.pos >= len(ti.runes) {
+		return val + "|"
+	}
+	left := sanitizeRNF02(string(ti.runes[:ti.pos]))
+	right := sanitizeRNF02(string(ti.runes[ti.pos:]))
+	return left + "|" + right
+}

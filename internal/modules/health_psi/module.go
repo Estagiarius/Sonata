@@ -1,0 +1,1527 @@
+package healthpsi
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"tui-workspace/internal/contracts"
+	"tui-workspace/internal/ui"
+	"tui-workspace/internal/ui/components"
+)
+
+var (
+	_ contracts.WorkspaceModule     = (*Module)(nil)
+	_ contracts.InputCaptureChecker = (*Module)(nil)
+)
+
+var patientStatuses = []string{"Ativo", "Pausa", "Alta"}
+
+type clinicalPaneFocus int
+
+const (
+	focusPatients clinicalPaneFocus = iota
+	focusEvolution
+)
+
+type clinicalMode int
+
+const (
+	clinicalModeBrowse clinicalMode = iota
+	clinicalModeNewPatient
+	clinicalModeEditEvolution
+)
+
+type healthField int
+
+const (
+	healthFieldSleepHours healthField = iota
+	healthFieldSleepQuality
+	healthFieldEnergyLevel
+	healthFieldMoodScore
+	healthFieldMedication
+	healthFieldNotes
+	healthFieldSave
+	healthFieldCount
+)
+
+// Config configures the Saúde & Psicologia module.
+// Strictly excludes SearchRegistry and AIService (RF-PSI-06).
+type Config struct {
+	Styles *ui.Styles
+	Bus    contracts.EventBus
+	Vault  contracts.ClinicalVault
+	Health contracts.PersonalHealthStore
+}
+
+// Module implements contracts.WorkspaceModule and contracts.InputCaptureChecker
+// for clinical records (isolated encrypted vault) and personal health tracking.
+type Module struct {
+	styles *ui.Styles
+	bus    contracts.EventBus
+	vault  contracts.ClinicalVault
+	health contracts.PersonalHealthStore
+	nowFn  func() time.Time
+
+	mu sync.Mutex
+
+	// Estado A: Vault unlock / lock state
+	passwordInput   secretInput
+	passwordFocused bool
+	unlocking       bool
+	unlockErr       string
+	lockedByEvent   bool
+
+	// Estado B: Clinical state (strictly wiped on lock or EvtVaultLocked)
+	patients           []contracts.Patient
+	selectedPatientIdx int
+	sessions           []contracts.ClinicalSession
+	selectedSessionIdx int
+	zenScrollOffset    int
+	paneFocus          clinicalPaneFocus
+	mode               clinicalMode
+	clinicalLoaded     bool
+	clinicalStatusMsg  string
+	clinicalErrMsg     string
+	editingSessionID   int64
+	patientCodeInput   lineBuffer
+	patientStatusIdx   int
+	evolutionEditor    markdownEditor
+
+	// Personal Health submodule (stored outside clinical vault in core.db)
+	personalView         bool
+	personalFromUnlocked bool
+	recentHealthLogs     []contracts.HealthPersonalLog
+	todayHealthLog       *contracts.HealthPersonalLog
+	healthLoaded         bool
+	healthFormDirty      bool
+	healthFocusField     healthField
+	sleepHoursInput      lineBuffer
+	sleepQuality         int
+	energyLevel          int
+	moodScore            int
+	medicationTaken      bool
+	healthNotesInput     lineBuffer
+	healthStatusMsg      string
+	healthErrMsg         string
+}
+
+type vaultUnlockResultMsg struct {
+	err          error
+	patients     []contracts.Patient
+	sessions     []contracts.ClinicalSession
+	recentHealth []contracts.HealthPersonalLog
+	todayHealth  *contracts.HealthPersonalLog
+}
+
+type clinicalDataLoadedMsg struct {
+	patients []contracts.Patient
+	sessions []contracts.ClinicalSession
+	err      error
+}
+
+type sessionsLoadedMsg struct {
+	patientID int64
+	sessions  []contracts.ClinicalSession
+	err       error
+}
+
+type patientCreatedMsg struct {
+	patient  contracts.Patient
+	patients []contracts.Patient
+	err      error
+}
+
+type sessionSavedMsg struct {
+	saved    contracts.ClinicalSession
+	sessions []contracts.ClinicalSession
+	isNew    bool
+	err      error
+}
+
+type healthLoadedMsg struct {
+	recent []contracts.HealthPersonalLog
+	today  *contracts.HealthPersonalLog
+	err    error
+}
+
+type healthSavedMsg struct {
+	saved  contracts.HealthPersonalLog
+	recent []contracts.HealthPersonalLog
+	err    error
+}
+
+// New constructs a new Saúde & Psicologia module instance.
+func New(cfg Config) *Module {
+	styles := cfg.Styles
+	if styles == nil {
+		styles = ui.NewStyles(nil)
+	}
+
+	m := &Module{
+		styles:       styles,
+		bus:          cfg.Bus,
+		vault:        cfg.Vault,
+		health:       cfg.Health,
+		nowFn:        time.Now,
+		sleepQuality: 3,
+		energyLevel:  3,
+		moodScore:    3,
+	}
+	m.sleepHoursInput.SetValue("7.0")
+
+	if m.bus != nil {
+		m.bus.Subscribe(contracts.EvtVaultLocked, func(ev contracts.DomainEvent) {
+			m.handleVaultLockedEvent()
+		})
+	}
+
+	return m
+}
+
+func (m *Module) ID() contracts.ModuleID {
+	return contracts.ModHealthPsi
+}
+
+func (m *Module) Title() string {
+	return "SAUDE & PSICOLOGIA"
+}
+
+func (m *Module) ContextColorToken() string {
+	return "ctx_psi"
+}
+
+func (m *Module) Init() tea.Cmd {
+	_, open := m.syncVaultState()
+	cmds := []tea.Cmd{m.loadPersonalHealthCmd()}
+	if open {
+		cmds = append(cmds, m.loadClinicalDataCmd())
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *Module) OnFocus() tea.Cmd {
+	_, open := m.syncVaultState()
+	cmds := []tea.Cmd{m.loadPersonalHealthCmd()}
+	if open {
+		cmds = append(cmds, m.loadClinicalDataCmd())
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *Module) OnBlur() tea.Cmd {
+	m.mu.Lock()
+	m.passwordInput.ZeroAndClear()
+	m.passwordFocused = false
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Module) IsCapturingText() bool {
+	_, open := m.syncVaultState()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.personalView {
+		return m.healthFocusField == healthFieldNotes || m.healthFocusField == healthFieldSleepHours
+	}
+	if !open {
+		return m.passwordFocused
+	}
+	return m.mode == clinicalModeNewPatient || m.mode == clinicalModeEditEvolution
+}
+
+func (m *Module) ContextualHints() []contracts.KeyHint {
+	status, open := m.syncVaultState()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.personalView {
+		return []contracts.KeyHint{
+			{Key: "Tab/Up/Down", Desc: "Campo"},
+			{Key: "Left/Right", Desc: "Ajustar"},
+			{Key: "Ctrl+S", Desc: "Salvar"},
+			{Key: "Esc", Desc: "Voltar"},
+		}
+	}
+
+	if !open {
+		if status == contracts.VaultDiskMissing {
+			return []contracts.KeyHint{
+				{Key: "s/h", Desc: "Minha Saude"},
+				{Key: "r", Desc: "Verificar Disco"},
+				{Key: "Alt+1..7", Desc: "Modulos"},
+				{Key: "?", Desc: "Ajuda"},
+			}
+		}
+		if m.passwordFocused {
+			return []contracts.KeyHint{
+				{Key: "Enter", Desc: "Destrancar"},
+				{Key: "Esc", Desc: "Cancelar"},
+				{Key: "Alt+1..7", Desc: "Modulos"},
+				{Key: "?", Desc: "Modo Atalhos (Esc)"},
+			}
+		}
+		return []contracts.KeyHint{
+			{Key: "Enter/i", Desc: "Digitar Senha"},
+			{Key: "s/h", Desc: "Minha Saude"},
+			{Key: "Alt+1..7", Desc: "Modulos"},
+			{Key: "?", Desc: "Ajuda"},
+		}
+	}
+
+	switch m.mode {
+	case clinicalModeNewPatient:
+		return []contracts.KeyHint{
+			{Key: "Enter", Desc: "Salvar Codigo"},
+			{Key: "Tab", Desc: "Status"},
+			{Key: "Esc", Desc: "Cancelar"},
+			{Key: "Ctrl+L", Desc: "Trancar"},
+		}
+	case clinicalModeEditEvolution:
+		return []contracts.KeyHint{
+			{Key: "Ctrl+S", Desc: "Salvar Evolucao"},
+			{Key: "Enter", Desc: "Nova Linha"},
+			{Key: "Esc", Desc: "Cancelar"},
+			{Key: "Ctrl+L", Desc: "Trancar"},
+		}
+	default:
+		return []contracts.KeyHint{
+			{Key: "Tab", Desc: "Painel"},
+			{Key: "a/n/e", Desc: "Pct/Sessao/Edit"},
+			{Key: "v", Desc: "Presenca"},
+			{Key: "h", Desc: "Minha Saude"},
+			{Key: "Ctrl+L", Desc: "Trancar"},
+		}
+	}
+}
+
+func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
+	status, open := m.syncVaultState()
+
+	switch msg := msg.(type) {
+	case vaultUnlockResultMsg:
+		return m, m.handleUnlockResult(msg)
+
+	case clinicalDataLoadedMsg:
+		return m, m.handleClinicalDataLoaded(msg)
+
+	case sessionsLoadedMsg:
+		return m, m.handleSessionsLoaded(msg)
+
+	case patientCreatedMsg:
+		return m, m.handlePatientCreated(msg)
+
+	case sessionSavedMsg:
+		return m, m.handleSessionSaved(msg)
+
+	case healthLoadedMsg:
+		m.handleHealthLoaded(msg)
+		return m, nil
+
+	case healthSavedMsg:
+		m.handleHealthSaved(msg)
+		return m, nil
+
+	case tea.KeyMsg:
+		if open && m.vault != nil {
+			if msg.Type == tea.KeyCtrlL || msg.String() == "ctrl+l" {
+				m.lockVaultNow()
+				return m, nil
+			}
+			m.vault.TouchActivity()
+		}
+		return m, m.handleKeyMsg(msg, status, open)
+	}
+
+	return m, nil
+}
+
+func (m *Module) handleKeyMsg(msg tea.KeyMsg, status contracts.VaultStatus, open bool) tea.Cmd {
+	m.mu.Lock()
+	inPersonal := m.personalView
+	m.mu.Unlock()
+
+	if inPersonal {
+		return m.handlePersonalHealthKey(msg)
+	}
+
+	if !open {
+		return m.handleLockedKey(msg, status)
+	}
+
+	return m.handleUnlockedKey(msg)
+}
+
+func (m *Module) handleLockedKey(msg tea.KeyMsg, status contracts.VaultStatus) tea.Cmd {
+	m.mu.Lock()
+	if m.passwordFocused && status == contracts.VaultLocked {
+		switch {
+		case msg.Type == tea.KeyEsc:
+			m.passwordInput.ZeroAndClear()
+			m.passwordFocused = false
+			m.unlockErr = ""
+			m.mu.Unlock()
+			return nil
+
+		case msg.Type == tea.KeyTab:
+			m.passwordFocused = false
+			m.mu.Unlock()
+			return nil
+
+		case msg.Type == tea.KeyEnter:
+			if m.unlocking {
+				m.mu.Unlock()
+				return nil
+			}
+			if m.passwordInput.Len() == 0 {
+				m.unlockErr = "Digite a senha mestre antes de pressionar Enter"
+				m.mu.Unlock()
+				return nil
+			}
+			passBytes := m.passwordInput.BytesAndZero()
+			m.passwordFocused = false
+			m.unlocking = true
+			m.unlockErr = ""
+			m.mu.Unlock()
+			return m.unlockVaultCmd(passBytes)
+
+		default:
+			if m.passwordInput.HandleKey(msg) {
+				m.unlockErr = ""
+			}
+			m.mu.Unlock()
+			return nil
+		}
+	}
+
+	key := msg.String()
+	switch {
+	case key == "s" || key == "h":
+		m.openPersonalViewLocked(false)
+		m.mu.Unlock()
+		return m.loadPersonalHealthCmd()
+
+	case key == "r":
+		m.unlockErr = ""
+		m.mu.Unlock()
+		return nil
+
+	case status == contracts.VaultLocked && (key == "i" || key == "p" || msg.Type == tea.KeyTab || msg.Type == tea.KeyEnter):
+		m.passwordFocused = true
+		m.unlockErr = ""
+		m.mu.Unlock()
+		return nil
+	}
+
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Module) handleUnlockedKey(msg tea.KeyMsg) tea.Cmd {
+	m.mu.Lock()
+	mode := m.mode
+	m.mu.Unlock()
+
+	switch mode {
+	case clinicalModeNewPatient:
+		return m.handleNewPatientKey(msg)
+	case clinicalModeEditEvolution:
+		return m.handleEditEvolutionKey(msg)
+	default:
+		return m.handleBrowseKey(msg)
+	}
+}
+
+func (m *Module) handleNewPatientKey(msg tea.KeyMsg) tea.Cmd {
+	m.mu.Lock()
+	switch {
+	case msg.Type == tea.KeyEsc:
+		m.patientCodeInput.ZeroAndClear()
+		m.patientStatusIdx = 0
+		m.mode = clinicalModeBrowse
+		m.clinicalErrMsg = ""
+		m.mu.Unlock()
+		return nil
+
+	case msg.Type == tea.KeyTab:
+		m.patientStatusIdx = (m.patientStatusIdx + 1) % len(patientStatuses)
+		m.mu.Unlock()
+		return nil
+
+	case msg.Type == tea.KeyEnter:
+		code := strings.TrimSpace(m.patientCodeInput.Value())
+		if code == "" {
+			m.clinicalErrMsg = "Informe um codigo identificador (ex: PCT-025)"
+			m.mu.Unlock()
+			return nil
+		}
+		statusLabel := patientStatuses[m.patientStatusIdx]
+		m.patientCodeInput.ZeroAndClear()
+		m.patientStatusIdx = 0
+		m.mode = clinicalModeBrowse
+		m.clinicalErrMsg = ""
+		m.clinicalStatusMsg = "Criando codigo de paciente..."
+		m.mu.Unlock()
+		return m.createPatientCmd(code, statusLabel)
+
+	default:
+		m.patientCodeInput.HandleKey(msg)
+		m.mu.Unlock()
+		return nil
+	}
+}
+
+func (m *Module) handleEditEvolutionKey(msg tea.KeyMsg) tea.Cmd {
+	m.mu.Lock()
+	switch {
+	case msg.Type == tea.KeyEsc:
+		m.evolutionEditor.ZeroAndClear()
+		m.editingSessionID = 0
+		m.mode = clinicalModeBrowse
+		m.clinicalStatusMsg = "Edicao cancelada"
+		m.mu.Unlock()
+		return nil
+
+	case msg.Type == tea.KeyCtrlS || msg.Type == tea.KeyF2 || msg.String() == "ctrl+s":
+		var target contracts.ClinicalSession
+		found := false
+		for _, s := range m.sessions {
+			if s.ID == m.editingSessionID {
+				target = s
+				found = true
+				break
+			}
+		}
+		if !found && len(m.sessions) > 0 && m.selectedSessionIdx >= 0 && m.selectedSessionIdx < len(m.sessions) {
+			target = m.sessions[m.selectedSessionIdx]
+			found = true
+		}
+		if !found {
+			m.evolutionEditor.ZeroAndClear()
+			m.editingSessionID = 0
+			m.mode = clinicalModeBrowse
+			m.clinicalErrMsg = "Nenhuma sessao selecionada para salvar"
+			m.mu.Unlock()
+			return nil
+		}
+		target.EncryptedEvolutionMD = m.evolutionEditor.Value()
+		target.UpdatedAt = m.nowFn()
+		m.evolutionEditor.ZeroAndClear()
+		m.editingSessionID = 0
+		m.mode = clinicalModeBrowse
+		m.clinicalErrMsg = ""
+		m.clinicalStatusMsg = "Salvando evolucao..."
+		m.mu.Unlock()
+		return m.saveSessionCmd(target, false)
+
+	default:
+		m.evolutionEditor.HandleKey(msg)
+		m.mu.Unlock()
+		return nil
+	}
+}
+
+func (m *Module) handleBrowseKey(msg tea.KeyMsg) tea.Cmd {
+	m.mu.Lock()
+	key := msg.String()
+
+	switch {
+	case msg.Type == tea.KeyTab:
+		if m.paneFocus == focusPatients {
+			m.paneFocus = focusEvolution
+		} else {
+			m.paneFocus = focusPatients
+		}
+		m.mu.Unlock()
+		return nil
+
+	case key == "h" || key == "s":
+		m.openPersonalViewLocked(true)
+		m.mu.Unlock()
+		return m.loadPersonalHealthCmd()
+
+	case key == "a":
+		m.patientCodeInput.ZeroAndClear()
+		m.patientStatusIdx = 0
+		m.clinicalErrMsg = ""
+		m.mode = clinicalModeNewPatient
+		m.mu.Unlock()
+		return nil
+
+	case key == "n":
+		if len(m.patients) == 0 || m.selectedPatientIdx < 0 || m.selectedPatientIdx >= len(m.patients) {
+			m.clinicalErrMsg = "Crie ou selecione um paciente antes [a]"
+			m.mu.Unlock()
+			return nil
+		}
+		p := m.patients[m.selectedPatientIdx]
+		newSess := contracts.ClinicalSession{
+			PatientID:            p.ID,
+			SessionDate:          m.nowFn().Format("2006-01-02"),
+			Attendance:           true,
+			EncryptedEvolutionMD: "",
+			UpdatedAt:            m.nowFn(),
+		}
+		m.clinicalErrMsg = ""
+		m.clinicalStatusMsg = "Criando nova sessao..."
+		m.mu.Unlock()
+		return m.saveSessionCmd(newSess, true)
+
+	case key == "e":
+		if len(m.sessions) == 0 || m.selectedSessionIdx < 0 || m.selectedSessionIdx >= len(m.sessions) {
+			m.clinicalErrMsg = "Nenhuma sessao disponivel. Pressione [n] para criar"
+			m.mu.Unlock()
+			return nil
+		}
+		sess := m.sessions[m.selectedSessionIdx]
+		m.editingSessionID = sess.ID
+		m.evolutionEditor.SetValue(sess.EncryptedEvolutionMD)
+		m.clinicalErrMsg = ""
+		m.mode = clinicalModeEditEvolution
+		m.mu.Unlock()
+		return nil
+
+	case key == "v":
+		if len(m.sessions) == 0 || m.selectedSessionIdx < 0 || m.selectedSessionIdx >= len(m.sessions) {
+			m.clinicalErrMsg = "Nenhuma sessao disponivel para alternar comparecimento"
+			m.mu.Unlock()
+			return nil
+		}
+		sess := m.sessions[m.selectedSessionIdx]
+		sess.Attendance = !sess.Attendance
+		sess.UpdatedAt = m.nowFn()
+		m.clinicalErrMsg = ""
+		m.clinicalStatusMsg = "Atualizando comparecimento..."
+		m.mu.Unlock()
+		return m.saveSessionCmd(sess, false)
+
+	case key == "[" || (m.paneFocus == focusEvolution && msg.Type == tea.KeyLeft):
+		if len(m.sessions) > 0 && m.selectedSessionIdx > 0 {
+			m.selectedSessionIdx--
+			m.zenScrollOffset = 0
+		}
+		m.mu.Unlock()
+		return nil
+
+	case key == "]" || (m.paneFocus == focusEvolution && msg.Type == tea.KeyRight):
+		if len(m.sessions) > 0 && m.selectedSessionIdx < len(m.sessions)-1 {
+			m.selectedSessionIdx++
+			m.zenScrollOffset = 0
+		}
+		m.mu.Unlock()
+		return nil
+
+	case key == "j" || (m.paneFocus == focusPatients && msg.Type == tea.KeyDown):
+		if m.paneFocus == focusEvolution && key == "j" {
+			m.zenScrollOffset++
+			m.mu.Unlock()
+			return nil
+		}
+		if len(m.patients) > 0 && m.selectedPatientIdx < len(m.patients)-1 {
+			m.selectedPatientIdx++
+			pid := m.patients[m.selectedPatientIdx].ID
+			m.clearSessionsOnlyLocked()
+			m.mu.Unlock()
+			return m.loadSessionsCmd(pid)
+		}
+		m.mu.Unlock()
+		return nil
+
+	case key == "k" || (m.paneFocus == focusPatients && msg.Type == tea.KeyUp):
+		if m.paneFocus == focusEvolution && key == "k" {
+			if m.zenScrollOffset > 0 {
+				m.zenScrollOffset--
+			}
+			m.mu.Unlock()
+			return nil
+		}
+		if len(m.patients) > 0 && m.selectedPatientIdx > 0 {
+			m.selectedPatientIdx--
+			pid := m.patients[m.selectedPatientIdx].ID
+			m.clearSessionsOnlyLocked()
+			m.mu.Unlock()
+			return m.loadSessionsCmd(pid)
+		}
+		m.mu.Unlock()
+		return nil
+
+	case msg.Type == tea.KeyDown:
+		m.zenScrollOffset++
+		m.mu.Unlock()
+		return nil
+
+	case msg.Type == tea.KeyUp:
+		if m.zenScrollOffset > 0 {
+			m.zenScrollOffset--
+		}
+		m.mu.Unlock()
+		return nil
+
+	case msg.Type == tea.KeyPgDown:
+		m.zenScrollOffset += 5
+		m.mu.Unlock()
+		return nil
+
+	case msg.Type == tea.KeyPgUp:
+		m.zenScrollOffset -= 5
+		if m.zenScrollOffset < 0 {
+			m.zenScrollOffset = 0
+		}
+		m.mu.Unlock()
+		return nil
+
+	case msg.Type == tea.KeyEnter:
+		if m.paneFocus == focusPatients && len(m.patients) > 0 {
+			m.paneFocus = focusEvolution
+		}
+		m.mu.Unlock()
+		return nil
+	}
+
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Module) handlePersonalHealthKey(msg tea.KeyMsg) tea.Cmd {
+	m.mu.Lock()
+	key := msg.String()
+
+	switch {
+	case msg.Type == tea.KeyEsc:
+		m.personalView = false
+		m.personalFromUnlocked = false
+		m.healthFormDirty = false
+		m.healthErrMsg = ""
+		m.healthStatusMsg = ""
+		m.mu.Unlock()
+		return nil
+
+	case msg.Type == tea.KeyCtrlS || msg.String() == "ctrl+s":
+		return m.submitPersonalHealthLocked()
+
+	case msg.Type == tea.KeyTab || msg.Type == tea.KeyDown:
+		m.healthFocusField = (m.healthFocusField + 1) % healthFieldCount
+		m.mu.Unlock()
+		return nil
+
+	case msg.Type == tea.KeyShiftTab || msg.Type == tea.KeyUp:
+		m.healthFocusField = (m.healthFocusField - 1 + healthFieldCount) % healthFieldCount
+		m.mu.Unlock()
+		return nil
+
+	case msg.Type == tea.KeyEnter:
+		if m.healthFocusField == healthFieldSave || m.healthFocusField == healthFieldNotes {
+			return m.submitPersonalHealthLocked()
+		}
+		m.healthFocusField = (m.healthFocusField + 1) % healthFieldCount
+		m.mu.Unlock()
+		return nil
+	}
+
+	switch m.healthFocusField {
+	case healthFieldSleepHours:
+		switch {
+		case msg.Type == tea.KeyLeft || key == "-":
+			m.adjustSleepHoursLocked(-0.5)
+		case msg.Type == tea.KeyRight || key == "+":
+			m.adjustSleepHoursLocked(0.5)
+		case msg.Type == tea.KeyBackspace || msg.Type == tea.KeyCtrlH || msg.Type == tea.KeyDelete || msg.Type == tea.KeyCtrlU:
+			m.sleepHoursInput.HandleKey(msg)
+			m.healthFormDirty = true
+		case msg.Type == tea.KeyRunes && len(msg.Runes) == 1 && !msg.Alt:
+			r := msg.Runes[0]
+			if r == ',' {
+				r = '.'
+			}
+			if (r >= '0' && r <= '9') || r == '.' {
+				m.sleepHoursInput.HandleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+				m.healthFormDirty = true
+			}
+		}
+
+	case healthFieldSleepQuality:
+		m.handleScaleKeyLocked(&m.sleepQuality, msg)
+
+	case healthFieldEnergyLevel:
+		m.handleScaleKeyLocked(&m.energyLevel, msg)
+
+	case healthFieldMoodScore:
+		m.handleScaleKeyLocked(&m.moodScore, msg)
+
+	case healthFieldMedication:
+		switch {
+		case key == "s" || key == "S" || key == "y" || key == "1":
+			m.medicationTaken = true
+			m.healthFormDirty = true
+		case key == "n" || key == "N" || key == "0":
+			m.medicationTaken = false
+			m.healthFormDirty = true
+		case msg.Type == tea.KeySpace || msg.Type == tea.KeyLeft || msg.Type == tea.KeyRight:
+			m.medicationTaken = !m.medicationTaken
+			m.healthFormDirty = true
+		}
+
+	case healthFieldNotes:
+		if m.healthNotesInput.HandleKey(msg) {
+			m.healthFormDirty = true
+		}
+
+	case healthFieldSave:
+		if msg.Type == tea.KeySpace {
+			return m.submitPersonalHealthLocked()
+		}
+	}
+
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Module) handleScaleKeyLocked(target *int, msg tea.KeyMsg) {
+	key := msg.String()
+	switch {
+	case msg.Type == tea.KeyLeft || key == "-" || key == "h":
+		if *target > 1 {
+			*target--
+			m.healthFormDirty = true
+		}
+	case msg.Type == tea.KeyRight || key == "+" || key == "l":
+		if *target < 5 {
+			*target++
+			m.healthFormDirty = true
+		}
+	case len(key) == 1 && key[0] >= '1' && key[0] <= '5':
+		*target = int(key[0] - '0')
+		m.healthFormDirty = true
+	}
+}
+
+func (m *Module) adjustSleepHoursLocked(delta float64) {
+	raw := strings.ReplaceAll(strings.TrimSpace(m.sleepHoursInput.Value()), ",", ".")
+	val, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		val = 7.0
+	}
+	val += delta
+	if val < 0 {
+		val = 0
+	}
+	if val > 24 {
+		val = 24
+	}
+	m.sleepHoursInput.SetValue(fmt.Sprintf("%.1f", val))
+	m.healthFormDirty = true
+}
+
+func (m *Module) submitPersonalHealthLocked() tea.Cmd {
+	rawSleep := strings.ReplaceAll(strings.TrimSpace(m.sleepHoursInput.Value()), ",", ".")
+	sleepHours, err := strconv.ParseFloat(rawSleep, 64)
+	if err != nil || sleepHours < 0 || sleepHours > 24 {
+		m.healthErrMsg = "Horas de sono invalidas (use 0.0 a 24.0)"
+		m.mu.Unlock()
+		return nil
+	}
+
+	entry := contracts.HealthPersonalLog{
+		Date:            m.nowFn().Format("2006-01-02"),
+		SleepHours:      sleepHours,
+		SleepQuality:    clampInt(m.sleepQuality, 1, 5),
+		EnergyLevel:     clampInt(m.energyLevel, 1, 5),
+		MoodScore:       clampInt(m.moodScore, 1, 5),
+		MedicationTaken: m.medicationTaken,
+		Notes:           strings.TrimSpace(m.healthNotesInput.Value()),
+	}
+	m.healthErrMsg = ""
+	m.healthStatusMsg = "Salvando registro de saude..."
+	m.mu.Unlock()
+	return m.savePersonalHealthCmd(entry)
+}
+
+func (m *Module) openPersonalViewLocked(fromUnlocked bool) {
+	m.personalView = true
+	m.personalFromUnlocked = fromUnlocked
+	m.healthFocusField = healthFieldSleepHours
+	m.healthErrMsg = ""
+	m.healthStatusMsg = ""
+	if !m.healthFormDirty {
+		m.populateHealthFormFromLogLocked(m.todayHealthLog)
+	}
+}
+
+func (m *Module) populateHealthFormFromLogLocked(log *contracts.HealthPersonalLog) {
+	if log == nil {
+		m.sleepHoursInput.SetValue("7.0")
+		m.sleepQuality = 3
+		m.energyLevel = 3
+		m.moodScore = 3
+		m.medicationTaken = false
+		m.healthNotesInput.ZeroAndClear()
+		return
+	}
+	m.sleepHoursInput.SetValue(fmt.Sprintf("%.1f", log.SleepHours))
+	m.sleepQuality = clampInt(log.SleepQuality, 1, 5)
+	m.energyLevel = clampInt(log.EnergyLevel, 1, 5)
+	m.moodScore = clampInt(log.MoodScore, 1, 5)
+	m.medicationTaken = log.MedicationTaken
+	m.healthNotesInput.SetValue(log.Notes)
+}
+
+// --- Vault & Privacy State Management ---
+
+func (m *Module) checkVaultStatus() contracts.VaultStatus {
+	if m.vault == nil {
+		return contracts.VaultDiskMissing
+	}
+	return m.vault.Status()
+}
+
+func (m *Module) syncVaultState() (contracts.VaultStatus, bool) {
+	status := m.checkVaultStatus()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if status != contracts.VaultUnlocked {
+		m.wipeClinicalDataLocked()
+		m.lockedByEvent = false
+		return status, false
+	}
+	if m.lockedByEvent {
+		m.wipeClinicalDataLocked()
+		return status, false
+	}
+	return status, true
+}
+
+func (m *Module) handleVaultLockedEvent() {
+	m.mu.Lock()
+	m.wipeClinicalStateLocked()
+	m.lockedByEvent = true
+	if m.personalFromUnlocked {
+		m.personalView = false
+		m.personalFromUnlocked = false
+	}
+	m.mu.Unlock()
+}
+
+func (m *Module) lockVaultNow() {
+	m.mu.Lock()
+	m.wipeClinicalStateLocked()
+	m.personalView = false
+	m.personalFromUnlocked = false
+	m.unlockErr = ""
+	m.mu.Unlock()
+
+	if m.vault != nil {
+		m.vault.Lock()
+	}
+	if m.bus != nil {
+		m.bus.Publish(contracts.DomainEvent{
+			Topic:     contracts.EvtVaultLocked,
+			Source:    contracts.ModHealthPsi,
+			Timestamp: m.nowFn(),
+		})
+	}
+}
+
+func (m *Module) wipeClinicalState() {
+	m.mu.Lock()
+	m.wipeClinicalStateLocked()
+	m.mu.Unlock()
+}
+
+func (m *Module) wipeClinicalStateLocked() {
+	m.wipeClinicalDataLocked()
+	m.passwordInput.ZeroAndClear()
+	m.passwordFocused = false
+	m.unlocking = false
+}
+
+func (m *Module) wipeClinicalDataLocked() {
+	for i := range m.patients {
+		m.patients[i] = contracts.Patient{}
+	}
+	m.patients = nil
+	m.selectedPatientIdx = 0
+
+	m.clearSessionsOnlyLocked()
+
+	m.editingSessionID = 0
+	m.patientCodeInput.ZeroAndClear()
+	m.patientStatusIdx = 0
+	m.evolutionEditor.ZeroAndClear()
+	m.mode = clinicalModeBrowse
+	m.paneFocus = focusPatients
+	m.clinicalLoaded = false
+	m.clinicalStatusMsg = ""
+	m.clinicalErrMsg = ""
+}
+
+func (m *Module) clearSessionsOnlyLocked() {
+	for i := range m.sessions {
+		m.sessions[i] = contracts.ClinicalSession{}
+	}
+	m.sessions = nil
+	m.selectedSessionIdx = 0
+	m.zenScrollOffset = 0
+}
+
+// --- Async Commands & Handlers ---
+
+func (m *Module) unlockVaultCmd(passBytes []byte) tea.Cmd {
+	vault := m.vault
+	health := m.health
+	todayStr := m.nowFn().Format("2006-01-02")
+
+	return func() tea.Msg {
+		defer func() {
+			for i := range passBytes {
+				passBytes[i] = 0
+			}
+		}()
+
+		if vault == nil {
+			return vaultUnlockResultMsg{err: errors.New("cofre clinico nao configurado")}
+		}
+		if err := vault.Unlock(string(passBytes)); err != nil {
+			return vaultUnlockResultMsg{err: err}
+		}
+
+		vault.TouchActivity()
+		patients, err := vault.ListPatients()
+		if err != nil {
+			return vaultUnlockResultMsg{err: err}
+		}
+
+		var sessions []contracts.ClinicalSession
+		if len(patients) > 0 {
+			sessions, _ = vault.ListSessions(patients[0].ID)
+		}
+
+		var recent []contracts.HealthPersonalLog
+		var today *contracts.HealthPersonalLog
+		if health != nil {
+			recent, _ = health.ListRecentHealthLogs(7)
+			today, _ = health.GetHealthLogByDate(todayStr)
+		}
+
+		return vaultUnlockResultMsg{
+			patients:     patients,
+			sessions:     sessions,
+			recentHealth: recent,
+			todayHealth:  today,
+		}
+	}
+}
+
+func (m *Module) handleUnlockResult(msg vaultUnlockResultMsg) tea.Cmd {
+	if msg.err != nil {
+		for i := range msg.patients {
+			msg.patients[i] = contracts.Patient{}
+		}
+		for i := range msg.sessions {
+			msg.sessions[i] = contracts.ClinicalSession{}
+		}
+		m.mu.Lock()
+		m.unlocking = false
+		m.passwordInput.ZeroAndClear()
+		m.passwordFocused = true
+		m.unlockErr = sanitizeRNF02(msg.err.Error())
+		m.mu.Unlock()
+		return nil
+	}
+
+	// Verify vault is still unlocked before populating clinical memory.
+	if m.checkVaultStatus() != contracts.VaultUnlocked {
+		for i := range msg.patients {
+			msg.patients[i] = contracts.Patient{}
+		}
+		for i := range msg.sessions {
+			msg.sessions[i] = contracts.ClinicalSession{}
+		}
+		m.wipeClinicalState()
+		return nil
+	}
+
+	m.mu.Lock()
+	m.unlocking = false
+	m.unlockErr = ""
+	m.lockedByEvent = false
+	m.passwordInput.ZeroAndClear()
+	m.passwordFocused = false
+	m.patients = append([]contracts.Patient(nil), msg.patients...)
+	m.selectedPatientIdx = 0
+	m.sessions = append([]contracts.ClinicalSession(nil), msg.sessions...)
+	m.selectedSessionIdx = 0
+	m.zenScrollOffset = 0
+	m.clinicalLoaded = true
+	m.clinicalErrMsg = ""
+	m.clinicalStatusMsg = "Cofre aberto"
+	if msg.recentHealth != nil {
+		m.recentHealthLogs = append([]contracts.HealthPersonalLog(nil), msg.recentHealth...)
+	}
+	if msg.todayHealth != nil {
+		cp := *msg.todayHealth
+		m.todayHealthLog = &cp
+	}
+	m.healthLoaded = true
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Module) loadClinicalDataCmd() tea.Cmd {
+	vault := m.vault
+	return func() tea.Msg {
+		if vault == nil || vault.Status() != contracts.VaultUnlocked {
+			return clinicalDataLoadedMsg{}
+		}
+		patients, err := vault.ListPatients()
+		if err != nil {
+			return clinicalDataLoadedMsg{err: err}
+		}
+		var sessions []contracts.ClinicalSession
+		if len(patients) > 0 {
+			sessions, err = vault.ListSessions(patients[0].ID)
+			if err != nil {
+				return clinicalDataLoadedMsg{patients: patients, err: err}
+			}
+		}
+		return clinicalDataLoadedMsg{patients: patients, sessions: sessions}
+	}
+}
+
+func (m *Module) handleClinicalDataLoaded(msg clinicalDataLoadedMsg) tea.Cmd {
+	status, open := m.syncVaultState()
+	_ = status
+	if !open {
+		for i := range msg.patients {
+			msg.patients[i] = contracts.Patient{}
+		}
+		for i := range msg.sessions {
+			msg.sessions[i] = contracts.ClinicalSession{}
+		}
+		return nil
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if msg.err != nil {
+		m.clinicalErrMsg = sanitizeRNF02(msg.err.Error())
+		return nil
+	}
+
+	var prevPID int64
+	if m.selectedPatientIdx >= 0 && m.selectedPatientIdx < len(m.patients) {
+		prevPID = m.patients[m.selectedPatientIdx].ID
+	}
+
+	m.patients = append([]contracts.Patient(nil), msg.patients...)
+	m.clinicalLoaded = true
+	m.clinicalErrMsg = ""
+
+	if len(m.patients) == 0 {
+		m.selectedPatientIdx = 0
+		m.clearSessionsOnlyLocked()
+		return nil
+	}
+
+	newIdx := 0
+	if prevPID > 0 {
+		for i, p := range m.patients {
+			if p.ID == prevPID {
+				newIdx = i
+				break
+			}
+		}
+	}
+	m.selectedPatientIdx = newIdx
+	if newIdx == 0 {
+		m.sessions = append([]contracts.ClinicalSession(nil), msg.sessions...)
+		if m.selectedSessionIdx >= len(m.sessions) {
+			m.selectedSessionIdx = 0
+		}
+		return nil
+	}
+
+	targetPID := m.patients[newIdx].ID
+	return m.loadSessionsCmd(targetPID)
+}
+
+func (m *Module) loadSessionsCmd(patientID int64) tea.Cmd {
+	vault := m.vault
+	return func() tea.Msg {
+		if vault == nil || vault.Status() != contracts.VaultUnlocked {
+			return sessionsLoadedMsg{patientID: patientID}
+		}
+		sessions, err := vault.ListSessions(patientID)
+		return sessionsLoadedMsg{
+			patientID: patientID,
+			sessions:  sessions,
+			err:       err,
+		}
+	}
+}
+
+func (m *Module) handleSessionsLoaded(msg sessionsLoadedMsg) tea.Cmd {
+	_, open := m.syncVaultState()
+	if !open {
+		for i := range msg.sessions {
+			msg.sessions[i] = contracts.ClinicalSession{}
+		}
+		return nil
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.selectedPatientIdx < 0 || m.selectedPatientIdx >= len(m.patients) ||
+		m.patients[m.selectedPatientIdx].ID != msg.patientID {
+		for i := range msg.sessions {
+			msg.sessions[i] = contracts.ClinicalSession{}
+		}
+		return nil
+	}
+
+	if msg.err != nil {
+		m.clinicalErrMsg = sanitizeRNF02(msg.err.Error())
+		return nil
+	}
+
+	m.sessions = append([]contracts.ClinicalSession(nil), msg.sessions...)
+	m.selectedSessionIdx = 0
+	m.zenScrollOffset = 0
+	return nil
+}
+
+func (m *Module) createPatientCmd(codeAlias, status string) tea.Cmd {
+	vault := m.vault
+	return func() tea.Msg {
+		if vault == nil || vault.Status() != contracts.VaultUnlocked {
+			return patientCreatedMsg{err: errors.New("cofre trancado")}
+		}
+		created, err := vault.CreatePatient(codeAlias, status)
+		if err != nil {
+			return patientCreatedMsg{err: err}
+		}
+		patients, listErr := vault.ListPatients()
+		if listErr != nil {
+			patients = []contracts.Patient{created}
+		}
+		return patientCreatedMsg{
+			patient:  created,
+			patients: patients,
+		}
+	}
+}
+
+func (m *Module) handlePatientCreated(msg patientCreatedMsg) tea.Cmd {
+	_, open := m.syncVaultState()
+	if !open {
+		msg.patient = contracts.Patient{}
+		for i := range msg.patients {
+			msg.patients[i] = contracts.Patient{}
+		}
+		return nil
+	}
+
+	m.mu.Lock()
+	if msg.err != nil {
+		m.clinicalErrMsg = sanitizeRNF02(msg.err.Error())
+		m.clinicalStatusMsg = ""
+		m.mu.Unlock()
+		return nil
+	}
+
+	m.patients = append([]contracts.Patient(nil), msg.patients...)
+	m.selectedPatientIdx = 0
+	for i, p := range m.patients {
+		if p.ID == msg.patient.ID || (msg.patient.ID == 0 && p.CodeAlias == msg.patient.CodeAlias) {
+			m.selectedPatientIdx = i
+			break
+		}
+	}
+	m.clearSessionsOnlyLocked()
+	m.clinicalErrMsg = ""
+	m.clinicalStatusMsg = fmt.Sprintf("Paciente %s criado", sanitizeRNF02(msg.patient.CodeAlias))
+	pid := msg.patient.ID
+	m.mu.Unlock()
+
+	return m.loadSessionsCmd(pid)
+}
+
+func (m *Module) saveSessionCmd(sess contracts.ClinicalSession, isNew bool) tea.Cmd {
+	vault := m.vault
+	return func() tea.Msg {
+		if vault == nil || vault.Status() != contracts.VaultUnlocked {
+			return sessionSavedMsg{err: errors.New("cofre trancado")}
+		}
+		saved, err := vault.SaveSession(sess)
+		if err != nil {
+			return sessionSavedMsg{err: err}
+		}
+		sessions, listErr := vault.ListSessions(saved.PatientID)
+		if listErr != nil {
+			sessions = []contracts.ClinicalSession{saved}
+		}
+		return sessionSavedMsg{
+			saved:    saved,
+			sessions: sessions,
+			isNew:    isNew,
+		}
+	}
+}
+
+func (m *Module) handleSessionSaved(msg sessionSavedMsg) tea.Cmd {
+	_, open := m.syncVaultState()
+	if !open {
+		msg.saved = contracts.ClinicalSession{}
+		for i := range msg.sessions {
+			msg.sessions[i] = contracts.ClinicalSession{}
+		}
+		return nil
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if msg.err != nil {
+		m.clinicalErrMsg = sanitizeRNF02(msg.err.Error())
+		m.clinicalStatusMsg = ""
+		return nil
+	}
+
+	if m.selectedPatientIdx < 0 || m.selectedPatientIdx >= len(m.patients) ||
+		m.patients[m.selectedPatientIdx].ID != msg.saved.PatientID {
+		return nil
+	}
+
+	m.sessions = append([]contracts.ClinicalSession(nil), msg.sessions...)
+	for i, s := range m.sessions {
+		if s.ID == msg.saved.ID {
+			m.selectedSessionIdx = i
+			break
+		}
+	}
+	if msg.isNew {
+		m.zenScrollOffset = 0
+		m.clinicalStatusMsg = fmt.Sprintf("Nova sessao registrada (%s)", sanitizeRNF02(msg.saved.SessionDate))
+	} else {
+		m.clinicalStatusMsg = "Sessao clinica salva"
+	}
+	m.clinicalErrMsg = ""
+	return nil
+}
+
+func (m *Module) loadPersonalHealthCmd() tea.Cmd {
+	health := m.health
+	todayStr := m.nowFn().Format("2006-01-02")
+	return func() tea.Msg {
+		if health == nil {
+			return healthLoadedMsg{}
+		}
+		recent, err := health.ListRecentHealthLogs(7)
+		if err != nil {
+			return healthLoadedMsg{err: err}
+		}
+		today, err := health.GetHealthLogByDate(todayStr)
+		if err != nil {
+			return healthLoadedMsg{recent: recent, err: err}
+		}
+		return healthLoadedMsg{recent: recent, today: today}
+	}
+}
+
+func (m *Module) handleHealthLoaded(msg healthLoadedMsg) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if msg.err != nil {
+		m.healthErrMsg = sanitizeRNF02(msg.err.Error())
+		return
+	}
+
+	m.recentHealthLogs = append([]contracts.HealthPersonalLog(nil), msg.recent...)
+	if msg.today != nil {
+		cp := *msg.today
+		m.todayHealthLog = &cp
+	} else {
+		m.todayHealthLog = nil
+		todayStr := m.nowFn().Format("2006-01-02")
+		for i := range m.recentHealthLogs {
+			if m.recentHealthLogs[i].Date == todayStr {
+				cp := m.recentHealthLogs[i]
+				m.todayHealthLog = &cp
+				break
+			}
+		}
+	}
+	m.healthLoaded = true
+	if !m.healthFormDirty {
+		m.populateHealthFormFromLogLocked(m.todayHealthLog)
+	}
+}
+
+func (m *Module) savePersonalHealthCmd(entry contracts.HealthPersonalLog) tea.Cmd {
+	health := m.health
+	bus := m.bus
+	now := m.nowFn()
+	return func() tea.Msg {
+		if health == nil {
+			return healthSavedMsg{err: errors.New("armazenamento de saude pessoal nao configurado")}
+		}
+		saved, err := health.UpsertHealthLog(entry)
+		if err != nil {
+			return healthSavedMsg{err: err}
+		}
+
+		if bus != nil {
+			bus.Publish(contracts.DomainEvent{
+				Topic:     contracts.EvtHealthEnergyLogged,
+				Source:    contracts.ModHealthPsi,
+				Timestamp: now,
+				Payload: contracts.HealthEnergyPayload{
+					Date:            saved.Date,
+					SleepHours:      saved.SleepHours,
+					SleepQuality:    saved.SleepQuality,
+					EnergyLevel:     saved.EnergyLevel,
+					MoodScore:       saved.MoodScore,
+					MedicationTaken: saved.MedicationTaken,
+				},
+			})
+		}
+
+		recent, _ := health.ListRecentHealthLogs(7)
+		return healthSavedMsg{
+			saved:  saved,
+			recent: recent,
+		}
+	}
+}
+
+func (m *Module) handleHealthSaved(msg healthSavedMsg) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if msg.err != nil {
+		m.healthErrMsg = sanitizeRNF02(msg.err.Error())
+		m.healthStatusMsg = ""
+		return
+	}
+
+	cp := msg.saved
+	m.todayHealthLog = &cp
+	if len(msg.recent) > 0 {
+		m.recentHealthLogs = append([]contracts.HealthPersonalLog(nil), msg.recent...)
+	} else {
+		m.recentHealthLogs = upsertLocalRecentLog(m.recentHealthLogs, msg.saved)
+	}
+	m.healthLoaded = true
+	m.healthFormDirty = false
+	m.healthErrMsg = ""
+	m.healthStatusMsg = "Saude pessoal registrada (notificado ao foco TDAH)"
+	m.populateHealthFormFromLogLocked(m.todayHealthLog)
+}
+
+func upsertLocalRecentLog(logs []contracts.HealthPersonalLog, entry contracts.HealthPersonalLog) []contracts.HealthPersonalLog {
+	out := append([]contracts.HealthPersonalLog(nil), logs...)
+	for i := range out {
+		if out[i].Date == entry.Date {
+			out[i] = entry
+			return out
+		}
+	}
+	out = append(out, entry)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Date < out[j].Date
+	})
+	if len(out) > 7 {
+		out = out[len(out)-7:]
+	}
+	return out
+}
+
+func sortedHealthLogsAsc(logs []contracts.HealthPersonalLog) []contracts.HealthPersonalLog {
+	out := append([]contracts.HealthPersonalLog(nil), logs...)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Date < out[j].Date
+	})
+	if len(out) > 7 {
+		out = out[len(out)-7:]
+	}
+	return out
+}
+
+func clampInt(v, minVal, maxVal int) int {
+	if v < minVal {
+		return minVal
+	}
+	if v > maxVal {
+		return maxVal
+	}
+	return v
+}
+
+func (m *Module) renderSleepSparklineAndStats(logs []contracts.HealthPersonalLog, today *contracts.HealthPersonalLog) (hoursText string, spark string, energy int, medTaken bool) {
+	ordered := sortedHealthLogsAsc(logs)
+	if len(ordered) > 0 {
+		vals := make([]float64, 0, len(ordered))
+		maxSleep := 10.0
+		for _, l := range ordered {
+			vals = append(vals, l.SleepHours)
+			if l.SleepHours > maxSleep {
+				maxSleep = l.SleepHours
+			}
+		}
+		spark = components.RenderSparkline(vals, 0, maxSleep)
+	}
+
+	ref := today
+	if ref == nil && len(ordered) > 0 {
+		last := ordered[len(ordered)-1]
+		if last.Date == m.nowFn().Format("2006-01-02") {
+			ref = &last
+		}
+	}
+
+	if ref != nil {
+		hoursText = fmt.Sprintf("%.1fh", ref.SleepHours)
+		energy = clampInt(ref.EnergyLevel, 0, 5)
+		medTaken = ref.MedicationTaken
+	} else {
+		hoursText = "--"
+		energy = 0
+		medTaken = false
+	}
+	return hoursText, spark, energy, medTaken
+}
+
+func fitExactHeight(s string, width, height int) string {
+	if width <= 0 || height <= 0 {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	if len(lines) > height {
+		lines = lines[:height]
+	}
+	for i := range lines {
+		w := lipgloss.Width(lines[i])
+		if w > width {
+			lines[i] = components.Truncate(lines[i], width)
+			w = lipgloss.Width(lines[i])
+		}
+		if w < width {
+			lines[i] += strings.Repeat(" ", width-w)
+		}
+	}
+	for len(lines) < height {
+		lines = append(lines, strings.Repeat(" ", width))
+	}
+	return strings.Join(lines, "\n")
+}

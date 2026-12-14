@@ -1,0 +1,172 @@
+package ollama
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"tui-workspace/internal/contracts"
+)
+
+func TestOllamaClientDefaultsAndClinicalBarrier(t *testing.T) {
+	def := NewClient("", nil)
+	if def.baseURL != DefaultBaseURL {
+		t.Fatalf("expected default baseURL %q, got %q", DefaultBaseURL, def.baseURL)
+	}
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, srv.Client())
+
+	// ModHealthPsi MUST be blocked prior to any HTTP request.
+	out, err := client.Generate(context.Background(), contracts.AIRequest{
+		CallerModule: contracts.ModHealthPsi,
+		Model:        "llama3",
+		SystemPrompt: "System",
+		UserPrompt:   "Notas sigilosas do paciente X",
+	})
+	if !errors.Is(err, contracts.ErrClinicalPrivacyViolation) || out != "" {
+		t.Fatalf("expected ErrClinicalPrivacyViolation and empty output, got out=%q err=%v", out, err)
+	}
+
+	emb, err := client.Embed(context.Background(), contracts.ModHealthPsi, "Evolucao clinica confidencial")
+	if !errors.Is(err, contracts.ErrClinicalPrivacyViolation) || emb != nil {
+		t.Fatalf("expected ErrClinicalPrivacyViolation and nil embedding, got emb=%v err=%v", emb, err)
+	}
+
+	// Zero HTTP calls may leave the process when CallerModule == ModHealthPsi.
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP requests for ModHealthPsi, got %d", got)
+	}
+}
+
+func TestOllamaClientSuccessEndpoints(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/tags":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]string{
+					{"name": "llama3:8b"},
+					{"name": "nomic-embed-text:latest"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/generate":
+			var raw map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+				t.Fatalf("decode generate body: %v", err)
+			}
+			streamVal, ok := raw["stream"].(bool)
+			if !ok || streamVal {
+				t.Fatalf("expected stream=false explicitly in JSON payload, got %v", raw["stream"])
+			}
+			if raw["model"] != "llama3:8b" {
+				t.Fatalf("expected model llama3:8b, got %v", raw["model"])
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"response": "Plano de aula gerado com sucesso",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/embeddings":
+			var req embedRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("decode embed body: %v", err)
+			}
+			if req.Prompt == "" {
+				t.Fatalf("expected non-empty prompt")
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"embedding": []float32{0.25, -0.5, 0.75},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL+"/", nil)
+
+	if !client.IsAvailable(context.Background()) {
+		t.Fatalf("expected IsAvailable=true against mock server")
+	}
+
+	models, err := client.ListModels(context.Background())
+	if err != nil {
+		t.Fatalf("ListModels failed: %v", err)
+	}
+	if len(models) != 2 || models[0] != "llama3:8b" || models[1] != "nomic-embed-text:latest" {
+		t.Fatalf("unexpected models: %v", models)
+	}
+
+	resp, err := client.Generate(context.Background(), contracts.AIRequest{
+		CallerModule: contracts.ModTeaching,
+		Model:        "llama3:8b",
+		SystemPrompt: "Assistente pedagogico",
+		UserPrompt:   "Gerar plano de algoritmos",
+	})
+	if err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	if resp != "Plano de aula gerado com sucesso" {
+		t.Fatalf("unexpected Generate response: %q", resp)
+	}
+
+	vec, err := client.Embed(context.Background(), contracts.ModTeaching, "Estruturas de dados")
+	if err != nil {
+		t.Fatalf("Embed failed: %v", err)
+	}
+	if len(vec) != 3 || vec[0] != 0.25 || vec[1] != -0.5 || vec[2] != 0.75 {
+		t.Fatalf("unexpected embedding vector: %v", vec)
+	}
+}
+
+func TestOllamaClientGracefulOfflineAndTimeout(t *testing.T) {
+	// Closed server simulates offline Ollama daemon.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	offlineURL := srv.URL
+	srv.Close()
+
+	client := NewClient(offlineURL, nil)
+	if client.IsAvailable(context.Background()) {
+		t.Fatalf("expected IsAvailable=false when server is offline")
+	}
+	if _, err := client.ListModels(context.Background()); err == nil {
+		t.Fatalf("expected error from ListModels when offline")
+	}
+	if _, err := client.Generate(context.Background(), contracts.AIRequest{
+		CallerModule: contracts.ModTDAH,
+		UserPrompt:   "Quebrar tarefa",
+	}); err == nil {
+		t.Fatalf("expected error from Generate when offline")
+	}
+	if _, err := client.Embed(context.Background(), contracts.ModCoding, "snippet"); err == nil {
+		t.Fatalf("expected error from Embed when offline")
+	}
+
+	// Slow server verifies short timeout (<= 600ms) on IsAvailable.
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1500 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slowSrv.Close()
+
+	slowClient := NewClient(slowSrv.URL, nil)
+	start := time.Now()
+	avail := slowClient.IsAvailable(context.Background())
+	elapsed := time.Since(start)
+	if avail {
+		t.Fatalf("expected IsAvailable=false on slow server")
+	}
+	if elapsed > 900*time.Millisecond {
+		t.Fatalf("expected IsAvailable to time out quickly (<=600ms), took %v", elapsed)
+	}
+}

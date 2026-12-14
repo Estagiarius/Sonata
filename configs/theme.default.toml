@@ -1,0 +1,45 @@
+[meta]
+name = "Calm Focus"
+fallback_16_colors = true
+max_reading_width = 78
+
+[palette.truecolor]
+bg_base = "#181825"
+bg_surface = "#242436"
+border_muted = "#45475A"
+border_focus = "#B4BEFE"
+text_primary = "#CDD6F4"
+text_secondary = "#A6ADC8"
+text_muted = "#6C7086"
+ctx_psi = "#A6E3A1"
+ctx_doc = "#89B4FA"
+ctx_dev = "#FAB387"
+ctx_tdah = "#CBA6F7"
+ctx_files = "#94E2D5"
+state_ok = "#A6E3A1"
+state_warn = "#F9E2AF"
+state_err = "#F38BA8"
+state_ai = "#F5C2E7"
+
+[palette.ansi16]
+bg_base = "0"
+bg_surface = "8"
+border_muted = "8"
+border_focus = "12"
+text_primary = "15"
+text_secondary = "7"
+text_muted = "8"
+ctx_psi = "10"
+ctx_doc = "12"
+ctx_dev = "11"
+ctx_tdah = "13"
+ctx_files = "14"
+state_ok = "2"
+state_warn = "3"
+state_err = "1"
+state_ai = "13"
+
+[borders]
+inactive = "rounded"
+active = "double"
+modal = "double"
