@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
@@ -175,7 +176,11 @@ func (m *Module) renderAgendaRow(styles *ui.Styles, ev contracts.CalendarEvent, 
 
 	timeStr := "--:--"
 	if !ev.StartTime.IsZero() {
-		timeStr = ev.StartTime.Format("15:04")
+		loc := time.Local
+		if m.nowFn != nil && m.nowFn().Location() != nil {
+			loc = m.nowFn().Location()
+		}
+		timeStr = ev.StartTime.In(loc).Format("15:04")
 	}
 
 	var badge string
@@ -235,15 +240,35 @@ func (m *Module) renderAgendaRow(styles *ui.Styles, ev contracts.CalendarEvent, 
 		titleStyle.Render(truncTitle)
 }
 
-// totalWorkloadHours soma a duração dos eventos da agenda excluindo margens de transição (RF-CAL-04).
+// totalWorkloadHours soma a duração dos eventos da agenda recortada ao dia atual
+// ([dayStart, dayEnd) seguro para DST), excluindo margens de transição (RF-CAL-04).
 func (m *Module) totalWorkloadHours() float64 {
+	now := time.Now()
+	if m.nowFn != nil {
+		now = m.nowFn()
+	}
+	loc := now.Location()
+	if loc == nil {
+		loc = time.Local
+	}
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	dayEnd := dayStart.AddDate(0, 0, 1)
+
 	var totalSec float64
 	for _, ev := range m.agenda {
-		if ev.IsTransitionBuffer {
+		if ev.IsTransitionBuffer || !ev.EndTime.After(ev.StartTime) {
 			continue
 		}
-		if ev.EndTime.After(ev.StartTime) {
-			totalSec += ev.EndTime.Sub(ev.StartTime).Seconds()
+		s := ev.StartTime
+		if s.Before(dayStart) {
+			s = dayStart
+		}
+		e := ev.EndTime
+		if e.After(dayEnd) {
+			e = dayEnd
+		}
+		if e.After(s) {
+			totalSec += e.Sub(s).Seconds()
 		}
 	}
 	return totalSec / 3600.0

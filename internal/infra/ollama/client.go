@@ -23,12 +23,14 @@ const (
 	// availabilityTimeout e o prazo curto de IsAvailable, para nao travar a interface.
 	// defaultHTTPTimeout e o timeout do http.Client criado quando nenhum e injetado.
 	// maxResponseBodyBytes limita (8 MiB) o corpo lido de qualquer resposta.
-	DefaultBaseURL       = "http://localhost:11434"
-	DefaultModel         = "llama3"
-	DefaultEmbedModel    = "nomic-embed-text"
-	availabilityTimeout  = 500 * time.Millisecond
-	defaultHTTPTimeout   = 30 * time.Second
-	maxResponseBodyBytes = 8 << 20 // 8 MiB safety cap
+	DefaultBaseURL      = "http://localhost:11434"
+	DefaultModel        = "llama3"
+	DefaultEmbedModel   = "nomic-embed-text"
+	availabilityTimeout = 500 * time.Millisecond
+	// availabilityDrainBytes limita (256 KiB) a drenagem do corpo em IsAvailable para reaproveitar conexoes HTTP (RNF-05).
+	availabilityDrainBytes = 256 << 10 // 256 KiB
+	defaultHTTPTimeout     = 30 * time.Second
+	maxResponseBodyBytes   = 8 << 20 // 8 MiB safety cap
 )
 
 // Garantia em tempo de compilacao de que Client satisfaz contracts.AIService.
@@ -101,20 +103,29 @@ type embedResponse struct {
 	Error     string    `json:"error,omitempty"`
 }
 
-// isClinicalCaller informa se o modulo chamador e o clinico (ModHealthPsi),
-// ignorando espacos e caixa para impedir burla da barreira de privacidade
-// (RF-PSI-01 a RF-PSI-06).
-func isClinicalCaller(caller contracts.ModuleID) bool {
-	if caller == contracts.ModHealthPsi {
+// isAllowedAICaller verifica em modo fail-closed se caller pertence a allowlist
+// explicita de modulos nao clinicos autorizados (ModTeaching, ModTDAH,
+// ModCoding, ModDashboard, ModCalendar, ModFiles), bloqueando vazio,
+// ModHealthPsi e desconhecidos (RF-PSI-06).
+func isAllowedAICaller(caller contracts.ModuleID) bool {
+	switch caller {
+	case contracts.ModTeaching,
+		contracts.ModTDAH,
+		contracts.ModCoding,
+		contracts.ModDashboard,
+		contracts.ModCalendar,
+		contracts.ModFiles:
 		return true
+	default:
+		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(string(caller)), string(contracts.ModHealthPsi))
 }
 
 // IsAvailable verifica se o servidor Ollama local responde a /api/tags dentro
-// de um timeout curto (500ms). Nunca retorna erro: qualquer falha significa
-// indisponivel, permitindo degradacao graciosa da IA (RNF-03, RNF-05). Um ctx
-// nil e tratado como context.Background().
+// de um timeout curto (500ms), drenando ate 256 KiB do corpo para permitir reuso
+// de conexao HTTP. Nunca retorna erro: qualquer falha significa indisponivel,
+// permitindo degradacao graciosa da IA (RNF-03, RNF-05). Um ctx nil e tratado
+// como context.Background().
 func (c *Client) IsAvailable(ctx context.Context) bool {
 	if ctx == nil {
 		ctx = context.Background()
@@ -132,7 +143,7 @@ func (c *Client) IsAvailable(ctx context.Context) bool {
 		return false
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, availabilityDrainBytes))
 
 	return resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
 }
@@ -183,12 +194,13 @@ func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 }
 
 // Generate invoca POST /api/generate com stream=false e retorna o texto gerado.
-// Barreira clinica: rejeita chamadas de ModHealthPsi com
+// Barreira clinica fail-closed: exige caller na allowlist nao clinica via
+// isAllowedAICaller e rejeita vazio, ModHealthPsi ou desconhecidos com
 // contracts.ErrClinicalPrivacyViolation ANTES de qualquer requisicao de rede
 // (RF-PSI-01 a RF-PSI-06). Modelo vazio usa DefaultModel. Respeita ctx
 // (cancelamento/prazo, RNF-05) e e seguro para chamadas concorrentes.
 func (c *Client) Generate(ctx context.Context, req contracts.AIRequest) (string, error) {
-	if isClinicalCaller(req.CallerModule) {
+	if !isAllowedAICaller(req.CallerModule) {
 		return "", contracts.ErrClinicalPrivacyViolation
 	}
 	if ctx == nil {
@@ -242,12 +254,13 @@ func (c *Client) Generate(ctx context.Context, req contracts.AIRequest) (string,
 }
 
 // Embed invoca POST /api/embeddings e retorna o vetor de embedding do texto.
-// Barreira clinica: rejeita chamadas de ModHealthPsi com
+// Barreira clinica fail-closed: exige caller na allowlist nao clinica via
+// isAllowedAICaller e rejeita vazio, ModHealthPsi ou desconhecidos com
 // contracts.ErrClinicalPrivacyViolation ANTES de qualquer requisicao de rede
 // (RF-PSI-01 a RF-PSI-06). Usa sempre o modelo de embedding do cliente e e
 // seguro para chamadas concorrentes.
 func (c *Client) Embed(ctx context.Context, caller contracts.ModuleID, text string) ([]float32, error) {
-	if isClinicalCaller(caller) {
+	if !isAllowedAICaller(caller) {
 		return nil, contracts.ErrClinicalPrivacyViolation
 	}
 	if ctx == nil {

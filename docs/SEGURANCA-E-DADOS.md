@@ -8,7 +8,7 @@ Especificação exata do modelo de dados em SQLite (`core.db` e `clinica.db`), d
 
 ### 1.1 Banco Principal: `core.db` (`internal/infra/db/sqlite.go`)
 
-* **Motor**: driver Pure-Go `modernc.org/sqlite` com pool serializado (`SetMaxOpenConns(1)`).
+* **Motor e integridade**: driver Pure-Go `modernc.org/sqlite` com pool serializado (`SetMaxOpenConns(1)`), DSN parametrizado por conexão via `appendSQLitePragmasDSN` (`_pragma=foreign_keys(1)` e `_pragma=busy_timeout(5000)`), promoção atômica em SQL para `ZOMBIE` via `IncrementPostpone` ao atingir 3 adiamentos e verificação normalizada com delimitadores em `containsVaultPath`.
 * **PRAGMAs aplicados na abertura**:
   * `PRAGMA journal_mode=WAL;`
   * `PRAGMA busy_timeout=5000;`
@@ -97,7 +97,7 @@ Especificação exata do modelo de dados em SQLite (`core.db` e `clinica.db`), d
 | `weight` | `REAL NOT NULL` | `1` (peso da avaliação na média ponderada) |
 | `absences` | `INTEGER NOT NULL` | `0` (número de faltas) |
 
-* **Índice**: `idx_student_grades_class`.
+* **Índices**: `idx_student_grades_class` e índice único `idx_student_grades_unique` em `(class_id, student_identifier, evaluation_name)`.
 
 #### 7. `teaching_materials` (Repositório de Materiais Didáticos)
 
@@ -191,8 +191,8 @@ Especificação exata do modelo de dados em SQLite (`core.db` e `clinica.db`), d
 
 ### 1.2 Banco Clínico Isolado: `clinica.db` (`internal/infra/db/sqlcipher.go`)
 
-* **Localização obrigatória**: `<mountPoint>/clinica.db` (padrão `/mnt/cofre_clinico/clinica.db`), criado com permissão de arquivo `0600`.
-* **PRAGMAs**: `journal_mode=WAL`, `busy_timeout=5000`, `foreign_keys=ON`.
+* **Localização obrigatória e proteção contra symlinks**: `<mountPoint>/clinica.db` (padrão `/mnt/cofre_clinico/clinica.db`), verificando ausência de link simbólico via `os.Lstat` e pré-criado com `syscall.O_NOFOLLOW` e permissão `0600`.
+* **PRAGMAs**: `journal_mode=DELETE` (sem arquivos auxiliares `-wal`/`-shm`), `busy_timeout=5000`, `foreign_keys=ON`.
 
 #### 1. `vault_meta`
 
@@ -236,12 +236,12 @@ Em vez de depender da extensão C `libsqlcipher`, `internal/infra/db/sqlcipher.g
   * `argonThreads = 4`
   * `argonKeyLen = 32` bytes (256 bits)
   * `vaultSaltLen = 16` bytes gerados via `crypto/rand`
-* **Cifragem por Campo (`AES-256-GCM`)**:
-  * Cada valor sensível recebe um nonce aleatório de `12` bytes gerado via `crypto/rand`, prefixado ao ciphertext gerado pelo `cipher.AEAD` e codificado em Base64 (`nonce || ciphertext`).
-  * Campos cifrados no banco: `vault_meta.verifier`, `patients.code_alias_enc`, `patients.status_enc`, `clinical_sessions.session_date_enc`, `clinical_sessions.attendance_enc` e `clinical_sessions.encrypted_evolution_md`.
+* **Cifragem por Campo (`AES-256-GCM`) com AAD**:
+  * Cada valor sensível recebe um nonce aleatório de `12` bytes gerado via `crypto/rand`, autenticado com AAD vinculada a tabela/linha/coluna (`vaultVerifierAAD`, `patientFieldAAD`, `sessionFieldAAD`), prefixado ao ciphertext gerado pelo `cipher.AEAD` e codificado em Base64 (`nonce || ciphertext`), impedindo troca de ciphertexts entre linhas ou colunas.
+  * Campos cifrados no banco: `vault_meta.verifier`, `patients.code_alias_enc`, `patients.status_enc`, `clinical_sessions.session_date_enc`, `clinical_sessions.attendance_enc` (codificado em tamanho fixo de `1` byte `"1"`/`"0"` para evitar vazamento de tamanho) e `clinical_sessions.encrypted_evolution_md`.
 * **Verificação de Senha Mestre (Zero-Knowledge)**:
-  * No primeiro desbloqueio (`Unlock`), gera o salt, deriva a chave e grava em `vault_meta.verifier` a string `"TUI_CLINICAL_VAULT_V1"` (`vaultVerifierPlain`) cifrada com AES-256-GCM.
-  * Nos desbloqueios seguintes, decifra `vault_meta.verifier` e compara com `vaultVerifierPlain` usando `subtle.ConstantTimeCompare`; qualquer falha retorna `contracts.ErrInvalidVaultPass` e limpa a chave em memória.
+  * No primeiro desbloqueio (`Unlock`), gera o salt, deriva a chave e grava em `vault_meta.verifier` a string `"TUI_CLINICAL_VAULT_V1"` (`vaultVerifierPlain`) cifrada com AES-256-GCM e AAD `vaultVerifierAAD`.
+  * Nos desbloqueios seguintes, decifra `vault_meta.verifier` com AAD e compara com `vaultVerifierPlain` usando `subtle.ConstantTimeCompare`; qualquer falha retorna `contracts.ErrInvalidVaultPass`, limpa a chave em memória e publica `contracts.EvtVaultLocked` se havia uma sessão aberta.
 
 ---
 
@@ -254,17 +254,16 @@ O guarda físico (`internal/infra/vault/guard.go`) garante que nenhum dado clín
   * `DefaultAutoLockDuration = 5 * time.Minute`
   * `DefaultMountsFile = "/proc/mounts"`
 * **Validação de dispositivo físico (`/proc/mounts`)**:
-  * Faz parsing do arquivo de montagens decodificando escapes octais (`unescapeMountField`, última entrada encontrada prevalece).
-  * Rejeita o volume (retornando `contracts.ErrVaultDiskMissing`, comportamento *fail-closed*) caso qualquer condição falhe: ponto de montagem ausente em `/proc/mounts`, raiz `/` ausente, `mountPoint == "/"`, ou dispositivo do cofre idêntico ao dispositivo raiz (`vaultDev == rootDev`).
+  * Faz parsing do arquivo de montagens com scanner de até 4 MiB (`mountsScannerMaxBuf`) decodificando escapes octais (`unescapeMountField`, última entrada encontrada prevalece).
+  * Rejeita o volume (retornando `contracts.ErrVaultDiskMissing`, comportamento *fail-closed*) caso qualquer condição falhe: ponto de montagem ausente em `/proc/mounts`, raiz `/` ausente, `mountPoint == "/"`, tipo de sistema de arquivos pertencente aos 17 voláteis/pseudo-fs rejeitados em `volatileFSTypes` (`tmpfs`, `ramfs`, `overlay`, `proc`, `sysfs`, `devtmpfs`, `cgroup`, `cgroup2`, `squashfs`, `autofs`, `devpts`, `mqueue`, `hugetlbfs`, `pstore`, `securityfs`, `debugfs`, `tracefs`), ponto de montagem ausente/não-diretório/link simbólico em `os.Lstat`, dispositivo resolvido (`/dev/*` via `resolveDevPath`) igual à raiz, ou `syscall.Stat_t.Dev` idêntico ao da raiz `/`.
 * **Controle de inatividade (`5 minutos`)**:
   * `Status()` e todas as operações clínicas (`requireUnlockedLocked()`) verificam se o volume continua montado e se o tempo desde a última atividade não excedeu `DefaultAutoLockDuration` (`5m`).
   * `TouchActivity()` atualiza o timestamp apenas enquanto o cofre está aberto dentro do prazo; **nunca** reativa uma sessão já expirada.
 * **Zeramento de RAM e bloqueio (`Lock()` / `lockLocked()`)**:
-  1. Sobrescreve todos os bytes de `v.key` com `0` e define `v.key = nil`.
-  2. Executa `PRAGMA wal_checkpoint(TRUNCATE);` para truncar o arquivo WAL antes de fechar.
-  3. Fecha a conexão `v.db` e define `v.db = nil`.
-  4. Chama `v.guard.MarkLocked()`.
-  5. Publica `contracts.EvtVaultLocked` (`Source: contracts.ModHealthPsi`).
+  1. Sobrescreve todos os bytes de `v.key` (e buffers temporários derivados) com `0` e define `v.key = nil`.
+  2. Fecha a conexão `v.db` e define `v.db = nil` (sem arquivos residuais `-wal`/`-shm` em razão de `journal_mode=DELETE`).
+  3. Chama `v.guard.MarkLocked()`.
+  4. Publica `contracts.EvtVaultLocked` (`Source: contracts.ModHealthPsi`).
 * **Limpeza na UI (`internal/modules/health_psi`)**:
   * Campos de entrada de senha e edição (`secretInput`, `lineBuffer`, `markdownEditor`) sobrescrevem seus slices de runes com zero via `ZeroAndClear()` e `BytesAndZero()`.
   * `wipeClinicalDataLocked()` limpa `patients`, `sessions` e buffers do editor tanto no `Ctrl+L` quanto ao receber `EvtVaultLocked` ou detectar expiração/desmontagem, retornando imediatamente ao Estado A.
@@ -277,11 +276,11 @@ Quatro camadas independentes garantem que nenhum dado de paciente ou evolução 
 
 1. **Isolamento estrutural de dependências em `health_psi`**:
    * `healthpsi.Config` aceita apenas `Styles`, `Bus`, `Vault` e `Personal` (`PersonalHealthStore`). Não possui `SearchRegistry` nem `AIService` (validado automaticamente por reflexão em `TestContractsAndPrivacyBarrierConfig`).
-2. **Bloqueio rígido em `ollama.Client` (`internal/infra/ollama/client.go`)**:
-   * Tanto `Generate(ctx, req)` quanto `Embed(ctx, caller, text)` executam `isClinicalCaller` (`ModHealthPsi`, comparado após `TrimSpace` e `EqualFold`) e retornam `contracts.ErrClinicalPrivacyViolation` **antes** de abrir qualquer conexão HTTP com `http://localhost:11434`.
+2. **Allowlist fail-closed em `ollama.Client` (`internal/infra/ollama/client.go`)**:
+   * Tanto `Generate(ctx, req)` quanto `Embed(ctx, caller, text)` executam `isAllowedAICaller`, permitindo apenas os módulos não clínicos explícitos (`ModTeaching`, `ModTDAH`, `ModCoding`, `ModDashboard`, `ModCalendar`, `ModFiles`) e bloqueando `ModHealthPsi`, identificador vazio ou desconhecido com `contracts.ErrClinicalPrivacyViolation` **antes** de abrir qualquer conexão HTTP com `http://localhost:11434`.
 3. **Filtro ativo em `SQLiteStore` (`internal/infra/db/sqlite.go`)**:
-   * `Upsert` no `SearchRegistry` ignora silenciosamente (e apaga eventual registro pré-existente) qualquer item com `Module == ModHealthPsi`, prefixo `psi:`, `EntityType` `patient` ou `clinical_session`, ou ID/título/snippet contendo o caminho do `vaultMountPoint`.
+   * `Upsert` no `SearchRegistry` ignora silenciosamente (e apaga eventual registro pré-existente) qualquer item com `Module == ModHealthPsi`, prefixo `psi:`, `EntityType` `patient` ou `clinical_session`, ou ID/título/snippet contendo o caminho do `vaultMountPoint` (normalizado com delimitadores em `containsVaultPath`).
    * `Query` aplica filtro tanto na consulta SQL quanto pós-leitura com `isClinicalSearchItem`.
    * `LinkWithRelation` rejeita vínculos envolvendo entidades clínicas com `contracts.ErrClinicalPrivacyViolation`, e `GetLinks` descarta qualquer par clínico.
-4. **Barreira no navegador de arquivos (`internal/modules/files`)**:
-   * `isInsideVault` (resolvendo links simbólicos via `filepath.EvalSymlinks`) impede indexação no `SearchRegistry` de bookmarks que apontem para dentro de `VaultMountPoint`.
+4. **Barreira com resolução passo a passo de symlinks no navegador de arquivos (`internal/modules/files`)**:
+   * `isInsideVault` (percorrendo toda a cadeia de links simbólicos por componente em até 40 saltos, inclusive em diretórios pais ou alvos apontando para um cofre desmontado, e falhando de modo fechado em loops ou erros de leitura) impede indexação no `SearchRegistry` de bookmarks e entradas dentro de `VaultMountPoint`.

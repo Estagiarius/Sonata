@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -922,4 +923,261 @@ func TestRealSystemLsblkAndMissingExternalBinaries(t *testing.T) {
 	drainCmds(t, m, sendSpecial(t, m, tea.KeyEnter))
 	v := assertViewDimensionsAndRNF02(t, m, 80, 24)
 	_ = v
+}
+
+// TestCopyMoveSameFileSymlinkCyclicAndFIFO valida protecao contra autotruncamento por SameFile,
+// preservacao de symlinks ciclicos, rejeicao de FIFO e fallback estrito a EXDEV (RF-ARQ-01).
+func TestCopyMoveSameFileSymlinkCyclicAndFIFO(t *testing.T) {
+	base := t.TempDir()
+	dirA := filepath.Join(base, "a")
+	dirB := filepath.Join(base, "b")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origPath := filepath.Join(dirA, "orig.txt")
+	if err := os.WriteFile(origPath, []byte("INTACT_CONTENT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink em dirB com mesmo nome apontando para dirA/orig.txt -> copiar para dirA NAO deve truncar!
+	linkSame := filepath.Join(dirB, "orig.txt")
+	if err := os.Symlink(origPath, linkSame); err != nil {
+		t.Fatal(err)
+	}
+	if err := executeCopyTarget(fileOpTarget{Path: linkSame, Name: "orig.txt"}, dirA); err == nil {
+		t.Fatalf("expected error copying symlink onto its own target")
+	}
+	got, err := os.ReadFile(origPath)
+	if err != nil || string(got) != "INTACT_CONTENT" {
+		t.Fatalf("source file corrupted after SameFile copy attempt: %q err=%v", string(got), err)
+	}
+
+	// Symlink cíclico copiado via copyRecursive preserva o link em vez de entrar em recursão infinita.
+	loopSrc := filepath.Join(dirB, "loop_dir")
+	if err := os.Symlink(dirB, loopSrc); err != nil {
+		t.Fatal(err)
+	}
+	loopDst := filepath.Join(dirA, "loop_copy")
+	if err := copyRecursive(loopSrc, loopDst); err != nil {
+		t.Fatalf("expected cyclic symlink to be preserved safely, got: %v", err)
+	}
+	if fi, err := os.Lstat(loopDst); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected destination %s to remain symlink, fi=%v err=%v", loopDst, fi, err)
+	}
+
+	// FIFO (named pipe) deve ser rejeitado sem bloquear os.Open.
+	fifoPath := filepath.Join(dirB, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyRecursive(fifoPath, filepath.Join(dirA, "pipe.fifo")); err == nil {
+		t.Fatalf("expected error copying non-regular FIFO file")
+	}
+
+	// executeMoveTarget com erro não-EXDEV (ex.: diretório destino sem permissão de escrita) mantém origem intacta.
+	roDir := filepath.Join(base, "readonly")
+	if err := os.MkdirAll(roDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcMove := filepath.Join(dirB, "keep.txt")
+	if err := os.WriteFile(srcMove, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+	if err := executeMoveTarget(fileOpTarget{Path: srcMove, Name: "keep.txt"}, roDir); err == nil {
+		t.Fatalf("expected permission error moving into readonly dir")
+	}
+	if _, err := os.Stat(srcMove); err != nil {
+		t.Fatalf("expected source file preserved on non-EXDEV error, stat err=%v", err)
+	}
+}
+
+// TestDeleteProtectionAndOppositePanePreviewInvalidation valida bloqueio de remoção para '/',
+// VaultMountPoint e ancestrais, além de recarga do painel oposto e invalidação de preview (RF-ARQ-01, RF-PSI-01).
+func TestDeleteProtectionAndOppositePanePreviewInvalidation(t *testing.T) {
+	base := t.TempDir()
+	parentDir := filepath.Join(base, "mnt")
+	vaultDir := filepath.Join(parentDir, "cofre_clinico")
+	workDir := filepath.Join(base, "work")
+	if err := os.MkdirAll(vaultDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, protected := range []string{"/", vaultDir, parentDir} {
+		msg := runFileOpStepCmd(fileOpJob{
+			id:      1,
+			kind:    opDelete,
+			targets: []fileOpTarget{{Path: protected, Name: filepath.Base(protected), IsDir: true}},
+		}, nil, vaultDir)()
+		done, ok := msg.(fileOpDoneMsg)
+		if !ok || done.err == "" {
+			t.Fatalf("expected deletion of %q to be blocked, got %+v", protected, msg)
+		}
+	}
+	if _, err := os.Stat(vaultDir); err != nil {
+		t.Fatalf("vaultDir should remain intact: %v", err)
+	}
+
+	noteA := filepath.Join(workDir, "alpha.txt")
+	noteB := filepath.Join(workDir, "beta.txt")
+	if err := os.WriteFile(noteA, []byte("alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(noteB, []byte("beta"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := New(Config{
+		Styles:          newTestStyles(t, false),
+		StartDir:        workDir,
+		VaultMountPoint: vaultDir,
+	})
+	m.lsblkRunner = func(ctx context.Context) ([]byte, error) { return []byte(`{"blockdevices":[]}`), nil }
+	drainCmds(t, m, m.Init())
+
+	// Ambos painéis mostram workDir: deletar alpha.txt no painel esquerdo deve atualizar o direito também.
+	m.left.cursor = findEntryIndex(m.left.entries, "alpha.txt")
+	drainCmds(t, m, sendRune(t, m, 'd'))
+	drainCmds(t, m, sendRune(t, m, 'y'))
+	if findEntryIndex(m.right.entries, "alpha.txt") >= 0 {
+		t.Fatalf("expected opposite pane to reload and remove alpha.txt after delete")
+	}
+
+	// Em modo preview exibindo beta.txt, deletar beta.txt no painel esquerdo invalida o preview antigo.
+	m.left.cursor = findEntryIndex(m.left.entries, "beta.txt")
+	drainCmds(t, m, sendRune(t, m, 'p'))
+	if !strings.Contains(strings.Join(m.preview.lines, "\n"), "beta") {
+		t.Fatalf("expected beta.txt loaded in preview")
+	}
+	drainCmds(t, m, sendRune(t, m, 'd'))
+	drainCmds(t, m, sendRune(t, m, 'y'))
+	if m.preview.path == noteB {
+		t.Fatalf("expected deleted file preview path %q to be invalidated", noteB)
+	}
+}
+
+// TestVaultSymlinkUnmountedFailsClosed garante que atalhos para o Cofre Clínico sejam detectados
+// mesmo quando o cofre está desmontado e seu diretório não existe no disco (RF-PSI-06).
+func TestVaultSymlinkUnmountedFailsClosed(t *testing.T) {
+	base := t.TempDir()
+	unmountedVault := filepath.Join(base, "mnt", "cofre_clinico") // propositalmente não criado
+	workDir := filepath.Join(base, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	directLink := filepath.Join(workDir, "atalho_cofre")
+	if err := os.Symlink(unmountedVault, directLink); err != nil {
+		t.Fatal(err)
+	}
+	if !isInsideVault(directLink, unmountedVault) {
+		t.Fatalf("expected broken symlink directly to unmounted vault to fail closed (true)")
+	}
+	nestedThroughLink := filepath.Join(directLink, "pacientes", "p01.md")
+	if !isInsideVault(nestedThroughLink, unmountedVault) {
+		t.Fatalf("expected path traversing symlink to unmounted vault to return true")
+	}
+
+	normalFile := filepath.Join(workDir, "normal.txt")
+	if isInsideVault(normalFile, unmountedVault) {
+		t.Fatalf("expected unrelated path %q NOT to be inside vault", normalFile)
+	}
+}
+
+// TestPreviewFIFODirCountAndLsblkPathPercent testa preview de FIFO sem travar, contagem exata
+// de itens excedentes em diretórios e leitura de path e fsuse% numérico do lsblk (RF-ARQ-02, RF-ARQ-03).
+func TestPreviewFIFODirCountAndLsblkPathPercent(t *testing.T) {
+	dir := t.TempDir()
+	fifoPath := filepath.Join(dir, "fifo.pipe")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	styles := newTestStyles(t, false)
+	m := New(Config{
+		Styles:   styles,
+		StartDir: dir,
+	})
+	m.lsblkRunner = func(ctx context.Context) ([]byte, error) {
+		return []byte(`{"blockdevices":[{"name":"dm-0","path":"/dev/mapper/cryptroot","mountpoint":"/mnt/cofre_clinico","size":"2G","fssize":"2G","fsused":"960M","fsuse%":48}]}`), nil
+	}
+	m.cfg.VaultMountPoint = "/mnt/cofre_clinico"
+	drainCmds(t, m, m.Init())
+
+	if len(m.disks) == 0 || m.disks[0].Device != "/dev/mapper/cryptroot" || m.disks[0].UsePercent != 48 {
+		t.Fatalf("expected lsblk PATH=/dev/mapper/cryptroot and numeric fsuse%%=48, got %+v", m.disks)
+	}
+
+	// Seleciona fifo.pipe e dispara preview: não pode bloquear e deve exibir aviso de arquivo especial.
+	m.left.cursor = findEntryIndex(m.left.entries, "fifo.pipe")
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		drainCmds(t, m, m.previewSelectedInLeft())
+	}()
+	doneWait := doneCh
+	<-doneWait
+	if !strings.Contains(strings.Join(m.preview.lines, "\n"), "nao regular") {
+		t.Fatalf("expected non-regular file preview notice, got: %v", m.preview.lines)
+	}
+
+	// Diretório com 42 arquivos deve indicar "... (+2 itens)".
+	manyDir := t.TempDir()
+	for i := 0; i < 42; i++ {
+		if err := os.WriteFile(filepath.Join(manyDir, fmt.Sprintf("f-%02d.txt", i)), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lines := buildDirPreviewLines(manyDir, styles)
+	joined := ui.StripANSI(strings.Join(lines, "\n"))
+	if !strings.Contains(joined, "(+2 itens)") {
+		t.Fatalf("expected (+2 itens) overflow marker, got:\n%s", joined)
+	}
+}
+
+// TestBookmarkDedupAsyncJumpAndRuneTitleTruncation garante deduplicação de bookmarks carregados,
+// salto assíncrono via bookmarkJumpMsg e truncamento seguro por runas UTF-8 (RF-ARQ-04, RNF-02).
+func TestBookmarkDedupAsyncJumpAndRuneTitleTruncation(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "pasta")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := &mockBookmarkStore{
+		items: []contracts.FileBookmark{
+			{ID: 1, Path: sub, Alias: "pasta"},
+			{ID: 2, Path: sub + string(filepath.Separator) + ".", Alias: "pasta-dup"},
+		},
+	}
+
+	m := New(Config{
+		Styles:    newTestStyles(t, false),
+		Bookmarks: store,
+		StartDir:  dir,
+	})
+	m.lsblkRunner = func(ctx context.Context) ([]byte, error) { return []byte(`{"blockdevices":[]}`), nil }
+	drainCmds(t, m, m.Init())
+
+	if len(m.bookmarks) != 1 {
+		t.Fatalf("expected deduplicated bookmarks (1), got %d: %+v", len(m.bookmarks), m.bookmarks)
+	}
+
+	drainCmds(t, m, m.jumpToBookmark(m.bookmarks[0]))
+	if m.left.dir != sub {
+		t.Fatalf("expected async bookmark jump to %q, got %q", sub, m.left.dir)
+	}
+
+	short := shortenPathForTitle("/tmp/diretório_acentuação_longo/subpasta_final", 16)
+	if !strings.HasPrefix(short, "...") || len([]rune(short)) > 16 {
+		t.Fatalf("expected valid UTF-8 rune-sliced title <= 16 runes with '...' prefix, got %q (len=%d)", short, len([]rune(short)))
+	}
 }

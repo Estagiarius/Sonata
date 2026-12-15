@@ -93,11 +93,12 @@ type Config struct {
 // estrita entre o estado do cofre clínico (zerado em RAM ao trancar, expirar
 // auto-lock de 5 minutos ou desmontar o disco) e o submódulo de saúde pessoal.
 type Module struct {
-	styles *ui.Styles
-	bus    contracts.EventBus
-	vault  contracts.ClinicalVault
-	health contracts.PersonalHealthStore
-	nowFn  func() time.Time
+	styles       *ui.Styles
+	bus          contracts.EventBus
+	vault        contracts.ClinicalVault
+	health       contracts.PersonalHealthStore
+	nowFn        func() time.Time
+	tickInterval time.Duration
 
 	mu sync.Mutex
 
@@ -107,6 +108,8 @@ type Module struct {
 	unlocking       bool
 	unlockErr       string
 	lockedByEvent   bool
+	lockNotified    bool
+	tickArmed       bool
 
 	// Estado B: cache clínico mantido apenas em RAM com cofre aberto e zerado ao trancar (RF-PSI-03).
 	patients           []contracts.Patient
@@ -120,6 +123,8 @@ type Module struct {
 	clinicalStatusMsg  string
 	clinicalErrMsg     string
 	editingSessionID   int64
+	savingSession      bool
+	sessionsReqSeq     uint64
 	patientCodeInput   lineBuffer
 	patientStatusIdx   int
 	evolutionEditor    markdownEditor
@@ -131,6 +136,7 @@ type Module struct {
 	todayHealthLog       *contracts.HealthPersonalLog
 	healthLoaded         bool
 	healthFormDirty      bool
+	healthReqSeq         uint64
 	healthFocusField     healthField
 	sleepHoursInput      lineBuffer
 	sleepQuality         int
@@ -141,6 +147,9 @@ type Module struct {
 	healthStatusMsg      string
 	healthErrMsg         string
 }
+
+// vaultTickMsg sinaliza o pulso periódico de 1s para detectar auto-lock do cofre mesmo sem teclas (RF-PSI-03).
+type vaultTickMsg time.Time
 
 // vaultUnlockResultMsg transporta o resultado assíncrono do desbloqueio do cofre
 // via Argon2id e a carga inicial de pacientes/sessões (RF-PSI-02, RNF-05).
@@ -162,6 +171,7 @@ type clinicalDataLoadedMsg struct {
 
 // sessionsLoadedMsg entrega as sessões clínicas do paciente selecionado (RF-PSI-04, RNF-05).
 type sessionsLoadedMsg struct {
+	seq       uint64
 	patientID int64
 	sessions  []contracts.ClinicalSession
 	err       error
@@ -184,6 +194,7 @@ type sessionSavedMsg struct {
 
 // healthLoadedMsg entrega o histórico recente (7 dias) e o registro de hoje da saúde pessoal (RF-PSI-05).
 type healthLoadedMsg struct {
+	seq    uint64
 	recent []contracts.HealthPersonalLog
 	today  *contracts.HealthPersonalLog
 	err    error
@@ -211,6 +222,7 @@ func New(cfg Config) *Module {
 		vault:        cfg.Vault,
 		health:       cfg.Health,
 		nowFn:        time.Now,
+		tickInterval: time.Second,
 		sleepQuality: 3,
 		energyLevel:  3,
 		moodScore:    3,
@@ -248,6 +260,9 @@ func (m *Module) Init() tea.Cmd {
 	cmds := []tea.Cmd{m.loadPersonalHealthCmd()}
 	if open {
 		cmds = append(cmds, m.loadClinicalDataCmd())
+		if tickCmd := m.vaultTickCmd(); tickCmd != nil {
+			cmds = append(cmds, tickCmd)
+		}
 	}
 	return tea.Batch(cmds...)
 }
@@ -277,7 +292,7 @@ func (m *Module) OnBlur() tea.Cmd {
 // devem ser encaminhados ao campo de senha, cadastro de código, editor Markdown ou
 // formulário de saúde pessoal (RNF-03).
 func (m *Module) IsCapturingText() bool {
-	_, open := m.syncVaultState()
+	status, open := m.syncVaultState()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -285,7 +300,7 @@ func (m *Module) IsCapturingText() bool {
 		return m.healthFocusField == healthFieldNotes || m.healthFocusField == healthFieldSleepHours
 	}
 	if !open {
-		return m.passwordFocused
+		return status == contracts.VaultLocked && m.passwordFocused
 	}
 	return m.mode == clinicalModeNewPatient || m.mode == clinicalModeEditEvolution
 }
@@ -364,6 +379,15 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	status, open := m.syncVaultState()
 
 	switch msg := msg.(type) {
+	case vaultTickMsg:
+		m.mu.Lock()
+		m.tickArmed = false
+		m.mu.Unlock()
+		if open {
+			return m, m.vaultTickCmd()
+		}
+		return m, nil
+
 	case vaultUnlockResultMsg:
 		return m, m.handleUnlockResult(msg)
 
@@ -433,6 +457,7 @@ func (m *Module) handleLockedKey(msg tea.KeyMsg, status contracts.VaultStatus) t
 			return nil
 
 		case msg.Type == tea.KeyTab:
+			m.passwordInput.ZeroAndClear()
 			m.passwordFocused = false
 			m.mu.Unlock()
 			return nil
@@ -545,11 +570,16 @@ func (m *Module) handleNewPatientKey(msg tea.KeyMsg) tea.Cmd {
 }
 
 // handleEditEvolutionKey controla a edição Markdown multi-linha da sessão clínica,
-// salvando no cofre via Ctrl+S/F2 ou zerando o buffer em memória ao cancelar (RF-PSI-03, RF-PSI-04).
+// mantendo o conteúdo no editor até confirmação de saveSessionCmd (para não perder notas em erro)
+// ou zerando o buffer em RAM ao cancelar (RF-PSI-03, RF-PSI-04).
 func (m *Module) handleEditEvolutionKey(msg tea.KeyMsg) tea.Cmd {
 	m.mu.Lock()
 	switch {
 	case msg.Type == tea.KeyEsc:
+		if m.savingSession {
+			m.mu.Unlock()
+			return nil
+		}
 		m.evolutionEditor.ZeroAndClear()
 		m.editingSessionID = 0
 		m.mode = clinicalModeBrowse
@@ -558,6 +588,10 @@ func (m *Module) handleEditEvolutionKey(msg tea.KeyMsg) tea.Cmd {
 		return nil
 
 	case msg.Type == tea.KeyCtrlS || msg.Type == tea.KeyF2 || msg.String() == "ctrl+s":
+		if m.savingSession {
+			m.mu.Unlock()
+			return nil
+		}
 		var target contracts.ClinicalSession
 		found := false
 		for _, s := range m.sessions {
@@ -581,15 +615,17 @@ func (m *Module) handleEditEvolutionKey(msg tea.KeyMsg) tea.Cmd {
 		}
 		target.EncryptedEvolutionMD = m.evolutionEditor.Value()
 		target.UpdatedAt = m.nowFn()
-		m.evolutionEditor.ZeroAndClear()
-		m.editingSessionID = 0
-		m.mode = clinicalModeBrowse
+		m.savingSession = true
 		m.clinicalErrMsg = ""
 		m.clinicalStatusMsg = "Salvando evolucao..."
 		m.mu.Unlock()
 		return m.saveSessionCmd(target, false)
 
 	default:
+		if m.savingSession {
+			m.mu.Unlock()
+			return nil
+		}
 		m.evolutionEditor.HandleKey(msg)
 		m.mu.Unlock()
 		return nil
@@ -965,51 +1001,91 @@ func (m *Module) checkVaultStatus() contracts.VaultStatus {
 
 // syncVaultState reconcilia a interface com o estado real do cofre (incluindo auto-lock
 // de 5 minutos em Vault.Status() ou desmontagem de /mnt/cofre_clinico), zerando
-// imediatamente os dados clínicos em RAM sempre que o cofre não estiver VaultUnlocked (RF-PSI-01, RF-PSI-03).
+// imediatamente os dados clínicos (e senha se o disco sumir) sempre que não estiver VaultUnlocked (RF-PSI-01, RF-PSI-03).
 func (m *Module) syncVaultState() (contracts.VaultStatus, bool) {
 	status := m.checkVaultStatus()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if status != contracts.VaultUnlocked {
-		m.wipeClinicalDataLocked()
+		if status == contracts.VaultDiskMissing {
+			m.wipeClinicalStateLocked()
+		} else {
+			m.wipeClinicalDataLocked()
+		}
+		m.savingSession = false
+		m.tickArmed = false
 		m.lockedByEvent = false
 		return status, false
 	}
 	if m.lockedByEvent {
 		m.wipeClinicalDataLocked()
+		m.savingSession = false
+		m.tickArmed = false
 		return status, false
 	}
 	return status, true
 }
 
+// vaultTickCmd agenda uma verificação periódica de status do cofre (1s padrão)
+// enquanto estiver VaultUnlocked para disparar auto-lock mesmo sem interação (RF-PSI-03).
+func (m *Module) vaultTickCmd() tea.Cmd {
+	if m.vault == nil {
+		return nil
+	}
+	m.mu.Lock()
+	if m.tickArmed {
+		m.mu.Unlock()
+		return nil
+	}
+	m.tickArmed = true
+	interval := m.tickInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	m.mu.Unlock()
+
+	return tea.Tick(interval, func(t time.Time) tea.Msg {
+		return vaultTickMsg(t)
+	})
+}
+
 // handleVaultLockedEvent reage ao evento contracts.EvtVaultLocked zerando toda a
-// memória clínica e retornando imediatamente à tela de bloqueio (RF-PSI-03, RF-CORE-04).
+// memória clínica imediatamente e preservando o formulário pessoal não clínico aberto (RF-PSI-03, RF-PSI-05, RF-CORE-04).
 func (m *Module) handleVaultLockedEvent() {
 	m.mu.Lock()
 	m.wipeClinicalStateLocked()
 	m.lockedByEvent = true
-	if m.personalFromUnlocked {
-		m.personalView = false
-		m.personalFromUnlocked = false
-	}
+	m.lockNotified = true
+	m.savingSession = false
+	m.tickArmed = false
+	m.personalFromUnlocked = false
 	m.mu.Unlock()
 }
 
 // lockVaultNow executa o bloqueio manual imediato (Ctrl+L): zera buffers em RAM,
-// fecha o cofre via Vault.Lock() e publica contracts.EvtVaultLocked no EventBus (RF-PSI-03).
+// fecha o cofre via Vault.Lock() e só publica contracts.EvtVaultLocked se o próprio
+// cofre ainda não tiver emitido o evento ao EventBus (RF-PSI-03).
 func (m *Module) lockVaultNow() {
 	m.mu.Lock()
 	m.wipeClinicalStateLocked()
 	m.personalView = false
 	m.personalFromUnlocked = false
 	m.unlockErr = ""
+	m.savingSession = false
+	m.tickArmed = false
+	m.lockNotified = false
 	m.mu.Unlock()
 
 	if m.vault != nil {
 		m.vault.Lock()
 	}
-	if m.bus != nil {
+
+	m.mu.Lock()
+	alreadyNotified := m.lockNotified
+	m.mu.Unlock()
+
+	if !alreadyNotified && m.bus != nil {
 		m.bus.Publish(contracts.DomainEvent{
 			Topic:     contracts.EvtVaultLocked,
 			Source:    contracts.ModHealthPsi,
@@ -1045,6 +1121,7 @@ func (m *Module) wipeClinicalDataLocked() {
 	m.clearSessionsOnlyLocked()
 
 	m.editingSessionID = 0
+	m.savingSession = false
 	m.patientCodeInput.ZeroAndClear()
 	m.patientStatusIdx = 0
 	m.evolutionEditor.ZeroAndClear()
@@ -1068,7 +1145,8 @@ func (m *Module) clearSessionsOnlyLocked() {
 // --- Comandos Assíncronos e Handlers TEA ---
 
 // unlockVaultCmd executa o desbloqueio assíncrono via Argon2id e carrega os
-// pacientes/sessões iniciais e saúde pessoal, zerando passBytes no defer (RF-PSI-02, RF-PSI-03, RNF-05).
+// pacientes/sessões iniciais e saúde pessoal, zerando passBytes no defer e trancando
+// o cofre de volta em modo fail-closed se ListPatients falhar (RF-PSI-01, RF-PSI-02, RF-PSI-03, RNF-05).
 func (m *Module) unlockVaultCmd(passBytes []byte) tea.Cmd {
 	vault := m.vault
 	health := m.health
@@ -1091,6 +1169,7 @@ func (m *Module) unlockVaultCmd(passBytes []byte) tea.Cmd {
 		vault.TouchActivity()
 		patients, err := vault.ListPatients()
 		if err != nil {
+			vault.Lock()
 			return vaultUnlockResultMsg{err: err}
 		}
 
@@ -1125,10 +1204,11 @@ func (m *Module) handleUnlockResult(msg vaultUnlockResultMsg) tea.Cmd {
 		for i := range msg.sessions {
 			msg.sessions[i] = contracts.ClinicalSession{}
 		}
+		status := m.checkVaultStatus()
 		m.mu.Lock()
 		m.unlocking = false
 		m.passwordInput.ZeroAndClear()
-		m.passwordFocused = true
+		m.passwordFocused = status == contracts.VaultLocked
 		m.unlockErr = sanitizeRNF02(msg.err.Error())
 		m.mu.Unlock()
 		return nil
@@ -1169,7 +1249,7 @@ func (m *Module) handleUnlockResult(msg vaultUnlockResultMsg) tea.Cmd {
 	}
 	m.healthLoaded = true
 	m.mu.Unlock()
-	return nil
+	return m.vaultTickCmd()
 }
 
 // loadClinicalDataCmd consulta pacientes e sessões iniciais em background apenas
@@ -1195,18 +1275,28 @@ func (m *Module) loadClinicalDataCmd() tea.Cmd {
 	}
 }
 
+// zeroPatients sobrescreve todos os registros de pacientes antes de descartar a slice (RF-PSI-03).
+func zeroPatients(patients []contracts.Patient) {
+	for i := range patients {
+		patients[i] = contracts.Patient{}
+	}
+}
+
+// zeroSessions sobrescreve todas as sessões e evoluções clínicas antes de descartar a slice (RF-PSI-03).
+func zeroSessions(sessions []contracts.ClinicalSession) {
+	for i := range sessions {
+		sessions[i] = contracts.ClinicalSession{}
+	}
+}
+
 // handleClinicalDataLoaded atualiza a lista de pacientes somente se o cofre seguir
 // aberto, zerando a mensagem em caso de bloqueio/auto-lock ocorrido durante a carga (RF-PSI-03).
 func (m *Module) handleClinicalDataLoaded(msg clinicalDataLoadedMsg) tea.Cmd {
 	status, open := m.syncVaultState()
 	_ = status
 	if !open {
-		for i := range msg.patients {
-			msg.patients[i] = contracts.Patient{}
-		}
-		for i := range msg.sessions {
-			msg.sessions[i] = contracts.ClinicalSession{}
-		}
+		zeroPatients(msg.patients)
+		zeroSessions(msg.sessions)
 		return nil
 	}
 
@@ -1214,6 +1304,8 @@ func (m *Module) handleClinicalDataLoaded(msg clinicalDataLoadedMsg) tea.Cmd {
 	defer m.mu.Unlock()
 
 	if msg.err != nil {
+		zeroPatients(msg.patients)
+		zeroSessions(msg.sessions)
 		m.clinicalErrMsg = sanitizeRNF02(msg.err.Error())
 		return nil
 	}
@@ -1228,6 +1320,7 @@ func (m *Module) handleClinicalDataLoaded(msg clinicalDataLoadedMsg) tea.Cmd {
 	m.clinicalErrMsg = ""
 
 	if len(m.patients) == 0 {
+		zeroSessions(msg.sessions)
 		m.selectedPatientIdx = 0
 		m.clearSessionsOnlyLocked()
 		return nil
@@ -1251,19 +1344,32 @@ func (m *Module) handleClinicalDataLoaded(msg clinicalDataLoadedMsg) tea.Cmd {
 		return nil
 	}
 
+	zeroSessions(msg.sessions)
 	targetPID := m.patients[newIdx].ID
-	return m.loadSessionsCmd(targetPID)
+	m.sessionsReqSeq++
+	seq := m.sessionsReqSeq
+	return m.loadSessionsWithSeqCmd(targetPID, seq)
 }
 
 // loadSessionsCmd carrega assincronamente as sessões clínicas de patientID quando VaultUnlocked (RF-PSI-04, RNF-05).
 func (m *Module) loadSessionsCmd(patientID int64) tea.Cmd {
+	m.mu.Lock()
+	m.sessionsReqSeq++
+	seq := m.sessionsReqSeq
+	m.mu.Unlock()
+	return m.loadSessionsWithSeqCmd(patientID, seq)
+}
+
+// loadSessionsWithSeqCmd executa vault.ListSessions etiquetando a resposta com seq para descarte de respostas antigas (RNF-05).
+func (m *Module) loadSessionsWithSeqCmd(patientID int64, seq uint64) tea.Cmd {
 	vault := m.vault
 	return func() tea.Msg {
 		if vault == nil || vault.Status() != contracts.VaultUnlocked {
-			return sessionsLoadedMsg{patientID: patientID}
+			return sessionsLoadedMsg{seq: seq, patientID: patientID}
 		}
 		sessions, err := vault.ListSessions(patientID)
 		return sessionsLoadedMsg{
+			seq:       seq,
 			patientID: patientID,
 			sessions:  sessions,
 			err:       err,
@@ -1272,28 +1378,26 @@ func (m *Module) loadSessionsCmd(patientID int64) tea.Cmd {
 }
 
 // handleSessionsLoaded aplica as sessões carregadas apenas se o cofre permanecer
-// aberto e o paciente correspondente ainda estiver selecionado (RF-PSI-03, RF-PSI-04).
+// aberto, a requisição for a mais recente (seq) e o paciente ainda estiver selecionado (RF-PSI-03, RF-PSI-04, RNF-05).
 func (m *Module) handleSessionsLoaded(msg sessionsLoadedMsg) tea.Cmd {
 	_, open := m.syncVaultState()
 	if !open {
-		for i := range msg.sessions {
-			msg.sessions[i] = contracts.ClinicalSession{}
-		}
+		zeroSessions(msg.sessions)
 		return nil
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.selectedPatientIdx < 0 || m.selectedPatientIdx >= len(m.patients) ||
+	if (msg.seq != 0 && msg.seq != m.sessionsReqSeq) ||
+		m.selectedPatientIdx < 0 || m.selectedPatientIdx >= len(m.patients) ||
 		m.patients[m.selectedPatientIdx].ID != msg.patientID {
-		for i := range msg.sessions {
-			msg.sessions[i] = contracts.ClinicalSession{}
-		}
+		zeroSessions(msg.sessions)
 		return nil
 	}
 
 	if msg.err != nil {
+		zeroSessions(msg.sessions)
 		m.clinicalErrMsg = sanitizeRNF02(msg.err.Error())
 		return nil
 	}
@@ -1327,21 +1431,41 @@ func (m *Module) createPatientCmd(codeAlias, status string) tea.Cmd {
 }
 
 // handlePatientCreated atualiza a lista em memória após criação do paciente,
-// seleciona o novo código e dispara a carga de suas sessões (RF-PSI-04).
+// preservando eventual edição de evolução clínica em andamento sem perder sessão/editor (RF-PSI-04).
 func (m *Module) handlePatientCreated(msg patientCreatedMsg) tea.Cmd {
 	_, open := m.syncVaultState()
 	if !open {
 		msg.patient = contracts.Patient{}
-		for i := range msg.patients {
-			msg.patients[i] = contracts.Patient{}
-		}
+		zeroPatients(msg.patients)
 		return nil
 	}
 
 	m.mu.Lock()
 	if msg.err != nil {
+		msg.patient = contracts.Patient{}
+		zeroPatients(msg.patients)
 		m.clinicalErrMsg = sanitizeRNF02(msg.err.Error())
 		m.clinicalStatusMsg = ""
+		m.mu.Unlock()
+		return nil
+	}
+
+	if m.mode == clinicalModeEditEvolution {
+		var editingPID int64
+		if m.selectedPatientIdx >= 0 && m.selectedPatientIdx < len(m.patients) {
+			editingPID = m.patients[m.selectedPatientIdx].ID
+		}
+		m.patients = append([]contracts.Patient(nil), msg.patients...)
+		if editingPID != 0 {
+			for i, p := range m.patients {
+				if p.ID == editingPID {
+					m.selectedPatientIdx = i
+					break
+				}
+			}
+		}
+		m.clinicalStatusMsg = fmt.Sprintf("Paciente %s criado", sanitizeRNF02(msg.patient.CodeAlias))
+		msg.patient = contracts.Patient{}
 		m.mu.Unlock()
 		return nil
 	}
@@ -1388,21 +1512,24 @@ func (m *Module) saveSessionCmd(sess contracts.ClinicalSession, isNew bool) tea.
 }
 
 // handleSessionSaved atualiza a sessão selecionada e o status após persistência,
-// descartando e zerando a carga se o cofre tiver sido trancado no intervalo (RF-PSI-03, RF-PSI-04).
+// zerando e fechando o editor apenas quando SaveSession concluir sem erro, ou mantendo
+// o rascunho aberto em caso de falha para evitar perda de notas (RF-PSI-03, RF-PSI-04).
 func (m *Module) handleSessionSaved(msg sessionSavedMsg) tea.Cmd {
 	_, open := m.syncVaultState()
 	if !open {
 		msg.saved = contracts.ClinicalSession{}
-		for i := range msg.sessions {
-			msg.sessions[i] = contracts.ClinicalSession{}
-		}
+		zeroSessions(msg.sessions)
 		return nil
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	m.savingSession = false
+
 	if msg.err != nil {
+		msg.saved = contracts.ClinicalSession{}
+		zeroSessions(msg.sessions)
 		m.clinicalErrMsg = sanitizeRNF02(msg.err.Error())
 		m.clinicalStatusMsg = ""
 		return nil
@@ -1410,7 +1537,20 @@ func (m *Module) handleSessionSaved(msg sessionSavedMsg) tea.Cmd {
 
 	if m.selectedPatientIdx < 0 || m.selectedPatientIdx >= len(m.patients) ||
 		m.patients[m.selectedPatientIdx].ID != msg.saved.PatientID {
+		msg.saved = contracts.ClinicalSession{}
+		zeroSessions(msg.sessions)
+		if !msg.isNew && m.mode == clinicalModeEditEvolution {
+			m.evolutionEditor.ZeroAndClear()
+			m.editingSessionID = 0
+			m.mode = clinicalModeBrowse
+		}
 		return nil
+	}
+
+	if !msg.isNew && m.mode == clinicalModeEditEvolution {
+		m.evolutionEditor.ZeroAndClear()
+		m.editingSessionID = 0
+		m.mode = clinicalModeBrowse
 	}
 
 	m.sessions = append([]contracts.ClinicalSession(nil), msg.sessions...)
@@ -1431,31 +1571,40 @@ func (m *Module) handleSessionSaved(msg sessionSavedMsg) tea.Cmd {
 }
 
 // loadPersonalHealthCmd busca em background os últimos 7 dias e o registro de hoje
-// do PersonalHealthStore em core.db, operando mesmo com o cofre clínico desmontado (RF-PSI-05, RNF-05).
+// do PersonalHealthStore em core.db com número de sequência contra respostas atrasadas (RF-PSI-05, RNF-05).
 func (m *Module) loadPersonalHealthCmd() tea.Cmd {
+	m.mu.Lock()
+	m.healthReqSeq++
+	seq := m.healthReqSeq
+	m.mu.Unlock()
+
 	health := m.health
 	todayStr := m.nowFn().Format("2006-01-02")
 	return func() tea.Msg {
 		if health == nil {
-			return healthLoadedMsg{}
+			return healthLoadedMsg{seq: seq}
 		}
 		recent, err := health.ListRecentHealthLogs(7)
 		if err != nil {
-			return healthLoadedMsg{err: err}
+			return healthLoadedMsg{seq: seq, err: err}
 		}
 		today, err := health.GetHealthLogByDate(todayStr)
 		if err != nil {
-			return healthLoadedMsg{recent: recent, err: err}
+			return healthLoadedMsg{seq: seq, recent: recent, err: err}
 		}
-		return healthLoadedMsg{recent: recent, today: today}
+		return healthLoadedMsg{seq: seq, recent: recent, today: today}
 	}
 }
 
-// handleHealthLoaded atualiza o cache dos últimos 7 dias e preenche o formulário
-// pessoal caso o usuário ainda não tenha iniciado edições locais (RF-PSI-05).
+// handleHealthLoaded atualiza o cache dos últimos 7 dias ignorando respostas fora de ordem
+// e preenche o formulário pessoal caso o usuário ainda não tenha iniciado edições locais (RF-PSI-05, RNF-05).
 func (m *Module) handleHealthLoaded(msg healthLoadedMsg) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if msg.seq != 0 && msg.seq != m.healthReqSeq {
+		return
+	}
 
 	if msg.err != nil {
 		m.healthErrMsg = sanitizeRNF02(msg.err.Error())

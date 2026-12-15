@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -93,6 +94,7 @@ type Module struct {
 	icsExportDir      string
 	dailyLimitHours   float64
 	transitionMinutes int
+	nowFn             func() time.Time
 
 	mode             viewMode
 	modal            modalState
@@ -104,6 +106,7 @@ type Module struct {
 	preferFirstEvent bool
 	selectEventID    int64
 	nextLocalID      int64
+	loadSeq          uint64
 
 	linksByEventID   map[int64][]contracts.SearchItem
 	completedLessons map[int64]bool
@@ -121,7 +124,15 @@ type Module struct {
 	height int
 
 	reloadPending atomic.Bool
+	busMu         sync.Mutex
+	listenerArmed bool
+	eventSignal   chan struct{}
+	quitCh        chan struct{}
+	quitOnce      sync.Once
 }
+
+// busWakeupMsg sinaliza ao loop TEA que eventos pendentes do EventBus foram recebidos em background (RF-CORE-04, RNF-05).
+type busWakeupMsg struct{}
 
 // newEventForm mantém o estado dos campos e erro de validação do modal de novo evento.
 type newEventForm struct {
@@ -135,6 +146,7 @@ type newEventForm struct {
 
 // eventsLoadedMsg entrega a lista mensal de eventos carregada assincronamente por loadEventsCmd (RNF-05).
 type eventsLoadedMsg struct {
+	seq    uint64
 	events []contracts.CalendarEvent
 	err    error
 }
@@ -212,6 +224,7 @@ func New(cfg Config) *Module {
 		icsExportDir:      exportDir,
 		dailyLimitHours:   dailyLimit,
 		transitionMinutes: transMins,
+		nowFn:             time.Now,
 		mode:              modeDaily,
 		selectedDate:      normalizeDate(time.Now()),
 		preferFirstEvent:  true,
@@ -219,15 +232,46 @@ func New(cfg Config) *Module {
 		completedLessons:  make(map[int64]bool),
 		width:             100,
 		height:            28,
+		eventSignal:       make(chan struct{}, 1),
+		quitCh:            make(chan struct{}),
 	}
 
 	if m.bus != nil {
 		m.bus.Subscribe(contracts.EvtTaskScheduled, func(ev contracts.DomainEvent) {
 			m.reloadPending.Store(true)
+			m.signalBus()
 		})
 	}
 
 	return m
+}
+
+// Close encerra de forma idempotente o listener assíncrono de eventos do barramento (RNF-05).
+func (m *Module) Close() {
+	if m == nil || m.quitCh == nil {
+		return
+	}
+	m.quitOnce.Do(func() {
+		close(m.quitCh)
+	})
+}
+
+// signalBus desperta armBusListenerCmd sem bloquear o publicador do EventBus (RF-CORE-04).
+func (m *Module) signalBus() {
+	select {
+	case m.eventSignal <- struct{}{}:
+	default:
+	}
+}
+
+// localLoc retorna o fuso horário ativo do módulo (nowFn().Location() ou time.Local).
+func (m *Module) localLoc() *time.Location {
+	if m != nil && m.nowFn != nil {
+		if loc := m.nowFn().Location(); loc != nil {
+			return loc
+		}
+	}
+	return time.Local
 }
 
 // ID retorna o identificador único do módulo Calendário (contracts.ModCalendar).
@@ -262,9 +306,16 @@ func (m *Module) IsCapturingText() bool {
 	return m.modal != modalNone
 }
 
-// Init inicia o módulo carregando assincronamente os eventos do período via tea.Cmd (RNF-05).
+// Init inicia o módulo carregando assincronamente os eventos do período e armando o listener do EventBus (RNF-05).
 func (m *Module) Init() tea.Cmd {
-	return m.loadEventsCmd()
+	cmds := []tea.Cmd{m.loadEventsCmd()}
+	if busCmd := m.armBusListenerCmd(); busCmd != nil {
+		cmds = append(cmds, busCmd)
+	}
+	if len(cmds) == 1 {
+		return cmds[0]
+	}
+	return tea.Batch(cmds...)
 }
 
 // OnFocus limpa pendências de recarga e dispara atualização assíncrona ao entrar na aba (RF-CORE-01, RNF-05).
@@ -304,7 +355,7 @@ func (m *Module) ContextualHints() []contracts.KeyHint {
 	}
 }
 
-// Update processa eventos TEA (SIGWINCH, DomainEvent, respostas assíncronas de store/ICS/links e teclas),
+// Update processa eventos TEA (SIGWINCH, DomainEvent, NavigateModulePayload, busWakeupMsg, respostas assíncronas e teclas),
 // disparando novos tea.Cmd quando necessário sem bloquear a UI (RNF-04, RNF-05).
 func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	var cmds []tea.Cmd
@@ -318,37 +369,69 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 			m.height = msg.Height
 		}
 
+	case busWakeupMsg:
+		if busCmd := m.armBusListenerCmd(); busCmd != nil {
+			cmds = append(cmds, busCmd)
+		}
+
 	case contracts.DomainEvent:
 		if msg.Topic == contracts.EvtTaskScheduled {
 			m.reloadPending.Store(false)
 			cmds = append(cmds, m.loadEventsCmd())
 		}
 
+	case contracts.NavigateModulePayload:
+		if msg.Target == contracts.ModCalendar && msg.SubAction == "select_event" && strings.TrimSpace(msg.EntityID) != "" {
+			if targetID, err := strconv.ParseInt(strings.TrimSpace(msg.EntityID), 10, 64); err == nil && targetID > 0 {
+				m.mode = modeDaily
+				m.selectEventID = targetID
+				m.preferFirstEvent = false
+				matched := false
+				for _, ev := range m.events {
+					if ev.ID == targetID {
+						m.selectedDate = normalizeDate(ev.StartTime.In(m.localLoc()))
+						matched = true
+						break
+					}
+				}
+				if matched {
+					m.syncSelectionAfterLoad(&cmds)
+				} else {
+					m.selectedDate = normalizeDate(m.nowTime())
+					cmds = append(cmds, m.loadEventsCmd())
+				}
+			}
+		}
+
 	case eventsLoadedMsg:
+		if msg.seq != 0 && msg.seq != m.loadSeq {
+			break
+		}
 		if msg.err != nil {
 			m.errMsg = msg.err.Error()
 		} else {
 			m.errMsg = ""
-			m.events = msg.events
+			m.events = normalizeEventsLocation(msg.events, m.localLoc())
 			m.syncSelectionAfterLoad(&cmds)
 		}
 
 	case eventCreatedMsg:
 		m.errMsg = ""
+		ev := normalizeEventLocation(msg.event, m.localLoc())
 		if !msg.persisted {
-			m.events = append(m.events, msg.event)
+			m.events = append(m.events, ev)
 		}
-		m.selectEventID = msg.event.ID
+		m.selectEventID = ev.ID
 		m.preferFirstEvent = false
 		if !msg.isTransition {
 			dayEvs := eventsForDay(m.selectedDate, m.events)
-			if diff, otherCtx := detectAdjacentContextDiff(msg.event, dayEvs, m.transitionMinutes); diff {
-				norm := normalizeContextCode(msg.event.Context, false)
+			if diff, otherCtx := detectAdjacentContextDiff(ev, dayEvs, m.transitionMinutes); diff {
+				norm := normalizeContextCode(ev.Context, false)
 				m.transitionBanner = fmt.Sprintf("Contexto %s/%s: use [t] para margem %dm", norm, otherCtx, m.transitionMinutes)
 			} else {
 				m.transitionBanner = ""
 			}
-			m.statusMsg = "Evento criado: " + sanitizeRNF02(msg.event.Title)
+			m.statusMsg = "Evento criado: " + sanitizeRNF02(ev.Title)
 		}
 		if msg.persisted {
 			cmds = append(cmds, m.loadEventsCmd())
@@ -386,14 +469,39 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 
 	case icsImportedMsg:
 		m.errMsg = ""
+		importedCount := msg.imported
+		updatedCount := msg.updated
 		if m.calendar == nil && len(msg.events) > 0 {
-			for _, ev := range msg.events {
-				m.nextLocalID++
-				ev.ID = m.nextLocalID
-				m.events = append(m.events, ev)
+			importedCount = 0
+			updatedCount = 0
+			loc := m.localLoc()
+			for _, rawEv := range msg.events {
+				ev := normalizeEventLocation(rawEv, loc)
+				uid := strings.TrimSpace(ev.ICSUID)
+				replaced := false
+				if uid != "" {
+					for i := range m.events {
+						if strings.TrimSpace(m.events[i].ICSUID) == uid {
+							ev.ID = m.events[i].ID
+							if ev.LinkedTaskID == nil {
+								ev.LinkedTaskID = m.events[i].LinkedTaskID
+							}
+							m.events[i] = ev
+							updatedCount++
+							replaced = true
+							break
+						}
+					}
+				}
+				if !replaced {
+					m.nextLocalID++
+					ev.ID = m.nextLocalID
+					m.events = append(m.events, ev)
+					importedCount++
+				}
 			}
 		}
-		m.statusMsg = fmt.Sprintf("Importado .ics: %d novo(s), %d atualizados", msg.imported, msg.updated)
+		m.statusMsg = fmt.Sprintf("Importado .ics: %d novo(s), %d atualizados", importedCount, updatedCount)
 		if m.calendar != nil {
 			cmds = append(cmds, m.loadEventsCmd())
 		} else {
@@ -493,7 +601,8 @@ func (m *Module) handleKey(msg tea.KeyMsg) tea.Cmd {
 		return m.insertTransitionBuffer()
 
 	case "e":
-		return exportICSCmd(m.calendar, m.events, m.icsExportDir, m.selectedDate)
+		eventsCopy := append([]contracts.CalendarEvent(nil), m.events...)
+		return exportICSCmd(m.calendar, eventsCopy, m.icsExportDir, m.selectedDate)
 
 	case "i":
 		m.openImportICSModal()
@@ -581,7 +690,7 @@ func (m *Module) moveDay(deltaDays int) tea.Cmd {
 	return nil
 }
 
-// openNewEventModal inicializa o formulário de criação pré-preenchendo o horário a partir do slot ou fim do evento selecionado.
+// openNewEventModal inicializa o formulário de criação pré-preenchendo o horário local a partir do slot ou fim do evento selecionado.
 func (m *Module) openNewEventModal() {
 	m.modal = modalNewEvent
 	m.form = newEventForm{
@@ -592,13 +701,14 @@ func (m *Module) openNewEventModal() {
 	}
 
 	if m.mode == modeDaily {
+		loc := m.localLoc()
 		rows := buildDailyRows(m.selectedDate, m.events, m.transitionMinutes)
 		idx := m.clampDailyCursor(rows)
 		if idx >= 0 && idx < len(rows) {
 			if rows[idx].isSlot {
-				m.form.start.SetValue(rows[idx].startTime.Format("15:04"))
+				m.form.start.SetValue(rows[idx].startTime.In(loc).Format("15:04"))
 			} else if !rows[idx].event.EndTime.IsZero() {
-				m.form.start.SetValue(rows[idx].event.EndTime.Format("15:04"))
+				m.form.start.SetValue(rows[idx].event.EndTime.In(loc).Format("15:04"))
 			}
 		}
 	}
@@ -667,7 +777,7 @@ func (m *Module) submitNewEventForm() tea.Cmd {
 	}
 
 	d := normalizeDate(m.selectedDate)
-	start := time.Date(d.Year(), d.Month(), d.Day(), hh, mm, 0, 0, d.Location())
+	start := time.Date(d.Year(), d.Month(), d.Day(), hh, mm, 0, 0, m.localLoc())
 	end := start.Add(time.Duration(durMins) * time.Minute)
 	ctx := validContexts[m.form.ctxIdx%len(validContexts)]
 
@@ -717,7 +827,7 @@ func (m *Module) handleImportModalKey(msg tea.KeyMsg) tea.Cmd {
 }
 
 // insertTransitionBuffer cria uma margem de descompressão (padrão 15m, IsTransitionBuffer=true)
-// logo após o evento selecionado, evitando duplicar margens adjacentes (RF-CAL-03).
+// logo após o evento selecionado, verificando duplicidade em todo m.events (inclusive buffers após meia-noite) (RF-CAL-03).
 func (m *Module) insertTransitionBuffer() tea.Cmd {
 	sel := m.selectedEvent()
 	if sel == nil {
@@ -729,8 +839,7 @@ func (m *Module) insertTransitionBuffer() tea.Cmd {
 		return nil
 	}
 
-	dayEvs := eventsForDay(m.selectedDate, m.events)
-	for _, ev := range dayEvs {
+	for _, ev := range m.events {
 		if ev.IsTransitionBuffer && ev.StartTime.Equal(sel.EndTime) {
 			m.statusMsg = "Margem de transicao ja existe apos este evento"
 			m.transitionBanner = ""
@@ -751,8 +860,8 @@ func (m *Module) insertTransitionBuffer() tea.Cmd {
 	return m.createEventCmd(trans, true)
 }
 
-// completeSelectedDOCLesson publica contracts.EvtLessonCompleted para aulas [DOC] via tea.Cmd,
-// consultando o LinkGraph para resolver PlanID quando disponível (RF-CORE-03, RF-CORE-04, RNF-05).
+// completeSelectedDOCLesson publica contracts.EvtLessonCompleted para aulas [DOC] via tea.Cmd
+// com data normalizada no fuso local, consultando o LinkGraph para resolver PlanID quando disponível (RF-CORE-03, RF-CORE-04, RNF-05).
 func (m *Module) completeSelectedDOCLesson() tea.Cmd {
 	sel := m.selectedEvent()
 	if sel == nil {
@@ -764,6 +873,9 @@ func (m *Module) completeSelectedDOCLesson() tea.Cmd {
 		return nil
 	}
 	evCopy := *sel
+	loc := m.localLoc()
+	evCopy.StartTime = evCopy.StartTime.In(loc)
+	evCopy.EndTime = evCopy.EndTime.In(loc)
 	bus := m.bus
 	links := m.links
 
@@ -823,34 +935,41 @@ func (m *Module) deleteSelectedEvent() tea.Cmd {
 	}
 }
 
-// loadEventsCmd consulta assincronamente via tea.Cmd os eventos do mês atual com margem de 7 dias
-// para cobrir as bordas das grades semanal e mensal (RF-CAL-01, RNF-05).
+// loadEventsCmd consulta assincronamente via tea.Cmd os eventos do mês atual com margem de 7 dias,
+// associando loadSeq crescente para ignorar respostas stale após navegações rápidas (RF-CAL-01, RNF-05).
 func (m *Module) loadEventsCmd() tea.Cmd {
+	m.loadSeq++
+	seq := m.loadSeq
 	store := m.calendar
 	d := normalizeDate(m.selectedDate)
 	firstOfMonth := time.Date(d.Year(), d.Month(), 1, 0, 0, 0, 0, d.Location())
 	rangeStart := firstOfMonth.AddDate(0, 0, -7)
 	rangeEnd := firstOfMonth.AddDate(0, 1, 7)
+	memCopy := append([]contracts.CalendarEvent(nil), m.events...)
 
 	return func() tea.Msg {
 		if store == nil {
-			return eventsLoadedMsg{events: nil}
+			return eventsLoadedMsg{seq: seq, events: memCopy}
 		}
 		events, err := store.ListEventsBetween(rangeStart, rangeEnd)
 		if err != nil {
-			return eventsLoadedMsg{err: fmt.Errorf("carregar agenda: %w", err)}
+			return eventsLoadedMsg{seq: seq, err: fmt.Errorf("carregar agenda: %w", err)}
 		}
-		return eventsLoadedMsg{events: events}
+		return eventsLoadedMsg{seq: seq, events: events}
 	}
 }
 
-// createEventCmd persiste assincronamente um novo evento (ou margem de transição) via tea.Cmd,
-// degradando para ID sequencial em memória se m.calendar for nulo (RF-CAL-03, RNF-05, RNF-06).
+// createEventCmd atribui ICSUID único (quando vazio) e persiste assincronamente um novo evento
+// via tea.Cmd, degradando para ID sequencial em memória se m.calendar for nulo (RF-CAL-03, RF-CAL-05, RNF-05, RNF-06).
 func (m *Module) createEventCmd(ev contracts.CalendarEvent, isTransition bool) tea.Cmd {
 	store := m.calendar
+	m.nextLocalID++
+	localSeq := m.nextLocalID
+	if strings.TrimSpace(ev.ICSUID) == "" {
+		ev.ICSUID = fmt.Sprintf("tui-ws-evt-%d-%d@local", m.nowTime().UTC().UnixNano(), localSeq)
+	}
 	if store == nil {
-		m.nextLocalID++
-		ev.ID = m.nextLocalID
+		ev.ID = localSeq
 		return func() tea.Msg {
 			return eventCreatedMsg{
 				event:        ev,
@@ -873,6 +992,87 @@ func (m *Module) createEventCmd(ev contracts.CalendarEvent, isTransition bool) t
 	}
 }
 
+// armBusListenerCmd arma uma única goroutine TEA aguardando sinais de EvtTaskScheduled em
+// eventSignal (ou encerramento via quitCh) e emitindo busWakeupMsg para recarga reativa (RF-CORE-04, RNF-05).
+func (m *Module) armBusListenerCmd() tea.Cmd {
+	if m.bus == nil {
+		return nil
+	}
+	m.busMu.Lock()
+	if m.listenerArmed {
+		m.busMu.Unlock()
+		return nil
+	}
+	m.listenerArmed = true
+	sig := m.eventSignal
+	quit := m.quitCh
+	m.busMu.Unlock()
+
+	return func() tea.Msg {
+		if quit == nil {
+			<-sig
+			m.busMu.Lock()
+			m.listenerArmed = false
+			m.busMu.Unlock()
+			return busWakeupMsg{}
+		}
+		select {
+		case <-quit:
+			m.busMu.Lock()
+			m.listenerArmed = false
+			m.busMu.Unlock()
+			return nil
+		default:
+		}
+		select {
+		case <-sig:
+			m.busMu.Lock()
+			m.listenerArmed = false
+			m.busMu.Unlock()
+			return busWakeupMsg{}
+		case <-quit:
+			m.busMu.Lock()
+			m.listenerArmed = false
+			m.busMu.Unlock()
+			return nil
+		}
+	}
+}
+
+// nowTime retorna o instante atual usando nowFn (ou time.Now como fallback seguro).
+func (m *Module) nowTime() time.Time {
+	if m != nil && m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+// normalizeEventLocation converte StartTime e EndTime de um evento para loc preservando valores zero.
+func normalizeEventLocation(ev contracts.CalendarEvent, loc *time.Location) contracts.CalendarEvent {
+	if loc == nil {
+		loc = time.Local
+	}
+	if !ev.StartTime.IsZero() {
+		ev.StartTime = ev.StartTime.In(loc)
+	}
+	if !ev.EndTime.IsZero() {
+		ev.EndTime = ev.EndTime.In(loc)
+	}
+	return ev
+}
+
+// normalizeEventsLocation normaliza uma fatia de eventos para loc sem compartilhar o backing array original.
+func normalizeEventsLocation(events []contracts.CalendarEvent, loc *time.Location) []contracts.CalendarEvent {
+	if len(events) == 0 {
+		return nil
+	}
+	out := make([]contracts.CalendarEvent, len(events))
+	for i, ev := range events {
+		out[i] = normalizeEventLocation(ev, loc)
+	}
+	return out
+}
+
 // loadLinksCmd busca assincronamente os vínculos cruzados de eventID no LinkGraph (RF-CORE-03, RNF-05).
 func loadLinksCmd(graph contracts.LinkGraph, eventID int64) tea.Cmd {
 	return func() tea.Msg {
@@ -888,8 +1088,18 @@ func loadLinksCmd(graph contracts.LinkGraph, eventID int64) tea.Cmd {
 	}
 }
 
-// syncSelectionAfterLoad reposiciona dailyCursor após recarga de eventos e dispara loadLinksCmd para o item focado (RF-CORE-03).
+// syncSelectionAfterLoad reposiciona dailyCursor (ajustando selectedDate quando selectEventID pertence a outro dia carregado)
+// e dispara loadLinksCmd para o item focado (RF-CORE-03).
 func (m *Module) syncSelectionAfterLoad(cmds *[]tea.Cmd) {
+	if m.selectEventID != 0 {
+		for _, ev := range m.events {
+			if ev.ID == m.selectEventID {
+				m.selectedDate = normalizeDate(ev.StartTime.In(m.localLoc()))
+				break
+			}
+		}
+	}
+
 	rows := buildDailyRows(m.selectedDate, m.events, m.transitionMinutes)
 	if len(rows) == 0 {
 		m.dailyCursor = 0

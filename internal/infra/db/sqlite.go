@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -47,8 +48,8 @@ type SQLiteStore struct {
 // OpenSQLiteStore resolve o caminho do banco core.db (via caminho explícito,
 // $XDG_DATA_HOME/tui-workspace/core.db ou ~/.local/share/tui-workspace/core.db,
 // conforme RNF-08), cria diretórios pai quando necessário, abre a conexão com
-// SetMaxOpenConns(1), configura os PRAGMAs WAL/busy_timeout/foreign_keys e
-// executa as migrações idempotentes do esquema.
+// DSN contendo _pragma=foreign_keys(1)&_pragma=busy_timeout(5000), define
+// SetMaxOpenConns(1), ativa journal_mode=WAL e executa migrações idempotentes.
 func OpenSQLiteStore(dbPath string, vaultMountPoint string) (*SQLiteStore, error) {
 	resolvedPath, err := resolveCoreDBPath(dbPath)
 	if err != nil {
@@ -66,7 +67,7 @@ func OpenSQLiteStore(dbPath string, vaultMountPoint string) (*SQLiteStore, error
 		mp = filepath.Clean(mp)
 	}
 
-	db, err := sql.Open("sqlite", resolvedPath)
+	db, err := sql.Open("sqlite", appendSQLitePragmasDSN(resolvedPath))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", resolvedPath, err)
 	}
@@ -90,6 +91,17 @@ func OpenSQLiteStore(dbPath string, vaultMountPoint string) (*SQLiteStore, error
 		return nil, err
 	}
 	return store, nil
+}
+
+// appendSQLitePragmasDSN anexa os parâmetros de consulta _pragma=foreign_keys(1) e
+// _pragma=busy_timeout(5000) ao DSN SQLite para garantir integridade referencial e
+// tolerância a contenção desde a abertura da conexão (RNF-08, RNF-06).
+func appendSQLitePragmasDSN(dbPath string) string {
+	sep := "?"
+	if strings.Contains(dbPath, "?") {
+		sep = "&"
+	}
+	return dbPath + sep + "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
 }
 
 // Close fecha o handle subjacente do banco SQLite core.db.
@@ -156,7 +168,9 @@ func configureSQLitePragmas(db *sql.DB) error {
 	return nil
 }
 
-// migrate executa de maneira idempotente a criação das 13 tabelas e índices do core.db.
+// migrate executa de maneira idempotente a criação das 13 tabelas e índices do
+// core.db, incluindo deduplicação prévia e índices únicos para notas de alunos
+// (RF-DOC-04) e bookmarks de arquivos (RF-ARQ-04).
 func (s *SQLiteStore) migrate() error {
 	stmts := []string{
 		// 1. tasks: tarefas, subtarefas (parent_task_id em cascata) e contador de adiamentos TDAH (RF-TDAH-01 a RF-TDAH-07).
@@ -234,6 +248,8 @@ func (s *SQLiteStore) migrate() error {
 			absences INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_student_grades_class ON student_grades(class_id);`,
+		`DELETE FROM student_grades WHERE id NOT IN (SELECT MAX(id) FROM student_grades GROUP BY class_id, student_identifier, evaluation_name);`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_student_grades_unique ON student_grades(class_id, student_identifier, evaluation_name);`,
 
 		// 7. teaching_materials: repositório de slides, listas e provas indexado por tags JSON (RF-DOC-05).
 		`CREATE TABLE IF NOT EXISTS teaching_materials (
@@ -319,6 +335,67 @@ func (s *SQLiteStore) migrate() error {
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate sqlite schema: %w", err)
+		}
+	}
+	if err := deduplicateFileBookmarks(s.db); err != nil {
+		return fmt.Errorf("deduplicate file bookmarks: %w", err)
+	}
+	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_file_bookmarks_path ON file_bookmarks(path);`); err != nil {
+		return fmt.Errorf("create file_bookmarks unique index: %w", err)
+	}
+	return nil
+}
+
+// deduplicateFileBookmarks normaliza caminhos existentes em file_bookmarks e
+// remove eventuais duplicatas mantendo o registro mais recente por caminho
+// normalizado antes da criação do índice único (RF-ARQ-04).
+func deduplicateFileBookmarks(db *sql.DB) error {
+	rows, err := db.Query(`SELECT id, path FROM file_bookmarks ORDER BY id DESC`)
+	if err != nil {
+		return err
+	}
+	type bmRow struct {
+		id   int64
+		path string
+	}
+	var toDelete []int64
+	var toUpdate []bmRow
+	seen := make(map[string]bool)
+
+	for rows.Next() {
+		var id int64
+		var rawPath string
+		if err := rows.Scan(&id, &rawPath); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		clean := strings.TrimSpace(rawPath)
+		if clean != "" {
+			clean = filepath.Clean(clean)
+		}
+		if seen[clean] {
+			toDelete = append(toDelete, id)
+			continue
+		}
+		seen[clean] = true
+		if clean != rawPath {
+			toUpdate = append(toUpdate, bmRow{id: id, path: clean})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	for _, id := range toDelete {
+		if _, err := db.Exec(`DELETE FROM file_bookmarks WHERE id = ?`, id); err != nil {
+			return err
+		}
+	}
+	for _, u := range toUpdate {
+		if _, err := db.Exec(`UPDATE file_bookmarks SET path = ? WHERE id = ?`, u.path, u.id); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -558,14 +635,24 @@ func (s *SQLiteStore) DeleteTask(id int64) error {
 }
 
 // IncrementPostpone incrementa atomicamente o contador postpone_count de uma
-// tarefa para detecção de "Tarefas Zumbis" (RF-TDAH-07) e devolve o estado atualizado.
+// tarefa promovendo status para 'ZOMBIE' em SQL quando postpone_count + 1 >= 3
+// (RF-TDAH-07) e devolve o estado atualizado.
 func (s *SQLiteStore) IncrementPostpone(id int64) (contracts.Task, error) {
-	res, err := s.db.Exec(`UPDATE tasks SET postpone_count = postpone_count + 1 WHERE id = ?`, id)
+	res, err := s.db.Exec(
+		`UPDATE tasks
+		 SET postpone_count = postpone_count + 1,
+		     status = CASE WHEN postpone_count + 1 >= 3 THEN 'ZOMBIE' ELSE status END
+		 WHERE id = ?`,
+		id,
+	)
 	if err != nil {
 		return contracts.Task{}, fmt.Errorf("increment postpone %d: %w", id, err)
 	}
 	affected, err := res.RowsAffected()
-	if err == nil && affected == 0 {
+	if err != nil {
+		return contracts.Task{}, fmt.Errorf("increment postpone rows affected %d: %w", id, err)
+	}
+	if affected == 0 {
 		return contracts.Task{}, fmt.Errorf("task %d: %w", id, sql.ErrNoRows)
 	}
 	return s.GetTask(id)
@@ -597,9 +684,11 @@ func (s *SQLiteStore) ListSubtasks(parentID int64) ([]contracts.Task, error) {
 	return out, nil
 }
 
-// ListRoutines retorna os itens do checklist de rotina recorrente ordenados por sort_order e ID (RF-TDAH-06).
+// ListRoutines retorna os itens do checklist de rotina recorrente ordenados por
+// sort_order e ID, marcando Done = false quando today não é vazio e reset_date
+// difere de today (RF-TDAH-06).
 func (s *SQLiteStore) ListRoutines(today string) ([]contracts.RoutineItem, error) {
-	_ = today
+	todayStr := strings.TrimSpace(today)
 	rows, err := s.db.Query(
 		`SELECT id, title, done, reset_date, sort_order FROM routine_items ORDER BY sort_order ASC, id ASC`,
 	)
@@ -616,6 +705,9 @@ func (s *SQLiteStore) ListRoutines(today string) ([]contracts.RoutineItem, error
 			return nil, fmt.Errorf("scan routine item: %w", err)
 		}
 		item.Done = doneInt != 0
+		if todayStr != "" && item.ResetDate != todayStr {
+			item.Done = false
+		}
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -756,7 +848,8 @@ func (s *SQLiteStore) DeleteEvent(id int64) error {
 }
 
 // ListEventsBetween retorna eventos que sobrepõem o intervalo [start, end) (ou
-// contêm o instante quando start == end), ordenados por start_time e ID (RF-CAL-01).
+// contêm o instante quando start == end), utilizando limite superior estrito
+// start_time < ? para eventos de duração zero (RF-CAL-01).
 func (s *SQLiteStore) ListEventsBetween(start, end time.Time) ([]contracts.CalendarEvent, error) {
 	if end.Before(start) {
 		return nil, nil
@@ -775,7 +868,7 @@ func (s *SQLiteStore) ListEventsBetween(start, end time.Time) ([]contracts.Calen
 	} else {
 		query = `SELECT id, title, context, start_time, end_time, is_transition_buffer, linked_task_id, ics_uid
 			FROM calendar_events
-			WHERE (end_time > ? AND start_time < ?) OR (start_time = end_time AND start_time >= ? AND start_time <= ?)
+			WHERE (end_time > ? AND start_time < ?) OR (start_time = end_time AND start_time >= ? AND start_time < ?)
 			ORDER BY start_time ASC, id ASC`
 		args = []any{startStr, endStr, startStr, endStr}
 	}
@@ -823,8 +916,25 @@ func (s *SQLiteStore) FindByICSUID(uid string) (*contracts.CalendarEvent, error)
 
 // --- Implementação de BookmarkStore (RF-ARQ-04) ---
 
-// AddBookmark persiste um marcador virtual de arquivo ou diretório com tags JSON em file_bookmarks (RF-ARQ-04).
+// AddBookmark normaliza o caminho, rejeita caminhos dentro do cofre clínico com
+// contracts.ErrClinicalPrivacyViolation (RF-PSI-06) e faz upsert/deduplicação
+// pelo caminho normalizado em file_bookmarks (RF-ARQ-04).
 func (s *SQLiteStore) AddBookmark(b contracts.FileBookmark) (contracts.FileBookmark, error) {
+	cleanPath := strings.TrimSpace(b.Path)
+	if cleanPath != "" {
+		cleanPath = filepath.Clean(cleanPath)
+	}
+	if cleanPath == "" || cleanPath == "." {
+		return contracts.FileBookmark{}, errors.New("bookmark path cannot be empty")
+	}
+	b.Path = cleanPath
+
+	if s.vaultMountPoint != "" && (containsVaultPath(b.Path, s.vaultMountPoint) ||
+		containsVaultPath(b.Alias, s.vaultMountPoint) ||
+		containsVaultPathSlice(b.Tags, s.vaultMountPoint)) {
+		return contracts.FileBookmark{}, contracts.ErrClinicalPrivacyViolation
+	}
+
 	if b.CreatedAt.IsZero() {
 		b.CreatedAt = time.Now().UTC()
 	} else {
@@ -832,18 +942,24 @@ func (s *SQLiteStore) AddBookmark(b contracts.FileBookmark) (contracts.FileBookm
 	}
 	tagsJSON := encodeStringSlice(b.Tags)
 
-	res, err := s.db.Exec(
-		`INSERT INTO file_bookmarks (path, alias, tags, created_at) VALUES (?, ?, ?, ?)`,
+	if _, err := s.db.Exec(
+		`INSERT INTO file_bookmarks (path, alias, tags, created_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(path) DO UPDATE SET
+			alias = excluded.alias,
+			tags = excluded.tags`,
 		b.Path, b.Alias, tagsJSON, formatTime(b.CreatedAt),
-	)
-	if err != nil {
+	); err != nil {
 		return contracts.FileBookmark{}, fmt.Errorf("add bookmark: %w", err)
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return contracts.FileBookmark{}, err
+
+	var createdRaw string
+	if err := s.db.QueryRow(`SELECT id, created_at FROM file_bookmarks WHERE path = ?`, b.Path).Scan(&b.ID, &createdRaw); err != nil {
+		return contracts.FileBookmark{}, fmt.Errorf("fetch bookmark id: %w", err)
 	}
-	b.ID = id
+	if t, err := parseTime(createdRaw); err == nil {
+		b.CreatedAt = t
+	}
 	return b, nil
 }
 
@@ -884,10 +1000,12 @@ func (s *SQLiteStore) ListBookmarks() ([]contracts.FileBookmark, error) {
 
 // --- Implementação de PersonalHealthStore (RF-PSI-05, isolado dos prontuários clínicos) ---
 
-// UpsertHealthLog insere ou atualiza o registro diário de saúde pessoal do usuário
-// em health_personal_logs (sono, energia, humor e medicação), usando a data YYYY-MM-DD como chave única (RF-PSI-05).
+// UpsertHealthLog normaliza log.Date com strings.TrimSpace e insere ou atualiza
+// o registro diário de saúde pessoal do usuário em health_personal_logs (sono,
+// energia, humor e medicação), usando a data YYYY-MM-DD como chave única (RF-PSI-05).
 func (s *SQLiteStore) UpsertHealthLog(log contracts.HealthPersonalLog) (contracts.HealthPersonalLog, error) {
-	if strings.TrimSpace(log.Date) == "" {
+	log.Date = strings.TrimSpace(log.Date)
+	if log.Date == "" {
 		log.Date = time.Now().Format("2006-01-02")
 	}
 	_, err := s.db.Exec(
@@ -942,8 +1060,9 @@ func (s *SQLiteStore) ListRecentHealthLogs(limit int) ([]contracts.HealthPersona
 }
 
 // GetHealthLogByDate busca o registro de saúde pessoal de uma data específica
-// (YYYY-MM-DD), retornando nil sem erro quando inexistente (RF-PSI-05).
+// normalizada (YYYY-MM-DD), retornando nil sem erro quando inexistente (RF-PSI-05).
 func (s *SQLiteStore) GetHealthLogByDate(date string) (*contracts.HealthPersonalLog, error) {
+	date = strings.TrimSpace(date)
 	row := s.db.QueryRow(
 		`SELECT id, date, sleep_hours, sleep_quality, energy_level, mood_score, medication_taken, notes
 		 FROM health_personal_logs WHERE date = ?`,
@@ -1117,7 +1236,9 @@ func (s *SQLiteStore) ListStudentGrades(classID int64) ([]contracts.StudentGrade
 }
 
 // SaveStudentGrade insere ou atualiza um lançamento de nota/frequência na planilha
-// docente, retornando sql.ErrNoRows se ID > 0 não existir (RF-DOC-04).
+// docente (fazendo upsert por (class_id, student_identifier, evaluation_name)
+// quando grade.ID == 0 para evitar duplicatas, ou retornando sql.ErrNoRows se
+// ID > 0 não existir) (RF-DOC-04).
 func (s *SQLiteStore) SaveStudentGrade(grade contracts.StudentGrade) (contracts.StudentGrade, error) {
 	if grade.ID > 0 {
 		res, err := s.db.Exec(
@@ -1130,25 +1251,32 @@ func (s *SQLiteStore) SaveStudentGrade(grade contracts.StudentGrade) (contracts.
 			return contracts.StudentGrade{}, fmt.Errorf("update student grade %d: %w", grade.ID, err)
 		}
 		affected, err := res.RowsAffected()
-		if err == nil && affected == 0 {
+		if err != nil {
+			return contracts.StudentGrade{}, fmt.Errorf("update student grade %d rows affected: %w", grade.ID, err)
+		}
+		if affected == 0 {
 			return contracts.StudentGrade{}, fmt.Errorf("student grade %d: %w", grade.ID, sql.ErrNoRows)
 		}
 		return grade, nil
 	}
 
-	res, err := s.db.Exec(
+	if _, err := s.db.Exec(
 		`INSERT INTO student_grades (class_id, student_identifier, evaluation_name, score, weight, absences)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(class_id, student_identifier, evaluation_name) DO UPDATE SET
+			score = excluded.score,
+			weight = excluded.weight,
+			absences = excluded.absences`,
 		grade.ClassID, grade.StudentIdentifier, grade.EvaluationName, grade.Score, grade.Weight, grade.Absences,
-	)
-	if err != nil {
-		return contracts.StudentGrade{}, fmt.Errorf("insert student grade: %w", err)
+	); err != nil {
+		return contracts.StudentGrade{}, fmt.Errorf("upsert student grade: %w", err)
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return contracts.StudentGrade{}, err
+	if err := s.db.QueryRow(
+		`SELECT id FROM student_grades WHERE class_id = ? AND student_identifier = ? AND evaluation_name = ?`,
+		grade.ClassID, grade.StudentIdentifier, grade.EvaluationName,
+	).Scan(&grade.ID); err != nil {
+		return contracts.StudentGrade{}, fmt.Errorf("fetch student grade id: %w", err)
 	}
-	grade.ID = id
 	return grade, nil
 }
 
@@ -1397,7 +1525,8 @@ func (s *SQLiteStore) DeleteSnippet(id int64) error {
 
 // isClinicalSearchItem verifica se o item pertence ao módulo clínico (ModHealthPsi),
 // usa prefixo "psi:", referencia tipos de prontuário ("patient", "clinical_session")
-// ou menciona o ponto de montagem do cofre clínico (RF-PSI-06).
+// ou menciona o ponto de montagem do cofre clínico (inclusive em Tags e com
+// normalização de //, /./ e /../ via containsVaultPath) (RF-PSI-06).
 func (s *SQLiteStore) isClinicalSearchItem(item contracts.SearchItem) bool {
 	if item.Module == contracts.ModHealthPsi ||
 		strings.EqualFold(strings.TrimSpace(string(item.Module)), string(contracts.ModHealthPsi)) {
@@ -1408,14 +1537,20 @@ func (s *SQLiteStore) isClinicalSearchItem(item contracts.SearchItem) bool {
 		return true
 	}
 	etLower := strings.ToLower(strings.TrimSpace(item.EntityType))
-	if etLower == "patient" || etLower == "clinical_session" {
+	if etLower == "patient" || etLower == "clinical_session" || etLower == string(contracts.ModHealthPsi) || etLower == "psi" {
 		return true
 	}
+	for _, tag := range item.Tags {
+		tl := strings.ToLower(strings.TrimSpace(tag))
+		if strings.HasPrefix(tl, "psi:") || tl == string(contracts.ModHealthPsi) {
+			return true
+		}
+	}
 	if s.vaultMountPoint != "" {
-		mpLower := strings.ToLower(s.vaultMountPoint)
-		if strings.Contains(strings.ToLower(item.Snippet), mpLower) ||
-			strings.Contains(strings.ToLower(item.Title), mpLower) ||
-			strings.Contains(idLower, mpLower) {
+		if containsVaultPath(item.ID, s.vaultMountPoint) ||
+			containsVaultPath(item.Title, s.vaultMountPoint) ||
+			containsVaultPath(item.Snippet, s.vaultMountPoint) ||
+			containsVaultPathSlice(item.Tags, s.vaultMountPoint) {
 			return true
 		}
 	}
@@ -1466,9 +1601,13 @@ func (s *SQLiteStore) Delete(id string) error {
 
 // Query executa busca lexical por múltiplos tokens (conjunção AND, sem diferenciar
 // maiúsculas/minúsculas) sobre título, trecho, tipo, módulo e tags de search_index
-// (RF-CORE-02). Aplica dupla filtragem (em SQL e via isClinicalSearchItem em memória)
-// para garantir a barreira clínica mesmo diante de registros inseridos fora da API (RF-PSI-06).
+// (RF-CORE-02). Aplica barreira clínica com containsVaultPath no termo buscado,
+// filtragem SQL e isClinicalSearchItem em memória (RF-PSI-06).
 func (s *SQLiteStore) Query(text string, limit int) ([]contracts.SearchItem, error) {
+	if s.vaultMountPoint != "" && containsVaultPath(text, s.vaultMountPoint) {
+		return nil, nil
+	}
+
 	rows, err := s.db.Query(
 		`SELECT id, module, entity_type, title, snippet, tags
 		 FROM search_index
@@ -1494,7 +1633,7 @@ func (s *SQLiteStore) Query(text string, limit int) ([]contracts.SearchItem, err
 		item.Module = contracts.ModuleID(modStr)
 		item.Tags = decodeStringSlice(tagsRaw)
 
-		if s.isClinicalSearchItem(item) {
+		if s.isClinicalSearchItem(item) || (s.vaultMountPoint != "" && containsVaultPath(tagsRaw, s.vaultMountPoint)) {
 			continue
 		}
 
@@ -1533,8 +1672,8 @@ func (s *SQLiteStore) Link(sourceType, sourceID, targetType, targetID string) er
 }
 
 // LinkWithRelation cria de forma idempotente um vínculo polimórfico rotulado por
-// relation em entity_links (RF-CORE-03). Rejeita referências clínicas com
-// contracts.ErrClinicalPrivacyViolation para preservar o isolamento do cofre (RF-PSI-06).
+// relation em entity_links (RF-CORE-03). Rejeita referências clínicas ou caminhos
+// no cofre (via isClinicalLinkRef) com contracts.ErrClinicalPrivacyViolation (RF-PSI-06).
 func (s *SQLiteStore) LinkWithRelation(sourceType, sourceID, targetType, targetID, relation string) error {
 	st := strings.TrimSpace(sourceType)
 	sid := strings.TrimSpace(sourceID)
@@ -1545,7 +1684,7 @@ func (s *SQLiteStore) LinkWithRelation(sourceType, sourceID, targetType, targetI
 	if st == "" || sid == "" || tt == "" || tid == "" {
 		return errors.New("link source and target types/IDs must be non-empty")
 	}
-	if isClinicalLinkRef(st, sid) || isClinicalLinkRef(tt, tid) {
+	if s.isClinicalLinkRef(st, sid) || s.isClinicalLinkRef(tt, tid) {
 		return contracts.ErrClinicalPrivacyViolation
 	}
 
@@ -1561,16 +1700,17 @@ func (s *SQLiteStore) LinkWithRelation(sourceType, sourceID, targetType, targetI
 }
 
 // GetLinks consulta bidirecionalmente entity_links para entityType/entityID,
-// deduplica os pares conectados, resolve seus metadados e filtra qualquer
-// referência clínica (RF-CORE-03, RF-PSI-06).
+// rejeitando referências clínicas ou caminhos do cofre com
+// contracts.ErrClinicalPrivacyViolation, deduplica os pares conectados, resolve
+// seus metadados e omite referências clínicas nos resultados (RF-CORE-03, RF-PSI-06).
 func (s *SQLiteStore) GetLinks(entityType, entityID string) ([]contracts.SearchItem, error) {
 	et := strings.TrimSpace(entityType)
 	eid := strings.TrimSpace(entityID)
 	if et == "" || eid == "" {
 		return nil, nil
 	}
-	if isClinicalLinkRef(et, eid) {
-		return nil, nil
+	if s.isClinicalLinkRef(et, eid) {
+		return nil, contracts.ErrClinicalPrivacyViolation
 	}
 
 	type linkPeer struct {
@@ -1612,7 +1752,7 @@ func (s *SQLiteStore) GetLinks(entityType, entityID string) ([]contracts.SearchI
 	seen := make(map[string]bool, len(peers))
 	var out []contracts.SearchItem
 	for _, p := range peers {
-		if isClinicalLinkRef(p.peerType, p.peerID) {
+		if s.isClinicalLinkRef(p.peerType, p.peerID) {
 			continue
 		}
 		key := p.peerType + ":" + p.peerID
@@ -1687,18 +1827,18 @@ func (s *SQLiteStore) resolveLinkedItem(entityType, entityID, relation string) c
 			}
 		}
 	case "file":
-		var path, alias string
-		if err := s.db.QueryRow(`SELECT path, alias FROM file_bookmarks WHERE id = ?`, entityID).Scan(&path, &alias); err == nil {
+		var filePath, alias string
+		if err := s.db.QueryRow(`SELECT path, alias FROM file_bookmarks WHERE id = ?`, entityID).Scan(&filePath, &alias); err == nil {
 			title := alias
 			if title == "" {
-				title = path
+				title = filePath
 			}
 			return contracts.SearchItem{
 				ID:         "file:" + entityID,
 				Module:     contracts.ModFiles,
 				EntityType: "file",
 				Title:      title,
-				Snippet:    path,
+				Snippet:    filePath,
 			}
 		}
 	case "snippet":
@@ -1733,15 +1873,118 @@ func (s *SQLiteStore) resolveLinkedItem(entityType, entityID, relation string) c
 	}
 }
 
-// isClinicalLinkRef identifica referências a entidades ou identificadores clínicos
-// que não podem participar do grafo de vínculos em core.db (RF-PSI-06).
-func isClinicalLinkRef(entityType, entityID string) bool {
+// isClinicalLinkRef identifica referências a entidades, identificadores clínicos
+// ou caminhos dentro de s.vaultMountPoint que não podem participar do grafo de
+// vínculos em core.db (RF-PSI-06).
+func (s *SQLiteStore) isClinicalLinkRef(entityType, entityID string) bool {
 	et := strings.ToLower(strings.TrimSpace(entityType))
 	eid := strings.ToLower(strings.TrimSpace(entityID))
 	if et == "patient" || et == "clinical_session" || et == string(contracts.ModHealthPsi) || et == "psi" {
 		return true
 	}
-	return strings.HasPrefix(eid, "psi:")
+	if strings.HasPrefix(eid, "psi:") {
+		return true
+	}
+	if s.vaultMountPoint != "" && (containsVaultPath(entityType, s.vaultMountPoint) || containsVaultPath(entityID, s.vaultMountPoint)) {
+		return true
+	}
+	return false
+}
+
+// containsVaultPath verifica se text contém ou referencia o caminho mountPoint
+// (ou subcaminho interno) após normalização de barras duplicadas //, segmentos /./
+// e travessias /../, sem diferenciar maiúsculas/minúsculas (RF-PSI-06).
+func containsVaultPath(text, mountPoint string) bool {
+	mp := normalizeSlashPath(mountPoint)
+	if mp == "" || mp == "/" || mp == "." {
+		return false
+	}
+	mpLower := strings.ToLower(mp)
+	normText := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(text), "\\", "/"))
+	if normText == "" {
+		return false
+	}
+
+	if checkVaultCandidate(normText, mpLower) {
+		return true
+	}
+
+	for i := 0; i < len(normText); i++ {
+		if normText[i] != '/' {
+			continue
+		}
+		if i > 0 && !isPathTokenDelimiter(normText[i-1]) {
+			continue
+		}
+		rest := normText[i:]
+		restLine := rest
+		if lineEnd := strings.IndexAny(rest, "\r\n"); lineEnd >= 0 {
+			restLine = rest[:lineEnd]
+		}
+		if checkVaultCandidate(restLine, mpLower) {
+			return true
+		}
+		tok := rest
+		if end := strings.IndexAny(rest, " \t\r\n\"'()[]{}<>,;?"); end >= 0 {
+			tok = rest[:end]
+		}
+		if tok != "" && checkVaultCandidate(tok, mpLower) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsVaultPathSlice verifica se qualquer item de items referencia
+// mountPoint via containsVaultPath (RF-PSI-06).
+func containsVaultPathSlice(items []string, mountPoint string) bool {
+	for _, it := range items {
+		if containsVaultPath(it, mountPoint) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeSlashPath converte separadores para '/' e aplica path.Clean para
+// resolver //, /./ e /../ (RF-PSI-06).
+func normalizeSlashPath(p string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	if s == "" {
+		return ""
+	}
+	return path.Clean(s)
+}
+
+// checkVaultCandidate normaliza cand com path.Clean (e remove prefixo //localhost
+// de URIs file://localhost/...) e testa correspondência com mpLower (RF-PSI-06).
+func checkVaultCandidate(cand, mpLower string) bool {
+	if matchesVaultPrefix(path.Clean(cand), mpLower) {
+		return true
+	}
+	if strings.HasPrefix(cand, "//localhost/") {
+		stripped := strings.TrimPrefix(cand, "//localhost")
+		if matchesVaultPrefix(path.Clean(stripped), mpLower) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesVaultPrefix verifica igualdade exata ou subcaminho direto sob mpLower (RF-PSI-06).
+func matchesVaultPrefix(cleanedLower, mpLower string) bool {
+	return cleanedLower == mpLower || strings.HasPrefix(cleanedLower, mpLower+"/")
+}
+
+// isPathTokenDelimiter indica se o byte b delimita o início de um caminho
+// embutido em texto ou URI (RF-PSI-06).
+func isPathTokenDelimiter(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', '"', '\'', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', ':', '=':
+		return true
+	default:
+		return false
+	}
 }
 
 // moduleFromContext mapeia um código de contexto (DOC, DEV, TDAH) para o ModuleID

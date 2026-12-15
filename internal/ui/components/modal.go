@@ -50,8 +50,11 @@ func OverlayModal(styles *ui.Styles, background string, title string, body strin
 		innerModalWidth = 1
 	}
 
-	wrappedBody := ansi.Wrap(strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\t", "    "), innerModalWidth, "")
-	bodyLines := strings.Split(wrappedBody, "\n")
+	normalizedBody := strings.ReplaceAll(body, "\r\n", "\n")
+	normalizedBody = strings.ReplaceAll(normalizedBody, "\r", "")
+	normalizedBody = strings.ReplaceAll(normalizedBody, "\t", "    ")
+	wrappedBody := ansi.Wrap(normalizedBody, innerModalWidth, "")
+	bodyLines := propagateSGRLines(strings.Split(wrappedBody, "\n"))
 
 	modalHeight := len(bodyLines) + 2
 	if modalHeight < 4 && termHeight >= 4 {

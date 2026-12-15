@@ -1,12 +1,14 @@
 package files
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -174,6 +176,10 @@ func runFileOpStepCmd(job fileOpJob, search contracts.SearchRegistry, vaultMount
 				_ = search.Delete("file:" + filepath.Clean(target.Path))
 			}
 		case opDelete:
+			if isProtectedDeletePath(target.Path, vaultMount) {
+				opErr = fmt.Errorf("remocao bloqueada para caminho protegido: %s", target.Name)
+				break
+			}
 			opErr = os.RemoveAll(target.Path)
 			if opErr == nil && search != nil && !isInsideVault(target.Path, vaultMount) {
 				_ = search.Delete("file:" + filepath.Clean(target.Path))
@@ -220,56 +226,176 @@ func runFileOpStepCmd(job fileOpJob, search contracts.SearchRegistry, vaultMount
 	}
 }
 
-// executeCopyTarget copia recursivamente target para destDir impedindo autoinclusão de diretórios (RF-ARQ-01).
+// isProtectedDeletePath impede a remoção recursiva de '/', do ponto de montagem do Cofre Clínico
+// ou de qualquer diretório ancestral do cofre (RF-ARQ-01, RF-PSI-01).
+func isProtectedDeletePath(targetPath, vaultMount string) bool {
+	if strings.TrimSpace(targetPath) == "" {
+		return true
+	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		absTarget = filepath.Clean(targetPath)
+	}
+	cleanTarget := filepath.Clean(absTarget)
+	if cleanTarget == string(filepath.Separator) {
+		return true
+	}
+	resTarget := resolveExistingPath(cleanTarget)
+	if resTarget == string(filepath.Separator) {
+		return true
+	}
+
+	if strings.TrimSpace(vaultMount) == "" {
+		return false
+	}
+	absVault, err := filepath.Abs(vaultMount)
+	if err != nil {
+		absVault = filepath.Clean(vaultMount)
+	}
+	cleanVault := filepath.Clean(absVault)
+	resVault := resolveExistingPath(cleanVault)
+
+	return checkPrefixPath(cleanVault, cleanTarget) ||
+		checkPrefixPath(cleanVault, resTarget) ||
+		checkPrefixPath(resVault, cleanTarget) ||
+		checkPrefixPath(resVault, resTarget)
+}
+
+// resolveExistingPath resolve symlinks de p quando existente ou a partir de seu ancestral mais próximo.
+func resolveExistingPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if res, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(res)
+	}
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		base := filepath.Base(cur)
+		if parent == cur {
+			break
+		}
+		tail = append([]string{base}, tail...)
+		cur = parent
+		if res, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{res}, tail...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+	return filepath.Clean(abs)
+}
+
+// isSameOrCyclicTarget verifica por os.SameFile e resolução de symlinks se src e dst
+// representam o mesmo arquivo ou se dst reside dentro do próprio diretório src.
+func isSameOrCyclicTarget(src, dst string, isDir bool) (same bool, cyclic bool) {
+	cleanSrc := filepath.Clean(src)
+	cleanDst := filepath.Clean(dst)
+	if cleanSrc == cleanDst {
+		return true, false
+	}
+	if sL, errS := os.Lstat(cleanSrc); errS == nil {
+		if dL, errD := os.Lstat(cleanDst); errD == nil && os.SameFile(sL, dL) {
+			return true, false
+		}
+	}
+	if sInfo, errS := os.Stat(cleanSrc); errS == nil {
+		if dInfo, errD := os.Stat(cleanDst); errD == nil && os.SameFile(sInfo, dInfo) {
+			return true, false
+		}
+		if sInfo.IsDir() {
+			isDir = true
+		}
+	}
+	resSrc := resolveExistingPath(cleanSrc)
+	resDst := resolveExistingPath(cleanDst)
+	if resSrc == resDst {
+		return true, false
+	}
+	if isDir && (checkPrefixPath(cleanDst, cleanSrc) || checkPrefixPath(resDst, resSrc)) {
+		return false, true
+	}
+	return false, false
+}
+
+// executeCopyTarget copia recursivamente target para destDir impedindo mesmo arquivo e autoinclusão (RF-ARQ-01).
 func executeCopyTarget(target fileOpTarget, destDir string) error {
 	src := filepath.Clean(target.Path)
 	dst := filepath.Join(filepath.Clean(destDir), target.Name)
-	if src == dst {
+	same, cyclic := isSameOrCyclicTarget(src, dst, target.IsDir)
+	if same {
 		return fmt.Errorf("origem e destino identicos: %s", target.Name)
 	}
-	if target.IsDir && checkPrefixPath(dst, src) {
+	if cyclic {
 		return fmt.Errorf("nao e possivel copiar diretorio para dentro de si mesmo")
 	}
 	return copyRecursive(src, dst)
 }
 
-// executeMoveTarget move target para destDir via os.Rename e usa cópia + remoção quando cruzar dispositivos (RF-ARQ-01).
+// executeMoveTarget move target para destDir via os.Rename e só recorre a cópia + remoção em syscall.EXDEV (RF-ARQ-01).
 func executeMoveTarget(target fileOpTarget, destDir string) error {
 	src := filepath.Clean(target.Path)
 	dst := filepath.Join(filepath.Clean(destDir), target.Name)
-	if src == dst {
+	same, cyclic := isSameOrCyclicTarget(src, dst, target.IsDir)
+	if same {
 		return fmt.Errorf("origem e destino identicos: %s", target.Name)
 	}
-	if target.IsDir && checkPrefixPath(dst, src) {
+	if cyclic {
 		return fmt.Errorf("nao e possivel mover diretorio para dentro de si mesmo")
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	if err := os.Rename(src, dst); err == nil {
+	err := os.Rename(src, dst)
+	if err == nil {
 		return nil
 	}
-	// Fallback entre dispositivos distintos: copia recursivamente e remove a origem.
+	if !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	// Fallback estrito entre dispositivos distintos: copia recursivamente e remove a origem.
 	if err := copyRecursive(src, dst); err != nil {
 		return err
 	}
 	return os.RemoveAll(src)
 }
 
-// copyRecursive copia arquivos regulares, symlinks resolvidos e subdiretórios preservando permissões.
+// copyRecursive copia arquivos regulares e subdiretórios, preserva symlinks sem recursão
+// cíclica e rejeita arquivos especiais ou sobreposição com o mesmo inode (RF-ARQ-01).
 func copyRecursive(src, dst string) error {
 	info, err := os.Lstat(src)
 	if err != nil {
 		return err
 	}
+
 	if info.Mode()&os.ModeSymlink != 0 {
-		realInfo, statErr := os.Stat(src)
-		if statErr == nil {
-			info = realInfo
+		linkTarget, err := os.Readlink(src)
+		if err != nil {
+			return err
 		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		if dstLInfo, statErr := os.Lstat(dst); statErr == nil {
+			if os.SameFile(info, dstLInfo) {
+				return fmt.Errorf("origem e destino identicos: %s", src)
+			}
+			if dstLInfo.IsDir() {
+				return fmt.Errorf("nao e possivel sobrescrever diretorio por symlink: %s", dst)
+			}
+			if err := os.Remove(dst); err != nil {
+				return err
+			}
+		}
+		return os.Symlink(linkTarget, dst)
 	}
 
 	if info.IsDir() {
+		if same, cyclic := isSameOrCyclicTarget(src, dst, true); same || cyclic {
+			return fmt.Errorf("copia recursiva invalida entre %s e %s", src, dst)
+		}
 		if err := os.MkdirAll(dst, info.Mode().Perm()|0o755); err != nil {
 			return err
 		}
@@ -283,6 +409,17 @@ func copyRecursive(src, dst string) error {
 			}
 		}
 		return nil
+	}
+
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("tipo de arquivo nao suportado para copia: %s", src)
+	}
+
+	if dstLInfo, statErr := os.Lstat(dst); statErr == nil && os.SameFile(info, dstLInfo) {
+		return fmt.Errorf("origem e destino identicos: %s", src)
+	}
+	if dstInfo, statErr := os.Stat(dst); statErr == nil && os.SameFile(info, dstInfo) {
+		return fmt.Errorf("origem e destino identicos: %s", src)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -562,12 +699,13 @@ func shortenPathForTitle(dir string, maxLen int) string {
 			clean = "~" + clean[len(cleanHome):]
 		}
 	}
-	if maxLen <= 6 || len(clean) <= maxLen {
+	runes := []rune(clean)
+	if maxLen <= 6 || len(runes) <= maxLen {
 		return clean
 	}
 	if maxLen <= 10 {
 		return components.Truncate(clean, maxLen)
 	}
 	tailLen := maxLen - 3
-	return "..." + clean[len(clean)-tailLen:]
+	return "..." + string(runes[len(runes)-tailLen:])
 }

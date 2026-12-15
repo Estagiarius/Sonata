@@ -294,6 +294,35 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 				}
 				cmds = append(cmds, m.reloadPaneCmd(msg.dstPane, dstFocus))
 			}
+		} else if msg.kind == opDelete && m.rightMode == rightModeDir {
+			otherPane := focusRight
+			if msg.srcPane == focusRight {
+				otherPane = focusLeft
+			}
+			if other := m.paneByZone(otherPane); other != nil && filepath.Clean(other.dir) == filepath.Clean(msg.srcDir) {
+				otherFocus := ""
+				if cur, ok := other.currentEntry(); ok {
+					otherFocus = cur.Name
+				}
+				cmds = append(cmds, m.reloadPaneCmd(otherPane, otherFocus))
+			}
+		}
+		if (msg.kind == opDelete || msg.kind == opMove) && m.rightMode == rightModePreview && m.preview.path != "" {
+			cleanPrev := filepath.Clean(m.preview.path)
+			cleanSrcDir := filepath.Clean(msg.srcDir)
+			if cleanPrev == cleanSrcDir || strings.HasPrefix(cleanPrev, cleanSrcDir+string(filepath.Separator)) {
+				if _, statErr := os.Stat(cleanPrev); statErr != nil {
+					m.preview.path = ""
+					m.preview.title = ""
+					m.preview.lines = nil
+					m.preview.scrollOffset = 0
+					if msg.srcPane != focusLeft {
+						if cmd := m.previewSelectedInLeft(); cmd != nil {
+							cmds = append(cmds, cmd)
+						}
+					}
+				}
+			}
 		}
 		return m, tea.Batch(cmds...)
 
@@ -314,9 +343,22 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 			m.setStatus("Erro favoritos: "+msg.err, true)
 			return m, nil
 		}
-		m.bookmarks = msg.items
+		dedup := make([]contracts.FileBookmark, 0, len(msg.items))
+		seen := make(map[string]bool, len(msg.items))
+		for _, bm := range msg.items {
+			cp := filepath.Clean(bm.Path)
+			if seen[cp] {
+				continue
+			}
+			seen[cp] = true
+			dedup = append(dedup, bm)
+		}
+		m.bookmarks = dedup
 		m.clampBookmarkCursor(8)
 		return m, nil
+
+	case bookmarkJumpMsg:
+		return m, m.applyBookmarkJump(msg)
 
 	case bookmarkAddedMsg:
 		if msg.err != "" {
@@ -542,16 +584,29 @@ func (m *Module) handleKey(msg tea.KeyMsg) (contracts.WorkspaceModule, tea.Cmd) 
 			return m, m.previewSelectedInLeft()
 		}
 	case " ", "space":
-		activePane.toggleSelection()
+		if !activePane.loading {
+			activePane.toggleSelection()
+		}
 	case "enter", "l", "right":
-		return m, m.activateCurrentEntry(activePane)
+		if !activePane.loading {
+			return m, m.activateCurrentEntry(activePane)
+		}
 	case "h", "backspace", "left":
-		return m, m.goParentDir(activePane)
+		if !activePane.loading {
+			return m, m.goParentDir(activePane)
+		}
 	case "c", "f5":
-		return m, m.startTransferOp(opCopy)
+		if !activePane.loading {
+			return m, m.startTransferOp(opCopy)
+		}
 	case "v", "f6":
-		return m, m.startTransferOp(opMove)
+		if !activePane.loading {
+			return m, m.startTransferOp(opMove)
+		}
 	case "d", "f8":
+		if activePane.loading {
+			return m, nil
+		}
 		targets := activePane.actionTargets()
 		if len(targets) == 0 {
 			m.setStatus("Selecione um arquivo ou diretorio para remover", true)
@@ -675,6 +730,8 @@ func (m *Module) activateCurrentEntry(p *paneState) tea.Cmd {
 	}
 	if cur.IsDir {
 		p.dir = filepath.Clean(cur.Path)
+		p.entries = nil
+		p.err = ""
 		p.cursor = 0
 		p.scrollOffset = 0
 		p.selected = make(map[string]bool)
@@ -695,6 +752,8 @@ func (m *Module) goParentDir(p *paneState) tea.Cmd {
 	}
 	prevName := filepath.Base(cleanCur)
 	p.dir = parent
+	p.entries = nil
+	p.err = ""
 	p.cursor = 0
 	p.scrollOffset = 0
 	p.selected = make(map[string]bool)
@@ -780,7 +839,15 @@ func (m *Module) startTransferOp(kind opKind) tea.Cmd {
 		return nil
 	}
 
-	if filepath.Clean(src.dir) == filepath.Clean(dst.dir) {
+	sameDir := filepath.Clean(src.dir) == filepath.Clean(dst.dir)
+	if !sameDir {
+		if srcInfo, errS := os.Stat(src.dir); errS == nil {
+			if dstInfo, errD := os.Stat(dst.dir); errD == nil && os.SameFile(srcInfo, dstInfo) {
+				sameDir = true
+			}
+		}
+	}
+	if sameDir {
 		m.setStatus("Origem e destino sao o mesmo diretorio (use Tab para navegar no outro painel)", true)
 		return nil
 	}

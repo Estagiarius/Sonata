@@ -83,11 +83,23 @@ type App struct {
 	paletteCursor  int
 	paletteResults []contracts.SearchItem
 
-	// Estado assíncrono de IA e relógio do cabeçalho.
+	// Estado assíncrono de IA, relógio do cabeçalho e status discreto no rodapé (RF-TDAH-01, RNF-02).
 	ollamaOnline bool
 	ollamaModel  string
 	now          time.Time
 	tickCount    int
+	// statusText guarda a mensagem discreta temporária de feedback/erro exibida no rodapé (RF-TDAH-01, RNF-02).
+	statusText string
+	// statusIsErr indica se statusText representa um erro operacional (RF-TDAH-01).
+	statusIsErr bool
+	// statusTTL controla quantos ticks de 1s restam antes de limpar statusText.
+	statusTTL int
+
+	// Controle de encerramento limpo para liberar goroutines de waitBusEventCmd (RNF-05).
+	// quitCh sinaliza o encerramento da aplicação para waitBusEventCmd.
+	quitCh chan struct{}
+	// quitOnce garante fechamento único e idempotente de quitCh em Close() e tea.Quit.
+	quitOnce sync.Once
 
 	// Estado compartilhado com listeners do EventBus protegido por mu.
 	mu          sync.Mutex
@@ -95,6 +107,14 @@ type App struct {
 	hasPomodoro bool
 	pendingNavs []contracts.NavigateModulePayload
 	eventSignal chan struct{}
+	// vaultStatus armazena em cache o último estado consultado do Cofre Clínico (RF-PSI-01, RF-PSI-03).
+	vaultStatus contracts.VaultStatus
+	// vaultAutoLockSecs armazena em cache os segundos restantes até o auto-lock do cofre (RF-PSI-03).
+	vaultAutoLockSecs int
+	// pendingVaultSync indica que EvtVaultLocked foi recebido e exige ressincronização no loop TEA (RF-PSI-03).
+	pendingVaultSync bool
+	// vaultEvtSeq contabiliza eventos EvtVaultLocked recebidos para evitar sobrescrita concorrente obsoleta (RF-PSI-03).
+	vaultEvtSeq uint64
 }
 
 // coreTickMsg transporta o pulso periódico de 1s do loop principal.
@@ -140,8 +160,9 @@ type quickCaptureErrMsg struct {
 }
 
 // NewApp constrói o modelo raiz App a partir de cfg, aplicando valores padrão
-// seguros (100x30, estilos padrão e Registry vazio se omitidos) e assinando
-// EvtNavigateModule e EvtPomodoroUpdated no EventBus (RF-CORE-04).
+// seguros (100x30, estilos padrão e Registry vazio se omitidos), inicializando
+// o cache do Cofre Clínico e assinando EvtNavigateModule, EvtPomodoroUpdated e
+// EvtVaultLocked no EventBus (RF-CORE-04, RF-PSI-03, RNF-05).
 func NewApp(cfg AppConfig) *App {
 	styles := cfg.Styles
 	if styles == nil {
@@ -175,6 +196,8 @@ func NewApp(cfg AppConfig) *App {
 		paletteInput: newLineInput("> "),
 		now:          time.Now(),
 		eventSignal:  make(chan struct{}, 1),
+		quitCh:       make(chan struct{}),
+		vaultStatus:  contracts.VaultDiskMissing,
 	}
 
 	if app.bus != nil {
@@ -202,9 +225,108 @@ func NewApp(cfg AppConfig) *App {
 			app.mu.Unlock()
 			app.notifyBusSignal()
 		})
+
+		// Atualiza imediatamente o cache quando o Cofre Clínico é trancado via EventBus (RF-PSI-03).
+		app.bus.Subscribe(contracts.EvtVaultLocked, func(ev contracts.DomainEvent) {
+			app.mu.Lock()
+			app.vaultEvtSeq++
+			app.pendingVaultSync = true
+			if app.vaultStatus == contracts.VaultUnlocked {
+				app.vaultStatus = contracts.VaultLocked
+				app.vaultAutoLockSecs = 0
+			}
+			app.mu.Unlock()
+			app.notifyBusSignal()
+		})
 	}
 
+	app.refreshVaultStatus()
 	return app
+}
+
+// Close encerra de forma idempotente o canal quitCh de App para desbloquear e
+// evitar vazamento permanente de goroutines de waitBusEventCmd ao finalizar a
+// aplicação ou testes (RNF-05).
+func (a *App) Close() {
+	if a == nil || a.quitCh == nil {
+		return
+	}
+	a.quitOnce.Do(func() {
+		close(a.quitCh)
+	})
+}
+
+// isClosed informa de forma não bloqueante se quitCh já foi fechado por Close()
+// ou pelo tratamento de tea.Quit (RNF-05).
+func (a *App) isClosed() bool {
+	if a == nil || a.quitCh == nil {
+		return false
+	}
+	select {
+	case <-a.quitCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// refreshVaultStatus consulta a.vault.Status() e RemainingLockSeconds() uma única
+// vez por atualização/tick e armazena os valores cacheados em App, eliminando
+// leituras repetidas de /proc/mounts em View() e mantendo o auto-lock ativo no
+// Modo Túnel (RF-PSI-01, RF-PSI-03, RNF-05).
+func (a *App) refreshVaultStatus() {
+	a.mu.Lock()
+	beforeSeq := a.vaultEvtSeq
+	a.pendingVaultSync = false
+	a.mu.Unlock()
+
+	status := contracts.VaultDiskMissing
+	secs := 0
+	if a.vault != nil {
+		status = a.vault.Status()
+		if status == contracts.VaultUnlocked {
+			secs = a.vault.RemainingLockSeconds()
+		}
+	}
+
+	a.mu.Lock()
+	if status == contracts.VaultUnlocked && a.vaultEvtSeq != beforeSeq {
+		// EvtVaultLocked concorrente chegou enquanto Status() era consultado;
+		// preserva o estado trancado e agenda ressincronização no próximo ciclo.
+		a.pendingVaultSync = true
+		a.vaultStatus = contracts.VaultLocked
+		a.vaultAutoLockSecs = 0
+	} else {
+		a.vaultStatus = status
+		a.vaultAutoLockSecs = secs
+		a.pendingVaultSync = false
+	}
+	a.mu.Unlock()
+}
+
+// drainPendingVaultSync consome atomicamente a sinalização pendente de
+// EvtVaultLocked para ressincronizar o cache do cofre no ciclo TEA (RF-PSI-03).
+func (a *App) drainPendingVaultSync() bool {
+	a.mu.Lock()
+	pending := a.pendingVaultSync
+	a.pendingVaultSync = false
+	a.mu.Unlock()
+	return pending
+}
+
+// setStatus registra uma mensagem discreta temporária no rodapé da aplicação
+// aplicando sanitização estrita RNF-02 e tempo de exibição em ticks de 1s
+// (RF-TDAH-01, RNF-02).
+func (a *App) setStatus(text string, isErr bool, ttlTicks int) {
+	clean := strings.ReplaceAll(strings.ReplaceAll(sanitizeRNF02(text), "\n", " "), "\t", " ")
+	clean = strings.TrimSpace(clean)
+	a.statusText = clean
+	a.statusIsErr = isErr
+	if clean == "" || ttlTicks <= 0 {
+		a.statusTTL = 0
+	} else {
+		a.statusTTL = ttlTicks
+	}
 }
 
 // notifyBusSignal envia um sinal não bloqueante em eventSignal para acordar
@@ -231,11 +353,14 @@ func (a *App) IsTunnelMode() bool {
 	return a.tunnelMode
 }
 
-// Init implementa tea.Model, inicializando todos os módulos registrados,
-// focando a aba inicial e disparando a sondagem assíncrona do Ollama, a escuta
-// do EventBus e o ticker de 1s (RNF-05).
+// Init implementa tea.Model, atualizando o cache do Cofre Clínico,
+// inicializando todos os módulos registrados, focando a aba inicial e
+// disparando a sondagem assíncrona do Ollama, a escuta do EventBus e o ticker
+// de 1s (RF-PSI-03, RNF-05).
 func (a *App) Init() tea.Cmd {
 	var cmds []tea.Cmd
+
+	a.refreshVaultStatus()
 
 	for _, mod := range a.registry.All() {
 		if cmd := mod.Init(); cmd != nil {
@@ -258,9 +383,11 @@ func (a *App) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// Update implementa tea.Model, drenando navegações pendentes do EventBus e
-// roteando SIGWINCH (WindowSizeMsg), ticks, respostas assíncronas, teclado e
-// mouse (opcional, RNF-03) para os módulos ou modais globais.
+// Update implementa tea.Model, drenando navegações pendentes e eventos do
+// EventBus, atualizando o cache do Cofre Clínico em coreTickMsg (inclusive no
+// Modo Túnel), mantendo feedback discreto de Captura Rápida e roteando
+// SIGWINCH (WindowSizeMsg), teclado, mouse (bloqueado no Modo Túnel) e
+// encerramento limpo via Close() (RF-CORE-01, RF-CORE-04, RF-PSI-03, RNF-03, RNF-04, RNF-05).
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
@@ -290,13 +417,22 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if navCmd := a.drainPendingNavs(); navCmd != nil {
 			cmds = append(cmds, navCmd)
 		}
-		if a.bus != nil {
+		if a.bus != nil && !a.isClosed() {
 			cmds = append(cmds, a.waitBusEventCmd())
 		}
 
 	case coreTickMsg:
 		a.now = time.Time(m)
 		a.tickCount++
+		// Atualiza o cache do Cofre Clínico a cada tick, inclusive durante o Modo Túnel (RF-PSI-03).
+		a.refreshVaultStatus()
+		if a.statusTTL > 0 {
+			a.statusTTL--
+			if a.statusTTL == 0 {
+				a.statusText = ""
+				a.statusIsErr = false
+			}
+		}
 		// Revalida o status do Ollama a cada 30s sem bloquear o loop de renderização (RNF-06).
 		if a.ai != nil && a.tickCount%30 == 0 {
 			cmds = append(cmds, a.checkOllamaCmd())
@@ -309,8 +445,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case paletteSearchResultMsg:
 		// Só aplica resultados cuja query ainda corresponda ao texto digitado na Paleta.
-		if m.query == a.paletteInput.Value() && m.err == nil {
-			a.paletteResults = m.items
+		if m.query == a.paletteInput.Value() {
+			if m.err != nil {
+				a.paletteResults = nil
+			} else {
+				a.paletteResults = m.items
+			}
 			entries := a.paletteEntries()
 			if len(entries) == 0 {
 				a.paletteCursor = 0
@@ -319,11 +459,26 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-	case quickCaptureDoneMsg, quickCaptureErrMsg:
-		// Processado assincronamente; o EventBus notifica os módulos interessados.
+	case quickCaptureDoneMsg:
+		if m.today {
+			a.setStatus(fmt.Sprintf("Capturado [%s] + @hoje: %s", m.context, m.title), false, 4)
+		} else {
+			a.setStatus(fmt.Sprintf("Capturado [%s]: %s", m.context, m.title), false, 4)
+		}
+
+	case quickCaptureErrMsg:
+		errText := "falha desconhecida"
+		if m.err != nil {
+			errText = m.err.Error()
+		}
+		a.setStatus(fmt.Sprintf("Captura falhou: %s", errText), true, 6)
+
+	case tea.QuitMsg:
+		a.Close()
 
 	case tea.KeyMsg:
 		if IsQuitKey(m) {
+			a.Close()
 			return a, tea.Quit
 		}
 		if cmd := a.handleKeyMsg(m); cmd != nil {
@@ -331,8 +486,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.MouseMsg:
-		// Suporte opcional a mouse (RNF-03) repassado apenas ao módulo ativo sem modal aberto.
-		if a.modal == modalNone {
+		// Suporte opcional a mouse (RNF-03) repassado apenas ao módulo ativo sem modal aberto e fora do Modo Túnel.
+		if a.modal == modalNone && !a.tunnelMode {
 			if idx := a.registry.ActiveIndex(); idx >= 0 {
 				if active := a.registry.Active(); active != nil {
 					updated, cmd := active.Update(m)
@@ -359,14 +514,30 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if navCmd := a.drainPendingNavs(); navCmd != nil {
 		cmds = append(cmds, navCmd)
 	}
+	if a.drainPendingVaultSync() {
+		a.refreshVaultStatus()
+	}
 
 	return a, tea.Batch(cmds...)
 }
 
+// isActiveCapturingText verifica se o módulo ativo implementa
+// contracts.InputCaptureChecker e está capturando entrada textual (RNF-03).
+func (a *App) isActiveCapturingText() bool {
+	if active := a.registry.Active(); active != nil {
+		if icc, ok := active.(contracts.InputCaptureChecker); ok && icc.IsCapturingText() {
+			return true
+		}
+	}
+	return false
+}
+
 // handleKeyMsg aplica a hierarquia de roteamento de teclado: modal ativo tem
 // precedência total; em seguida avalia atalhos globais (Ctrl+Space, Ctrl+K,
-// F11/Ctrl+F, Alt+1..7/Esc+dígito, F9/F10 e '?' sujeito a InputCaptureChecker);
-// por fim delega ao Modo Túnel ou ao módulo ativo (RF-CORE-01, RNF-03).
+// F11 sempre global e Ctrl+F sujeito a InputCaptureChecker, Alt+1..7/Esc+dígito,
+// F9/F10 e '?' sujeito a InputCaptureChecker); por fim delega ao Modo Túnel
+// (saindo com Esc e ressincronizando IsTunnelMode) ou ao módulo ativo
+// (RF-CORE-01, RF-TDAH-05, RNF-03).
 func (a *App) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 	if a.modal != modalNone {
 		return a.handleModalKey(msg)
@@ -391,7 +562,9 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 
-	if IsTunnelKey(msg) {
+	capturing := a.isActiveCapturingText()
+
+	if IsTunnelKey(msg) && (!capturing || IsTunnelPrimaryKey(msg)) {
 		a.toggleTunnelMode()
 		return nil
 	}
@@ -422,27 +595,25 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 	}
 
 	// Só abre a Ajuda com '?' se o módulo ativo não estiver digitando em um input textual.
-	if IsHelpKey(msg) {
-		capturing := false
-		if active := a.registry.Active(); active != nil {
-			if icc, ok := active.(contracts.InputCaptureChecker); ok && icc.IsCapturingText() {
-				capturing = true
-			}
-		}
-		if !capturing {
-			a.modal = modalHelp
-			return nil
-		}
+	if IsHelpKey(msg) && !capturing {
+		a.modal = modalHelp
+		return nil
 	}
 
 	if a.tunnelMode {
+		if msg.Type == tea.KeyEsc {
+			a.exitTunnelMode()
+			return nil
+		}
 		if tc, tcIdx := a.findTunnelCapable(); tc != nil && tcIdx >= 0 {
 			updated, cmd := tc.(contracts.WorkspaceModule).Update(msg)
 			a.registry.UpdateModule(tcIdx, updated)
+			if updatedTC, ok := updated.(contracts.TunnelCapable); ok {
+				a.tunnelMode = updatedTC.IsTunnelMode()
+			} else {
+				a.tunnelMode = tc.IsTunnelMode()
+			}
 			return cmd
-		}
-		if msg.Type == tea.KeyEsc {
-			a.exitTunnelMode()
 		}
 		return nil
 	}
@@ -491,6 +662,7 @@ func (a *App) handleModalKey(msg tea.KeyMsg) tea.Cmd {
 			a.modal = modalNone
 			a.paletteInput.Blur()
 			a.paletteInput.Reset()
+			a.paletteResults = nil
 			return nil
 		}
 		entries := a.paletteEntries()
@@ -515,6 +687,7 @@ func (a *App) handleModalKey(msg tea.KeyMsg) tea.Cmd {
 			newVal := a.paletteInput.Value()
 			if newVal != prevVal {
 				a.paletteCursor = 0
+				a.paletteResults = nil
 				if a.search != nil {
 					return a.searchQueryCmd(newVal)
 				}
@@ -532,13 +705,15 @@ func (a *App) handleModalKey(msg tea.KeyMsg) tea.Cmd {
 }
 
 // executePaletteSelection fecha a Paleta e executa a entrada selecionada,
-// navegando até o módulo de um item encontrado ou disparando o comando global
-// correspondente (troca de aba, Modo Túnel, trancar Cofre Clínico, checar
-// Ollama, Captura Rápida ou Ajuda; RF-CORE-02, RF-PSI-03).
+// navegando até o módulo de um item encontrado com entrega de
+// NavigateModulePayload contextual ou disparando o comando global correspondente
+// (troca de aba, Modo Túnel, trancar Cofre Clínico sem evento redundante,
+// checar Ollama, Captura Rápida ou Ajuda; RF-CORE-02, RF-CORE-04, RF-PSI-03).
 func (a *App) executePaletteSelection(entries []paletteEntry) tea.Cmd {
 	a.modal = modalNone
 	a.paletteInput.Blur()
 	a.paletteInput.Reset()
+	a.paletteResults = nil
 
 	if len(entries) == 0 {
 		return nil
@@ -555,7 +730,25 @@ func (a *App) executePaletteSelection(entries []paletteEntry) tea.Cmd {
 	if sel.kind == paletteKindSearch {
 		a.exitTunnelMode()
 		if sel.searchItem.Module != "" {
-			return a.switchToID(sel.searchItem.Module)
+			var cmds []tea.Cmd
+			if cmd := a.switchToID(sel.searchItem.Module); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			if activeIdx := a.registry.ActiveIndex(); activeIdx >= 0 {
+				if active := a.registry.Active(); active != nil && active.ID() == sel.searchItem.Module {
+					payload := contracts.NavigateModulePayload{
+						Target:    sel.searchItem.Module,
+						SubAction: sel.searchItem.EntityType,
+						EntityID:  sel.searchItem.ID,
+					}
+					updated, modCmd := active.Update(payload)
+					a.registry.UpdateModule(activeIdx, updated)
+					if modCmd != nil {
+						cmds = append(cmds, modCmd)
+					}
+				}
+			}
+			return tea.Batch(cmds...)
 		}
 		return nil
 	}
@@ -570,13 +763,13 @@ func (a *App) executePaletteSelection(entries []paletteEntry) tea.Cmd {
 	case paletteCmdLockVault:
 		if a.vault != nil {
 			a.vault.Lock()
-			if a.bus != nil {
-				a.bus.Publish(contracts.DomainEvent{
-					Topic:     contracts.EvtVaultLocked,
-					Source:    contracts.ModHealthPsi,
-					Timestamp: time.Now(),
-				})
-			}
+			a.refreshVaultStatus()
+		} else if a.bus != nil {
+			a.bus.Publish(contracts.DomainEvent{
+				Topic:     contracts.EvtVaultLocked,
+				Source:    contracts.ModHealthPsi,
+				Timestamp: time.Now(),
+			})
 		}
 		return nil
 	case paletteCmdCheckOllama:
@@ -596,14 +789,15 @@ func (a *App) executePaletteSelection(entries []paletteEntry) tea.Cmd {
 	return nil
 }
 
-// switchToIndex alterna o módulo ativo no Registry para idx e dispara os hooks
-// ergonômicos OnBlur (aba anterior) e OnFocus (nova aba) preservando o estado
-// em memória de ambas (RF-CORE-01).
+// switchToIndex alterna o módulo ativo no Registry para idx, atualiza o cache
+// do Cofre Clínico e dispara os hooks ergonômicos OnBlur (aba anterior) e
+// OnFocus (nova aba) preservando o estado em memória de ambas (RF-CORE-01, RF-PSI-03).
 func (a *App) switchToIndex(idx int) tea.Cmd {
 	prev, next, changed := a.registry.SwitchToIndex(idx)
 	if !changed {
 		return nil
 	}
+	a.refreshVaultStatus()
 	var cmds []tea.Cmd
 	if prev != nil {
 		if cmd := prev.OnBlur(); cmd != nil {
@@ -628,8 +822,9 @@ func (a *App) switchToID(id contracts.ModuleID) tea.Cmd {
 }
 
 // drainPendingNavs consome de forma thread-safe as solicitações de navegação
-// enfileiradas por listeners de EvtNavigateModule, saindo do Modo Túnel antes
-// de focar o módulo destino (RF-CORE-04).
+// enfileiradas por listeners de EvtNavigateModule, saindo do Modo Túnel,
+// focando o módulo destino e entregando NavigateModulePayload quando SubAction
+// ou EntityID estiverem preenchidos (RF-CORE-04).
 func (a *App) drainPendingNavs() tea.Cmd {
 	a.mu.Lock()
 	if len(a.pendingNavs) == 0 {
@@ -647,6 +842,17 @@ func (a *App) drainPendingNavs() tea.Cmd {
 			a.exitTunnelMode()
 			if cmd := a.switchToID(nav.Target); cmd != nil {
 				cmds = append(cmds, cmd)
+			}
+			if nav.SubAction != "" || nav.EntityID != "" {
+				if activeIdx := a.registry.ActiveIndex(); activeIdx >= 0 {
+					if active := a.registry.Active(); active != nil && active.ID() == nav.Target {
+						updated, modCmd := active.Update(nav)
+						a.registry.UpdateModule(activeIdx, updated)
+						if modCmd != nil {
+							cmds = append(cmds, modCmd)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -772,7 +978,9 @@ func (a *App) View() string {
 
 // renderWorkspaceBase compõe o layout padrão de 3 regiões: Header fixo (1 linha),
 // corpo do módulo ativo (height-2 linhas) e Footer dinâmico estilo which-key
-// (1 linha), com degradação segura para alturas extremas (1 ou 2 linhas, RNF-04).
+// (1 linha), consumindo o cache do cofre sem I/O em View(), exibindo status
+// discreto quando ativo e degradando com segurança em alturas extremas
+// (RF-PSI-03, RF-TDAH-01, RNF-02, RNF-04).
 func (a *App) renderWorkspaceBase() string {
 	active := a.registry.Active()
 	activeIdx := a.registry.ActiveIndex()
@@ -799,14 +1007,10 @@ func (a *App) renderWorkspaceBase() string {
 		}
 	}
 
-	vaultStatus := contracts.VaultDiskMissing
-	autoLockSecs := 0
-	if a.vault != nil {
-		vaultStatus = a.vault.Status()
-		if vaultStatus == contracts.VaultUnlocked {
-			autoLockSecs = a.vault.RemainingLockSeconds()
-		}
-	}
+	a.mu.Lock()
+	vaultStatus := a.vaultStatus
+	autoLockSecs := a.vaultAutoLockSecs
+	a.mu.Unlock()
 
 	pomodoroText := a.formattedPomodoro()
 	now := a.now
@@ -833,7 +1037,21 @@ func (a *App) renderWorkspaceBase() string {
 		return fitExactHeight(header, a.width, 1)
 	}
 
-	footer := components.RenderFooter(a.styles, hints, a.width)
+	effectiveHints := hints
+	if a.statusText != "" {
+		tag := "INFO"
+		if a.statusIsErr {
+			tag = "ERRO"
+		}
+		effectiveHints = make([]contracts.KeyHint, 0, len(hints)+1)
+		effectiveHints = append(effectiveHints, contracts.KeyHint{
+			Key:  tag,
+			Desc: a.statusText,
+		})
+		effectiveHints = append(effectiveHints, hints...)
+	}
+
+	footer := components.RenderFooter(a.styles, effectiveHints, a.width)
 	footer = firstLine(footer)
 
 	if a.height == 2 {
@@ -852,7 +1070,8 @@ func (a *App) renderWorkspaceBase() string {
 
 // renderTunnelBase renderiza o Modo Túnel ocultando header e footer para foco
 // extremo (RF-TDAH-05). Delega a RenderTunnelView quando existe módulo
-// TunnelCapable ou exibe um cartão centralizado de fallback com o timer ativo.
+// TunnelCapable ou exibe um cartão centralizado de fallback limitado às
+// dimensões reais da tela (RNF-04).
 func (a *App) renderTunnelBase() string {
 	if tc, _ := a.findTunnelCapable(); tc != nil {
 		return fitExactHeight(tc.RenderTunnelView(a.width, a.height), a.width, a.height)
@@ -885,8 +1104,24 @@ func (a *App) renderTunnelBase() string {
 		"",
 	}, "\n")
 
-	cardW := clampInt(64, 28, maxInt(28, a.width-4))
-	cardH := clampInt(10, 6, maxInt(6, a.height-2))
+	cardW := a.width
+	if a.width > 12 {
+		cardW = a.width - 4
+	} else if a.width > 4 {
+		cardW = a.width - 2
+	}
+	if cardW > 64 {
+		cardW = 64
+	}
+
+	cardH := a.height
+	if a.height > 6 {
+		cardH = a.height - 2
+	}
+	if cardH > 10 {
+		cardH = 10
+	}
+
 	card := components.RenderCard(a.styles, "MODO TUNEL", content, cardW, cardH, true, "ctx_tdah")
 	placed := lipgloss.Place(a.width, a.height, lipgloss.Center, lipgloss.Center, card)
 	return fitExactHeight(placed, a.width, a.height)
@@ -1052,7 +1287,8 @@ func (a *App) formattedPomodoro() string {
 // Captura Rápida TDAH (RF-TDAH-01, RF-CORE-04): extrai tags/contexto, persiste
 // na Inbox, indexa na busca global (Ctrl+K), publica EvtQuickCaptureCreated e,
 // caso @hoje/@today esteja presente, cria um bloco de 30min no Calendário e
-// publica EvtTaskScheduled.
+// publica EvtTaskScheduled, retornando quickCaptureErrMsg em caso de falha na
+// criação da tarefa ou do evento de agenda.
 func (a *App) submitQuickCaptureCmd(raw string, now time.Time) tea.Cmd {
 	return func() tea.Msg {
 		title, ctx, today, tags := ParseQuickCapture(raw, now)
@@ -1131,7 +1367,10 @@ func (a *App) submitQuickCaptureCmd(raw string, now time.Time) tea.Cmd {
 				EndTime:      end,
 				LinkedTaskID: linkedID,
 			})
-			if err == nil && a.bus != nil {
+			if err != nil {
+				return quickCaptureErrMsg{err: fmt.Errorf("tarefa salva, erro ao agendar @hoje: %w", err)}
+			}
+			if a.bus != nil {
 				a.bus.Publish(contracts.DomainEvent{
 					Topic:     contracts.EvtTaskScheduled,
 					Source:    contracts.ModTDAH,
@@ -1192,12 +1431,26 @@ func (a *App) checkOllamaCmd() tea.Cmd {
 	}
 }
 
-// waitBusEventCmd aguarda em background pelo próximo sinal de eventSignal e
-// devolve busWakeupMsg ao loop do Bubble Tea para processar navegações/Pomodoro.
+// waitBusEventCmd aguarda em background pelo próximo sinal de eventSignal ou
+// encerramento em quitCh, devolvendo busWakeupMsg ao loop do Bubble Tea ou nil
+// ao encerrar para evitar vazamento permanente de goroutine (RNF-05).
 func (a *App) waitBusEventCmd() tea.Cmd {
 	return func() tea.Msg {
-		<-a.eventSignal
-		return busWakeupMsg{}
+		if a.quitCh == nil {
+			<-a.eventSignal
+			return busWakeupMsg{}
+		}
+		select {
+		case <-a.quitCh:
+			return nil
+		default:
+		}
+		select {
+		case <-a.eventSignal:
+			return busWakeupMsg{}
+		case <-a.quitCh:
+			return nil
+		}
 	}
 }
 

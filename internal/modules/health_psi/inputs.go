@@ -3,9 +3,29 @@ package healthpsi
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
+
+// appendRuneSecure anexa r ao buffer secreto zerando explicitamente o slice antigo
+// quando a capacidade atual se esgota e exige realocação em RAM (RF-PSI-03).
+func appendRuneSecure(dst []rune, r rune) []rune {
+	if len(dst) < cap(dst) {
+		return append(dst, r)
+	}
+	newCap := cap(dst) * 2
+	if newCap < 8 {
+		newCap = 8
+	}
+	next := make([]rune, len(dst)+1, newCap)
+	copy(next, dst)
+	next[len(dst)] = r
+	for i := range dst {
+		dst[i] = 0
+	}
+	return next
+}
 
 // secretInput armazena uma senha mestre em slice mutável de runas para
 // permitir zeragem explícita da memória imediatamente após envio,
@@ -28,15 +48,18 @@ func (s *secretInput) Masked() string {
 	return strings.Repeat("*", len(s.runes))
 }
 
-// BytesAndZero converte o buffer de runas para []byte e zera imediatamente a
-// slice interna antes de retornar ao comando assíncrono de desbloqueio (RF-PSI-03).
+// BytesAndZero converte o buffer de runas diretamente para []byte sem string
+// intermediária imutável e zera a slice interna antes de retornar (RF-PSI-03).
 func (s *secretInput) BytesAndZero() []byte {
 	if len(s.runes) == 0 {
 		return nil
 	}
-	b := []byte(string(s.runes))
+	buf := make([]byte, 0, len(s.runes)*utf8.UTFMax)
+	for _, r := range s.runes {
+		buf = utf8.AppendRune(buf, r)
+	}
 	s.ZeroAndClear()
-	return b
+	return buf
 }
 
 // ZeroAndClear sobrescreve cada runa com zero e libera a slice interna de senha (RF-PSI-03).
@@ -61,13 +84,13 @@ func (s *secretInput) HandleKey(msg tea.KeyMsg) bool {
 		s.ZeroAndClear()
 		return true
 	case tea.KeySpace:
-		s.runes = append(s.runes, ' ')
+		s.runes = appendRuneSecure(s.runes, ' ')
 		return true
 	case tea.KeyRunes:
 		if len(msg.Runes) > 0 && !msg.Alt {
 			for _, r := range msg.Runes {
 				if r >= 0x20 && r != 0x7f {
-					s.runes = append(s.runes, r)
+					s.runes = appendRuneSecure(s.runes, r)
 				}
 			}
 			return true
@@ -455,8 +478,19 @@ func (me *markdownEditor) CursorLine() int {
 // RenderWithCursor renderiza o conteúdo do editor com cursor '_' na posição atual
 // e sanitização estrita para compatibilidade RNF-02.
 func (me *markdownEditor) RenderWithCursor() string {
+	return me.renderCursorInternal("_")
+}
+
+// RenderWithSentinel renderiza o conteúdo do editor marcando o cursor com
+// sequência SGR reversa única para localizar a linha visual após quebra automática.
+func (me *markdownEditor) RenderWithSentinel() string {
+	return me.renderCursorInternal("\x1b[7m_\x1b[0m")
+}
+
+// renderCursorInternal renderiza o editor inserindo cursorMarker na posição atual do cursor.
+func (me *markdownEditor) renderCursorInternal(cursorMarker string) string {
 	if len(me.runes) == 0 {
-		return "_"
+		return cursorMarker
 	}
 	pos := me.pos
 	if pos < 0 {
@@ -465,11 +499,9 @@ func (me *markdownEditor) RenderWithCursor() string {
 	if pos > len(me.runes) {
 		pos = len(me.runes)
 	}
-	withCursor := make([]rune, 0, len(me.runes)+1)
-	withCursor = append(withCursor, me.runes[:pos]...)
-	withCursor = append(withCursor, '_')
-	withCursor = append(withCursor, me.runes[pos:]...)
-	return sanitizeRNF02(string(withCursor))
+	before := sanitizeRNF02(string(me.runes[:pos]))
+	after := sanitizeRNF02(string(me.runes[pos:]))
+	return before + cursorMarker + after
 }
 
 // sanitizeRNF02 garante que toda string renderizada obedeça estritamente a RNF-02:

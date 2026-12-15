@@ -128,7 +128,7 @@ func (m *Module) submitAddMaterial() tea.Cmd {
 		m.statusMsg = "Informe o titulo do material."
 		return nil
 	}
-	filePath := sanitizeRNF02(strings.TrimSpace(m.matPathInput.Value()))
+	filePath := strings.TrimSpace(m.matPathInput.Value())
 	rawTags := strings.Split(sanitizeRNF02(m.matTagsInput.Value()), ",")
 	var tags []string
 	for _, t := range rawTags {

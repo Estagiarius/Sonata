@@ -251,7 +251,7 @@ func (m *Module) updateManualsKey(msg tea.KeyMsg) tea.Cmd {
 			if q != "" {
 				m.systemManualLoading = true
 				m.setStatus(fmt.Sprintf("Consultando tldr/man para %q...", sanitizeRNF02(q)), false)
-				return lookupSystemManualCmd(q)
+				return lookupSystemManualCmd(q, lookupTargetManuals)
 			}
 		}
 		return nil
@@ -309,7 +309,24 @@ func defaultTopicForEntry(e manualEntry) string {
 	case "cs:python-core":
 		return "python3"
 	default:
-		return sanitizeManualTopic(e.Title)
+		title := strings.TrimSpace(e.Title)
+		if strings.HasPrefix(title, "[") {
+			if closeIdx := strings.Index(title, "]"); closeIdx >= 0 {
+				title = strings.TrimSpace(title[closeIdx+1:])
+			}
+		}
+		for _, pfx := range []string{"Cheat:", "Manual:", "Docs:", "Guia:"} {
+			if len(title) >= len(pfx) && strings.EqualFold(title[:len(pfx)], pfx) {
+				title = strings.TrimSpace(title[len(pfx):])
+			}
+		}
+		for _, tok := range strings.Fields(title) {
+			tok = strings.Trim(tok, ":;,()[]{}\"'")
+			if topic := sanitizeManualTopic(tok); topic != "" {
+				return topic
+			}
+		}
+		return ""
 	}
 }
 
@@ -329,7 +346,7 @@ func (m *Module) updateManualFilterKey(msg tea.KeyMsg) tea.Cmd {
 		if m.manualTabMode == manualsModeSheets && q != "" {
 			m.systemManualLoading = true
 			m.setStatus(fmt.Sprintf("Consultando tldr/man para %q...", sanitizeRNF02(q)), false)
-			return lookupSystemManualCmd(q)
+			return lookupSystemManualCmd(q, lookupTargetManuals)
 		}
 		if m.manualTabMode == manualsModeSnippets {
 			return loadSnippetsCmd(m.coding, m.search, q)
@@ -430,7 +447,10 @@ func (m *Module) updateNewSnippetModalKey(msg tea.KeyMsg) tea.Cmd {
 			m.snipCode += " "
 		case tea.KeyRunes:
 			for _, r := range msg.Runes {
-				if r >= 0x20 && r <= 0x7E {
+				if r == '\r' {
+					continue
+				}
+				if r == '\n' || r == '\t' || (r >= 0x20 && r <= 0x7E) {
 					m.snipCode += string(r)
 				}
 			}

@@ -58,10 +58,17 @@
 //
 // Para impedir caracteres quebrados ("□") em TTYs Linux e sessões SSH sem
 // Nerd Fonts, toda saída renderizada na TUI deve respeitar o RNF-02.
-// StripANSI remove escapes ANSI (CSI, OSC, DCS/SOS/PM/APC e sequências ESC
-// padrão) para viabilizar medição exata de largura visual; em seguida,
-// ValidateRNF02 valida byte a byte/rune a rune que o texto visível contém
-// estritamente ASCII imprimível (0x20..0x7E), '\n', '\t', Box-Drawing
-// (U+2500..U+257F) e Block Elements (U+2580..U+259F), retornando erro detalhado
-// com a posição e o código Unicode do primeiro glifo proibido.
+// StripANSI remove apenas escapes ANSI bem-formados e devidamente terminados
+// (CSI, OSC, DCS/SOS/PM/APC e sequências ESC padrão), preservando escapes
+// truncados/malformados para que ValidateRNF02 os rejeite com posição exata e
+// garantindo medição fiel de largura visual; em seguida, ValidateRNF02 valida
+// byte a byte/rune a rune que o texto visível contém estritamente ASCII
+// imprimível (0x20..0x7E), '\n', '\t', Box-Drawing (U+2500..U+257F) e Block
+// Elements (U+2580..U+259F), retornando erro detalhado para qualquer violação.
+//
+// # Escrita sincronizada em TTY e streams (RNF-05, RNF-07)
+//
+// SyncTTYOutput envolve *os.File preservando Fd() (interface term.File do
+// Bubble Tea para detecção de TTY e SIGWINCH) e serializa Write/WriteString com
+// mutex; SyncWriter oferece proteção análoga para qualquer io.Writer genérico.
 package ui

@@ -138,13 +138,29 @@ func (m *Module) clampBookmarkCursor(visibleRows int) {
 	}
 }
 
-// jumpToBookmark navega o painel ativo para o diretório ou arquivo favoritado,
-// atualizando o preview quando o painel direito estiver em modo preview (RF-ARQ-04, RF-ARQ-02).
+// jumpToBookmark dispara um tea.Cmd assíncrono para validar via os.Stat o alvo do
+// favorito sem bloquear o loop de interface durante a navegação (RF-ARQ-04, RNF-05).
 func (m *Module) jumpToBookmark(bm contracts.FileBookmark) tea.Cmd {
 	cleanPath := filepath.Clean(bm.Path)
-	info, err := os.Stat(cleanPath)
-	if err != nil {
-		m.setStatus("Favorito indisponivel: "+sanitizeSingleLine(err.Error()), true)
+	return func() tea.Msg {
+		info, err := os.Stat(cleanPath)
+		if err != nil {
+			return bookmarkJumpMsg{
+				targetPath: cleanPath,
+				err:        sanitizeSingleLine(err.Error()),
+			}
+		}
+		return bookmarkJumpMsg{
+			targetPath: cleanPath,
+			isDir:      info.IsDir(),
+		}
+	}
+}
+
+// applyBookmarkJump conclui a navegação para o destino do favorito após validação assíncrona em disco (RF-ARQ-04, RF-ARQ-02).
+func (m *Module) applyBookmarkJump(msg bookmarkJumpMsg) tea.Cmd {
+	if msg.err != "" {
+		m.setStatus("Favorito indisponivel: "+msg.err, true)
 		return nil
 	}
 
@@ -160,17 +176,20 @@ func (m *Module) jumpToBookmark(bm contracts.FileBookmark) tea.Cmd {
 	panePtr.reqSeq++
 	seq := panePtr.reqSeq
 	panePtr.loading = true
+	panePtr.err = ""
+	panePtr.entries = nil
+	panePtr.selected = make(map[string]bool)
 
-	if info.IsDir() {
-		panePtr.dir = cleanPath
+	if msg.isDir {
+		panePtr.dir = msg.targetPath
 		panePtr.cursor = 0
 		panePtr.scrollOffset = 0
-		m.setStatus("Salto para favorito: "+sanitizeSingleLine(cleanPath), false)
-		return loadDirCmd(targetPane, cleanPath, seq, "")
+		m.setStatus("Salto para favorito: "+sanitizeSingleLine(msg.targetPath), false)
+		return loadDirCmd(targetPane, msg.targetPath, seq, "")
 	}
 
-	parentDir := filepath.Dir(cleanPath)
-	baseName := filepath.Base(cleanPath)
+	parentDir := filepath.Dir(msg.targetPath)
+	baseName := filepath.Base(msg.targetPath)
 	panePtr.dir = parentDir
 	panePtr.cursor = 0
 	panePtr.scrollOffset = 0
@@ -179,7 +198,7 @@ func (m *Module) jumpToBookmark(bm contracts.FileBookmark) tea.Cmd {
 	cmds := []tea.Cmd{loadDirCmd(targetPane, parentDir, seq, baseName)}
 	if m.rightMode == rightModePreview {
 		m.preview.scrollOffset = 0
-		cmds = append(cmds, m.loadPreviewCmd(cleanPath))
+		cmds = append(cmds, m.loadPreviewCmd(msg.targetPath))
 	}
 	return tea.Batch(cmds...)
 }

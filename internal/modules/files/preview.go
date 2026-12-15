@@ -36,23 +36,44 @@ const (
 // errPdftotextMissing sinaliza ausência do binário externo `pdftotext` para degradação graciosa (RNF-06).
 var errPdftotextMissing = errors.New("pdftotext indisponivel no sistema")
 
-// defaultPdftotextRunner extrai texto bruto de um arquivo PDF via `pdftotext <path> -` (RF-ARQ-02, RNF-06).
+// defaultPdftotextRunner extrai texto bruto de um arquivo PDF via `pdftotext -- <absPath> -`
+// limitando a leitura padrão a 512 KiB para evitar consumo excessivo de RAM (RF-ARQ-02, RNF-05, RNF-06).
 func defaultPdftotextRunner(ctx context.Context, path string) ([]byte, error) {
 	if _, err := exec.LookPath("pdftotext"); err != nil {
 		return nil, errPdftotextMissing
 	}
-	cmd := exec.CommandContext(ctx, "pdftotext", path, "-")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = filepath.Clean(path)
+	}
+	cmd := exec.CommandContext(ctx, "pdftotext", "--", absPath, "-")
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	out, readErr := io.ReadAll(io.LimitReader(stdoutPipe, maxCSVPreviewBytes+1))
+	truncated := len(out) > maxCSVPreviewBytes
+	if truncated {
+		out = out[:maxCSVPreviewBytes]
+	}
+	_ = stdoutPipe.Close()
+	waitErr := cmd.Wait()
+	if readErr != nil && !truncated {
+		return nil, readErr
+	}
+	if waitErr != nil && !truncated {
 		msg := strings.TrimSpace(sanitizeSingleLine(stderr.String()))
 		if msg == "" {
-			msg = sanitizeSingleLine(err.Error())
+			msg = sanitizeSingleLine(waitErr.Error())
 		}
 		return nil, errors.New(msg)
 	}
-	return stdout.Bytes(), nil
+	return out, nil
 }
 
 // loadPreviewCmd agenda um tea.Cmd assíncrono para inspecionar diretórios, extrair PDFs ou
@@ -99,6 +120,20 @@ func (m *Module) loadPreviewCmd(targetPath string) tea.Cmd {
 				title: title + "/",
 				kind:  previewDir,
 				lines: lines,
+			}
+		}
+
+		if !info.Mode().IsRegular() {
+			return previewLoadedMsg{
+				seq:   seq,
+				path:  targetPath,
+				title: title,
+				kind:  previewBinary,
+				lines: []string{
+					styles.StateWarn.Render("[Arquivo especial / nao regular - preview indisponivel]"),
+					"",
+					styles.TextSecondary.Render("Arquivo: " + title),
+				},
 			}
 		}
 
@@ -288,6 +323,12 @@ func buildDirPreviewLines(dirPath string, styles *ui.Styles) []string {
 		styles.CtxFiles.Bold(true).Render("[DIR] " + sanitizeSingleLine(dirPath)),
 		styles.BorderMuted.Render(strings.Repeat("-", 32)),
 	}
+	nonParentTotal := 0
+	for _, e := range entries {
+		if !e.IsParent {
+			nonParentTotal++
+		}
+	}
 	count := 0
 	for _, e := range entries {
 		if e.IsParent {
@@ -295,7 +336,7 @@ func buildDirPreviewLines(dirPath string, styles *ui.Styles) []string {
 		}
 		count++
 		if count > 40 {
-			lines = append(lines, styles.TextMuted.Render(fmt.Sprintf("... (+%d itens)", len(entries)-41)))
+			lines = append(lines, styles.TextMuted.Render(fmt.Sprintf("... (+%d itens)", nonParentTotal-40)))
 			break
 		}
 		name := sanitizeSingleLine(e.Name)

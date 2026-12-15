@@ -12,9 +12,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -30,6 +30,8 @@ const (
 	vaultDBFilename = "clinica.db"
 	// vaultVerifierPlain é a constante conhecida cifrada em vault_meta para validar a senha mestre.
 	vaultVerifierPlain = "TUI_CLINICAL_VAULT_V1"
+	// vaultVerifierAAD define o AAD fixo de domínio usado na autenticação GCM do verificador em vault_meta (RF-PSI-02).
+	vaultVerifierAAD = "vault_meta:verifier:1"
 	// argonTime define o custo de tempo (iterações) do Argon2id.
 	argonTime = 3
 	// argonMemoryKiB define o custo de memória do Argon2id (65536 KiB = 64 MiB).
@@ -85,9 +87,11 @@ func (v *EncryptedVault) MountPoint() string {
 }
 
 // DeviceStatus retorna um resumo textual em ASCII legível do estado do dispositivo
-// de bloco do cofre (DISK_MISSING, SAME_DEVICE, MOUNTED ou ERROR) conforme RNF-02.
+// de bloco do cofre (DISK_MISSING, SAME_DEVICE, MOUNTED ou ERROR) conforme RNF-02 e RF-PSI-01.
 func (v *EncryptedVault) DeviceStatus() string {
+	v.mu.Lock()
 	mounted, dev, err := v.guard.IsMountedOnSeparateDevice()
+	v.mu.Unlock()
 	if err != nil {
 		return fmt.Sprintf("ERROR: %v", err)
 	}
@@ -113,23 +117,21 @@ func (v *EncryptedVault) RemainingLockSeconds() int {
 }
 
 // Status verifica o isolamento físico do disco, a presença da chave de 32 bytes em
-// memória e a expiração do temporizador de inatividade, operando em modo fail-closed
-// e publicando EvtVaultLocked se precisar trancar uma sessão ativa (RF-PSI-01 a RF-PSI-03).
+// memória e a expiração do temporizador de inatividade de forma serializada sob v.mu,
+// operando em modo fail-closed e publicando EvtVaultLocked se precisar trancar
+// uma sessão ativa (RF-PSI-01 a RF-PSI-03).
 func (v *EncryptedVault) Status() contracts.VaultStatus {
-	mounted, _, err := v.guard.IsMountedOnSeparateDevice()
-
 	v.mu.Lock()
+	mounted, _, err := v.guard.IsMountedOnSeparateDevice()
 	hasKey := len(v.key) == argonKeyLen && v.db != nil
 
 	if err != nil || !mounted {
-		if hasKey {
-			v.lockLocked()
-			v.mu.Unlock()
-			v.publishLocked()
-			return contracts.VaultDiskMissing
-		}
-		v.guard.MarkLocked()
+		wasActive := len(v.key) > 0 || v.db != nil
+		v.lockLocked()
 		v.mu.Unlock()
+		if wasActive {
+			v.publishLocked()
+		}
 		return contracts.VaultDiskMissing
 	}
 
@@ -150,35 +152,66 @@ func (v *EncryptedVault) Status() contracts.VaultStatus {
 	return contracts.VaultUnlocked
 }
 
-// Unlock valida a montagem isolada e a senha mestre, abre <mountPoint>/clinica.db
-// (permissão 0600, PRAGMAs WAL/busy_timeout/foreign_keys), inicializa vault_meta
-// na primeira execução (salt de 16 bytes + verificador "TUI_CLINICAL_VAULT_V1" cifrado
-// via Argon2id + AES-256-GCM) ou valida a senha em tempo constante nas execuções
-// seguintes (RF-PSI-01, RF-PSI-02).
+// Unlock valida a montagem isolada e a senha mestre, rejeita symlink em clinica.db,
+// pré-cria o arquivo com permissão 0600 antes do sql.Open com PRAGMA journal_mode=DELETE,
+// inicializa ou valida vault_meta via Argon2id + AES-256-GCM com AAD e revalida o
+// dispositivo montado sob v.mu contra corridas TOCTOU antes de ativar a sessão (RF-PSI-01, RF-PSI-02, RF-PSI-03).
 func (v *EncryptedVault) Unlock(passphrase string) error {
 	if strings.TrimSpace(passphrase) == "" {
 		return errors.New("passphrase cannot be empty")
 	}
 
+	v.mu.Lock()
 	mounted, dev, err := v.guard.IsMountedOnSeparateDevice()
-	if err != nil {
-		return fmt.Errorf("verify clinical mount: %w", err)
-	}
-	if !mounted {
+	if err != nil || !mounted {
+		wasOpen := len(v.key) > 0 || v.db != nil
+		if wasOpen {
+			v.lockLocked()
+		}
+		v.mu.Unlock()
+		if wasOpen {
+			v.publishLocked()
+		}
+		if err != nil {
+			return fmt.Errorf("%w: verify clinical mount: %w", ErrVaultDiskMissing, err)
+		}
 		if dev != "" {
 			return fmt.Errorf("%w: mountpoint %s shares device %s with '/'", ErrVaultDiskMissing, v.guard.MountPoint(), dev)
 		}
 		return fmt.Errorf("%w: %s", ErrVaultDiskMissing, v.guard.MountPoint())
 	}
+	v.mu.Unlock()
 
 	dbPath := filepath.Join(v.guard.MountPoint(), vaultDBFilename)
-	db, err := sql.Open("sqlite", dbPath)
+	if info, lerr := os.Lstat(dbPath); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("clinical vault db %s must not be a symlink", dbPath)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("clinical vault db %s is not a regular file", dbPath)
+		}
+	} else if !os.IsNotExist(lerr) {
+		return fmt.Errorf("lstat clinical vault db %s: %w", dbPath, lerr)
+	}
+
+	preFile, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return fmt.Errorf("prepare clinical vault db %s: %w", dbPath, err)
+	}
+	if err := preFile.Close(); err != nil {
+		return fmt.Errorf("close prepared clinical vault db %s: %w", dbPath, err)
+	}
+	if err := os.Chmod(dbPath, 0o600); err != nil {
+		return fmt.Errorf("chmod clinical vault db %s: %w", dbPath, err)
+	}
+
+	db, err := sql.Open("sqlite", appendSQLitePragmasDSN(dbPath))
 	if err != nil {
 		return fmt.Errorf("open clinical vault db %s: %w", dbPath, err)
 	}
 	db.SetMaxOpenConns(1)
 
-	if err := configureSQLitePragmas(db); err != nil {
+	if err := configureVaultSQLitePragmas(db); err != nil {
 		_ = db.Close()
 		return err
 	}
@@ -186,7 +219,6 @@ func (v *EncryptedVault) Unlock(passphrase string) error {
 		_ = db.Close()
 		return fmt.Errorf("ping clinical vault db: %w", err)
 	}
-	_ = os.Chmod(dbPath, 0o600)
 
 	if err := migrateClinicalSchema(db); err != nil {
 		_ = db.Close()
@@ -200,14 +232,14 @@ func (v *EncryptedVault) Unlock(passphrase string) error {
 
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		// Primeira inicialização do cofre: gera salt CSPRNG, deriva chave e cifra o verificador.
+		// Primeira inicialização do cofre: gera salt CSPRNG, deriva chave e cifra o verificador com AAD.
 		salt = make([]byte, vaultSaltLen)
 		if _, randErr := io.ReadFull(rand.Reader, salt); randErr != nil {
 			_ = db.Close()
 			return fmt.Errorf("generate vault salt: %w", randErr)
 		}
 		derivedKey = deriveVaultKey(passphrase, salt)
-		verifierEnc, encErr := encryptWithKey(derivedKey, vaultVerifierPlain)
+		verifierEnc, encErr := encryptWithKey(derivedKey, vaultVerifierAAD, vaultVerifierPlain)
 		if encErr != nil {
 			zeroBytes(derivedKey)
 			_ = db.Close()
@@ -233,18 +265,41 @@ func (v *EncryptedVault) Unlock(passphrase string) error {
 			return errors.New("corrupt vault metadata: empty salt")
 		}
 		derivedKey = deriveVaultKey(passphrase, salt)
-		plain, decErr := decryptWithKey(derivedKey, verifierEnc)
+		plain, decErr := decryptWithKey(derivedKey, vaultVerifierAAD, verifierEnc)
 		if decErr != nil || subtle.ConstantTimeCompare([]byte(plain), []byte(vaultVerifierPlain)) != 1 {
 			zeroBytes(derivedKey)
 			_ = db.Close()
 			v.mu.Lock()
+			wasOpen := len(v.key) > 0 || v.db != nil
 			v.lockLocked()
 			v.mu.Unlock()
+			if wasOpen {
+				v.publishLocked()
+			}
 			return ErrInvalidVaultPass
 		}
 	}
 
 	v.mu.Lock()
+	mountedNow, devNow, mountErr := v.guard.IsMountedOnSeparateDevice()
+	if mountErr != nil || !mountedNow {
+		wasOpen := len(v.key) > 0 || v.db != nil
+		v.lockLocked()
+		v.mu.Unlock()
+		zeroBytes(derivedKey)
+		_ = db.Close()
+		if wasOpen {
+			v.publishLocked()
+		}
+		if mountErr != nil {
+			return fmt.Errorf("%w: verify clinical mount: %w", ErrVaultDiskMissing, mountErr)
+		}
+		if devNow != "" {
+			return fmt.Errorf("%w: mountpoint %s shares device %s with '/'", ErrVaultDiskMissing, v.guard.MountPoint(), devNow)
+		}
+		return fmt.Errorf("%w: %s", ErrVaultDiskMissing, v.guard.MountPoint())
+	}
+
 	if v.db != nil || len(v.key) > 0 {
 		v.lockLocked()
 	}
@@ -256,9 +311,9 @@ func (v *EncryptedVault) Unlock(passphrase string) error {
 	return nil
 }
 
-// Lock sobrescreve com zeros o material de chave em memória, trunca o WAL e fecha
-// o clinica.db, marca o MountGuard como trancado e publica EvtVaultLocked quando
-// um EventBus está configurado (RF-PSI-03).
+// Lock sobrescreve com zeros o material de chave em memória, fecha o clinica.db,
+// marca o MountGuard como trancado e publica EvtVaultLocked quando um EventBus
+// está configurado (RF-PSI-03).
 func (v *EncryptedVault) Lock() {
 	v.mu.Lock()
 	v.lockLocked()
@@ -266,16 +321,13 @@ func (v *EncryptedVault) Lock() {
 	v.publishLocked()
 }
 
-// lockLocked executa a limpeza de chave em memória (zeramento de v.key e remoção
-// da referência), realiza checkpoint truncado do WAL e fecha o banco clínico.
+// lockLocked executa a limpeza de chave em memória (zeramento de v.key via
+// zeroBytes e remoção da referência) e fecha o banco clínico (RF-PSI-03).
 // O chamador deve manter v.mu travado.
 func (v *EncryptedVault) lockLocked() {
-	for i := range v.key {
-		v.key[i] = 0
-	}
+	zeroBytes(v.key)
 	v.key = nil
 	if v.db != nil {
-		_, _ = v.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
 		_ = v.db.Close()
 		v.db = nil
 	}
@@ -296,11 +348,17 @@ func (v *EncryptedVault) publishLocked() {
 }
 
 // TouchActivity reinicia o temporizador de auto-lock por inatividade quando o
-// cofre está destrancado e dentro do prazo (RF-PSI-03).
+// cofre está destrancado e dentro do prazo; se já estiver expirado com estado
+// aberto, tranca imediatamente e publica EvtVaultLocked (RF-PSI-03).
 func (v *EncryptedVault) TouchActivity() {
 	v.mu.Lock()
-	unlocked := len(v.key) == argonKeyLen && v.db != nil && !v.guard.IsAutoLockExpired()
-	if unlocked {
+	if v.guard.IsAutoLockExpired() && (len(v.key) > 0 || v.db != nil) {
+		v.lockLocked()
+		v.mu.Unlock()
+		v.publishLocked()
+		return
+	}
+	if len(v.key) == argonKeyLen && v.db != nil {
 		v.guard.TouchActivity()
 	}
 	v.mu.Unlock()
@@ -334,8 +392,9 @@ func (v *EncryptedVault) requireUnlockedLocked() (justLocked bool, err error) {
 	return false, nil
 }
 
-// ListPatients decifra via AES-256-GCM e retorna todos os registros de pacientes
-// armazenados em clinica.db, ordenados por ID crescente (RF-PSI-02, RF-PSI-04).
+// ListPatients decifra via AES-256-GCM com AAD vinculada ao ID e campo e retorna
+// todos os registros de pacientes armazenados em clinica.db, ordenados por ID
+// crescente (RF-PSI-02, RF-PSI-04).
 func (v *EncryptedVault) ListPatients() ([]contracts.Patient, error) {
 	v.mu.Lock()
 	justLocked, err := v.requireUnlockedLocked()
@@ -362,13 +421,13 @@ func (v *EncryptedVault) ListPatients() ([]contracts.Patient, error) {
 			v.mu.Unlock()
 			return nil, fmt.Errorf("scan patient: %w", err)
 		}
-		alias, err := decryptWithKey(v.key, aliasEnc)
+		alias, err := decryptWithKey(v.key, patientFieldAAD(p.ID, "code_alias"), aliasEnc)
 		if err != nil {
 			_ = rows.Close()
 			v.mu.Unlock()
 			return nil, fmt.Errorf("decrypt patient alias %d: %w", p.ID, err)
 		}
-		status, err := decryptWithKey(v.key, statusEnc)
+		status, err := decryptWithKey(v.key, patientFieldAAD(p.ID, "status"), statusEnc)
 		if err != nil {
 			_ = rows.Close()
 			v.mu.Unlock()
@@ -391,8 +450,9 @@ func (v *EncryptedVault) ListPatients() ([]contracts.Patient, error) {
 	return out, nil
 }
 
-// CreatePatient cifra codeAlias e status com AES-256-GCM e insere um novo
-// paciente em clinica.db (status vazio assume "Ativo") (RF-PSI-02, RF-PSI-04).
+// CreatePatient insere transacionalmente um placeholder em patients para obter
+// o ID gerado, cifra codeAlias e status com AES-256-GCM usando AAD vinculada ao
+// ID e atualiza o registro em clinica.db (status vazio assume "Ativo") (RF-PSI-02, RF-PSI-04).
 func (v *EncryptedVault) CreatePatient(codeAlias, status string) (contracts.Patient, error) {
 	alias := strings.TrimSpace(codeAlias)
 	if alias == "" {
@@ -412,31 +472,44 @@ func (v *EncryptedVault) CreatePatient(codeAlias, status string) (contracts.Pati
 		}
 		return contracts.Patient{}, err
 	}
+	defer v.mu.Unlock()
 
-	aliasEnc, err := encryptWithKey(v.key, alias)
+	tx, err := v.db.Begin()
 	if err != nil {
-		v.mu.Unlock()
+		return contracts.Patient{}, fmt.Errorf("begin create patient tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	createdAt := time.Now().UTC()
+	res, err := tx.Exec(
+		`INSERT INTO patients (code_alias_enc, status_enc, created_at) VALUES ('', '', ?)`,
+		formatTime(createdAt),
+	)
+	if err != nil {
+		return contracts.Patient{}, fmt.Errorf("insert placeholder patient: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return contracts.Patient{}, fmt.Errorf("patient last insert id: %w", err)
+	}
+
+	aliasEnc, err := encryptWithKey(v.key, patientFieldAAD(id, "code_alias"), alias)
+	if err != nil {
 		return contracts.Patient{}, fmt.Errorf("encrypt patient alias: %w", err)
 	}
-	statusEnc, err := encryptWithKey(v.key, st)
+	statusEnc, err := encryptWithKey(v.key, patientFieldAAD(id, "status"), st)
 	if err != nil {
-		v.mu.Unlock()
 		return contracts.Patient{}, fmt.Errorf("encrypt patient status: %w", err)
 	}
 
-	createdAt := time.Now().UTC()
-	res, err := v.db.Exec(
-		`INSERT INTO patients (code_alias_enc, status_enc, created_at) VALUES (?, ?, ?)`,
-		aliasEnc, statusEnc, formatTime(createdAt),
-	)
-	if err != nil {
-		v.mu.Unlock()
-		return contracts.Patient{}, fmt.Errorf("create patient: %w", err)
+	if _, err := tx.Exec(
+		`UPDATE patients SET code_alias_enc = ?, status_enc = ? WHERE id = ?`,
+		aliasEnc, statusEnc, id,
+	); err != nil {
+		return contracts.Patient{}, fmt.Errorf("update encrypted patient %d: %w", id, err)
 	}
-	id, err := res.LastInsertId()
-	v.mu.Unlock()
-	if err != nil {
-		return contracts.Patient{}, err
+	if err := tx.Commit(); err != nil {
+		return contracts.Patient{}, fmt.Errorf("commit create patient %d: %w", id, err)
 	}
 
 	return contracts.Patient{
@@ -447,8 +520,9 @@ func (v *EncryptedVault) CreatePatient(codeAlias, status string) (contracts.Pati
 	}, nil
 }
 
-// ListSessions decifra via AES-256-GCM e retorna todas as sessões clínicas de
-// patientID armazenadas em clinica.db, da mais recente para a mais antiga (RF-PSI-02, RF-PSI-04).
+// ListSessions decifra via AES-256-GCM com AAD vinculada a id e patient_id e retorna
+// todas as sessões clínicas de patientID armazenadas em clinica.db, validando que
+// attendance decifrada é estritamente "1" ou "0" (RF-PSI-02, RF-PSI-04).
 func (v *EncryptedVault) ListSessions(patientID int64) ([]contracts.ClinicalSession, error) {
 	v.mu.Lock()
 	justLocked, err := v.requireUnlockedLocked()
@@ -479,25 +553,36 @@ func (v *EncryptedVault) ListSessions(patientID int64) ([]contracts.ClinicalSess
 			v.mu.Unlock()
 			return nil, fmt.Errorf("scan clinical session: %w", err)
 		}
-		datePlain, err := decryptWithKey(v.key, dateEnc)
+		datePlain, err := decryptWithKey(v.key, sessionFieldAAD(s.ID, s.PatientID, "session_date"), dateEnc)
 		if err != nil {
 			_ = rows.Close()
 			v.mu.Unlock()
 			return nil, fmt.Errorf("decrypt session date %d: %w", s.ID, err)
 		}
-		attPlain, err := decryptWithKey(v.key, attEnc)
+		attPlain, err := decryptWithKey(v.key, sessionFieldAAD(s.ID, s.PatientID, "attendance"), attEnc)
 		if err != nil {
 			_ = rows.Close()
 			v.mu.Unlock()
 			return nil, fmt.Errorf("decrypt session attendance %d: %w", s.ID, err)
 		}
-		evoPlain, err := decryptWithKey(v.key, evoEnc)
+		evoPlain, err := decryptWithKey(v.key, sessionFieldAAD(s.ID, s.PatientID, "evolution_md"), evoEnc)
 		if err != nil {
 			_ = rows.Close()
 			v.mu.Unlock()
 			return nil, fmt.Errorf("decrypt session evolution %d: %w", s.ID, err)
 		}
-		attBool, _ := strconv.ParseBool(attPlain)
+
+		var attBool bool
+		switch attPlain {
+		case "1":
+			attBool = true
+		case "0":
+			attBool = false
+		default:
+			_ = rows.Close()
+			v.mu.Unlock()
+			return nil, fmt.Errorf("clinical session %d attendance integrity check failed", s.ID)
+		}
 
 		s.SessionDate = datePlain
 		s.Attendance = attBool
@@ -517,8 +602,10 @@ func (v *EncryptedVault) ListSessions(patientID int64) ([]contracts.ClinicalSess
 	return out, nil
 }
 
-// SaveSession cifra todos os campos da sessão clínica (data, presença e evolução
-// em Markdown) com AES-256-GCM e insere ou atualiza o registro em clinica.db (RF-PSI-02, RF-PSI-04).
+// SaveSession cifra todos os campos da sessão clínica (data, presença em tamanho
+// fixo de 1 byte "1"/"0" e evolução em Markdown) com AES-256-GCM e AAD vinculada a
+// id e patient_id, inserindo em transação com placeholder ou atualizando o registro
+// existente em clinica.db (RF-PSI-02, RF-PSI-04).
 func (v *EncryptedVault) SaveSession(s contracts.ClinicalSession) (contracts.ClinicalSession, error) {
 	if s.PatientID <= 0 {
 		return contracts.ClinicalSession{}, errors.New("clinical session patientID must be positive")
@@ -533,26 +620,28 @@ func (v *EncryptedVault) SaveSession(s contracts.ClinicalSession) (contracts.Cli
 		}
 		return contracts.ClinicalSession{}, err
 	}
+	defer v.mu.Unlock()
 
-	dateEnc, err := encryptWithKey(v.key, s.SessionDate)
-	if err != nil {
-		v.mu.Unlock()
-		return contracts.ClinicalSession{}, fmt.Errorf("encrypt session date: %w", err)
+	attPlain := "0"
+	if s.Attendance {
+		attPlain = "1"
 	}
-	attEnc, err := encryptWithKey(v.key, strconv.FormatBool(s.Attendance))
-	if err != nil {
-		v.mu.Unlock()
-		return contracts.ClinicalSession{}, fmt.Errorf("encrypt session attendance: %w", err)
-	}
-	evoEnc, err := encryptWithKey(v.key, s.EncryptedEvolutionMD)
-	if err != nil {
-		v.mu.Unlock()
-		return contracts.ClinicalSession{}, fmt.Errorf("encrypt session evolution: %w", err)
-	}
-
 	s.UpdatedAt = time.Now().UTC()
 
 	if s.ID > 0 {
+		dateEnc, err := encryptWithKey(v.key, sessionFieldAAD(s.ID, s.PatientID, "session_date"), s.SessionDate)
+		if err != nil {
+			return contracts.ClinicalSession{}, fmt.Errorf("encrypt session date: %w", err)
+		}
+		attEnc, err := encryptWithKey(v.key, sessionFieldAAD(s.ID, s.PatientID, "attendance"), attPlain)
+		if err != nil {
+			return contracts.ClinicalSession{}, fmt.Errorf("encrypt session attendance: %w", err)
+		}
+		evoEnc, err := encryptWithKey(v.key, sessionFieldAAD(s.ID, s.PatientID, "evolution_md"), s.EncryptedEvolutionMD)
+		if err != nil {
+			return contracts.ClinicalSession{}, fmt.Errorf("encrypt session evolution: %w", err)
+		}
+
 		res, err := v.db.Exec(
 			`UPDATE clinical_sessions
 			 SET patient_id = ?, session_date_enc = ?, attendance_enc = ?, encrypted_evolution_md = ?, updated_at = ?
@@ -560,33 +649,80 @@ func (v *EncryptedVault) SaveSession(s contracts.ClinicalSession) (contracts.Cli
 			s.PatientID, dateEnc, attEnc, evoEnc, formatTime(s.UpdatedAt), s.ID,
 		)
 		if err != nil {
-			v.mu.Unlock()
 			return contracts.ClinicalSession{}, fmt.Errorf("update clinical session %d: %w", s.ID, err)
 		}
 		affected, err := res.RowsAffected()
-		v.mu.Unlock()
-		if err == nil && affected == 0 {
+		if err != nil {
+			return contracts.ClinicalSession{}, fmt.Errorf("update clinical session %d rows affected: %w", s.ID, err)
+		}
+		if affected == 0 {
 			return contracts.ClinicalSession{}, fmt.Errorf("clinical session %d: %w", s.ID, sql.ErrNoRows)
 		}
 		return s, nil
 	}
 
-	res, err := v.db.Exec(
+	tx, err := v.db.Begin()
+	if err != nil {
+		return contracts.ClinicalSession{}, fmt.Errorf("begin create clinical session tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(
 		`INSERT INTO clinical_sessions (patient_id, session_date_enc, attendance_enc, encrypted_evolution_md, updated_at)
-		 VALUES (?, ?, ?, ?, ?)`,
-		s.PatientID, dateEnc, attEnc, evoEnc, formatTime(s.UpdatedAt),
+		 VALUES (?, '', '', '', ?)`,
+		s.PatientID, formatTime(s.UpdatedAt),
 	)
 	if err != nil {
-		v.mu.Unlock()
-		return contracts.ClinicalSession{}, fmt.Errorf("insert clinical session: %w", err)
+		return contracts.ClinicalSession{}, fmt.Errorf("insert placeholder clinical session: %w", err)
 	}
 	id, err := res.LastInsertId()
-	v.mu.Unlock()
 	if err != nil {
-		return contracts.ClinicalSession{}, err
+		return contracts.ClinicalSession{}, fmt.Errorf("clinical session last insert id: %w", err)
+	}
+
+	dateEnc, err := encryptWithKey(v.key, sessionFieldAAD(id, s.PatientID, "session_date"), s.SessionDate)
+	if err != nil {
+		return contracts.ClinicalSession{}, fmt.Errorf("encrypt session date: %w", err)
+	}
+	attEnc, err := encryptWithKey(v.key, sessionFieldAAD(id, s.PatientID, "attendance"), attPlain)
+	if err != nil {
+		return contracts.ClinicalSession{}, fmt.Errorf("encrypt session attendance: %w", err)
+	}
+	evoEnc, err := encryptWithKey(v.key, sessionFieldAAD(id, s.PatientID, "evolution_md"), s.EncryptedEvolutionMD)
+	if err != nil {
+		return contracts.ClinicalSession{}, fmt.Errorf("encrypt session evolution: %w", err)
+	}
+
+	if _, err := tx.Exec(
+		`UPDATE clinical_sessions
+		 SET session_date_enc = ?, attendance_enc = ?, encrypted_evolution_md = ?
+		 WHERE id = ? AND patient_id = ?`,
+		dateEnc, attEnc, evoEnc, id, s.PatientID,
+	); err != nil {
+		return contracts.ClinicalSession{}, fmt.Errorf("update encrypted clinical session %d: %w", id, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return contracts.ClinicalSession{}, fmt.Errorf("commit clinical session %d: %w", id, err)
 	}
 	s.ID = id
 	return s, nil
+}
+
+// configureVaultSQLitePragmas configura o cofre clínico com journal_mode=DELETE
+// (eliminando arquivos -wal/-shm no volume externo), busy_timeout=5000 e
+// foreign_keys=ON (RF-PSI-01, RF-PSI-02).
+func configureVaultSQLitePragmas(db *sql.DB) error {
+	pragmas := []string{
+		"PRAGMA journal_mode=DELETE;",
+		"PRAGMA busy_timeout=5000;",
+		"PRAGMA foreign_keys=ON;",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			return fmt.Errorf("execute %s: %w", p, err)
+		}
+	}
+	return nil
 }
 
 // migrateClinicalSchema cria de forma idempotente as tabelas do cofre clínico
@@ -626,16 +762,32 @@ func migrateClinicalSchema(db *sql.DB) error {
 	return nil
 }
 
-// deriveVaultKey deriva uma chave simétrica de 32 bytes (256 bits) a partir da
-// senha mestre e do salt via Argon2id com parâmetros argonTime=3,
-// argonMemoryKiB=65536 (64 MiB), argonThreads=4 e argonKeyLen=32 (RF-PSI-02).
-func deriveVaultKey(passphrase string, salt []byte) []byte {
-	return argon2.IDKey([]byte(passphrase), salt, argonTime, argonMemoryKiB, argonThreads, argonKeyLen)
+// patientFieldAAD monta a string de dados autenticados adicionais (AAD) para
+// vincular criptograficamente cada campo cifrado ao registro do paciente (RF-PSI-02).
+func patientFieldAAD(patientID int64, field string) string {
+	return fmt.Sprintf("patients:%d:%s", patientID, field)
 }
 
-// encryptWithKey cifra plaintext com AES-256-GCM usando nonce aleatório de 12 bytes
-// gerado via crypto/rand, prefixa o nonce ao texto cifrado autenticado e codifica em Base64.
-func encryptWithKey(key []byte, plaintext string) (string, error) {
+// sessionFieldAAD monta a string de dados autenticados adicionais (AAD) para
+// vincular criptograficamente cada campo cifrado ao ID da sessão e ao paciente (RF-PSI-02).
+func sessionFieldAAD(sessionID, patientID int64, field string) string {
+	return fmt.Sprintf("clinical_sessions:%d:%d:%s", sessionID, patientID, field)
+}
+
+// deriveVaultKey deriva uma chave simétrica de 32 bytes (256 bits) a partir da
+// senha mestre e do salt via Argon2id com parâmetros argonTime=3,
+// argonMemoryKiB=65536 (64 MiB), argonThreads=4 e argonKeyLen=32, zerando os
+// bytes temporários da senha em RAM ao concluir (RF-PSI-02, RF-PSI-03).
+func deriveVaultKey(passphrase string, salt []byte) []byte {
+	passBytes := []byte(passphrase)
+	defer zeroBytes(passBytes)
+	return argon2.IDKey(passBytes, salt, argonTime, argonMemoryKiB, argonThreads, argonKeyLen)
+}
+
+// encryptWithKey cifra plaintext com AES-256-GCM vinculando aad como dados
+// autenticados adicionais e usando nonce aleatório de 12 bytes gerado via
+// crypto/rand, codificando nonce+ciphertext+tag em Base64 (RF-PSI-02).
+func encryptWithKey(key []byte, aad string, plaintext string) (string, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
@@ -648,13 +800,20 @@ func encryptWithKey(key []byte, plaintext string) (string, error) {
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return "", err
 	}
-	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), nil)
+	var aadBytes []byte
+	if aad != "" {
+		aadBytes = []byte(aad)
+	}
+	plainBytes := []byte(plaintext)
+	defer zeroBytes(plainBytes)
+	sealed := gcm.Seal(nonce, nonce, plainBytes, aadBytes)
 	return base64.StdEncoding.EncodeToString(sealed), nil
 }
 
 // decryptWithKey decodifica a string Base64, extrai o nonce inicial e autentica/decifra
-// o payload via AES-256-GCM, falhando se a chave ou a tag GCM forem inválidas.
-func decryptWithKey(key []byte, encoded string) (string, error) {
+// o payload via AES-256-GCM verificando aad, zerando o buffer plain em RAM ao retornar
+// e falhando se a chave, a AAD ou a tag GCM forem inválidas (RF-PSI-02, RF-PSI-03).
+func decryptWithKey(key []byte, aad string, encoded string) (string, error) {
 	raw, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return "", err
@@ -670,16 +829,21 @@ func decryptWithKey(key []byte, encoded string) (string, error) {
 	if len(raw) < gcm.NonceSize() {
 		return "", errors.New("ciphertext shorter than nonce")
 	}
+	var aadBytes []byte
+	if aad != "" {
+		aadBytes = []byte(aad)
+	}
 	nonce, ciphertext := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
-	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
+	plain, err := gcm.Open(nil, nonce, ciphertext, aadBytes)
 	if err != nil {
 		return "", err
 	}
+	defer zeroBytes(plain)
 	return string(plain), nil
 }
 
 // zeroBytes sobrescreve todos os bytes de b com zeros na memória RAM para limpar
-// material de chave sensível (RF-PSI-03).
+// material de chave e buffers sensíveis (RF-PSI-03).
 func zeroBytes(b []byte) {
 	for i := range b {
 		b[i] = 0

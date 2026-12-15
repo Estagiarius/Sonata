@@ -6,9 +6,11 @@
 // (Embed).
 //
 // Barreira de privacidade clinica (RF-PSI-01 a RF-PSI-06): Generate e Embed
-// recusam chamadas do modulo ModHealthPsi com contracts.ErrClinicalPrivacyViolation
-// antes de qualquer acesso a rede, garantindo que dados clinicos nunca
-// alcancem a IA.
+// aplicam allowlist em modo fail-closed (isAllowedAICaller), permitindo apenas
+// modulos nao clinicos explicitos (ModTeaching, ModTDAH, ModCoding,
+// ModDashboard, ModCalendar, ModFiles) e recusando ModHealthPsi, caller vazio
+// ou desconhecido com contracts.ErrClinicalPrivacyViolation antes de qualquer
+// acesso a rede.
 //
 // Concorrencia e robustez (RNF-03, RNF-05): o Client e imutavel apos a
 // criacao e seguro para uso concorrente; todas as chamadas respeitam

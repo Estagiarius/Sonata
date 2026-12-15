@@ -2,6 +2,8 @@ package db
 
 import (
 	"bytes"
+	"database/sql"
+	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
@@ -692,5 +694,626 @@ func TestEncryptedVaultLifecycleAndRawEncryption(t *testing.T) {
 	}
 	if shortBus.countTopic(contracts.EvtVaultLocked) != 1 {
 		t.Fatalf("expected 1 EvtVaultLocked on auto-lock, got %d", shortBus.countTopic(contracts.EvtVaultLocked))
+	}
+}
+
+// TestEncryptedVaultSymlinkPermissionsDeleteJournalAndTOCTOU valida a rejeição
+// de symlink em clinica.db, permissão 0600, PRAGMA journal_mode=DELETE sem
+// arquivos -wal/-shm, publicação de EvtVaultLocked em Unlock inválido sobre
+// cofre aberto, expiração via TouchActivity e segurança TOCTOU concorrente (RF-PSI-01 a RF-PSI-03).
+func TestEncryptedVaultSymlinkPermissionsDeleteJournalAndTOCTOU(t *testing.T) {
+	tmpDir := t.TempDir()
+	vaultDir := filepath.Join(tmpDir, "cofre_clinico")
+	if err := os.MkdirAll(vaultDir, 0o700); err != nil {
+		t.Fatalf("mkdir vaultDir: %v", err)
+	}
+	mountsPath := filepath.Join(tmpDir, "mounts")
+	mountedSpec := "/dev/sda1 / ext4 rw 0 0\n/dev/mapper/usb_psi " + vaultDir + " ext4 rw 0 0\n"
+	if err := os.WriteFile(mountsPath, []byte(mountedSpec), 0o600); err != nil {
+		t.Fatalf("write mounts: %v", err)
+	}
+
+	// 1. Symlink em clinica.db DEVE ser rejeitado antes de abrir o SQLite.
+	dbFile := filepath.Join(vaultDir, vaultDBFilename)
+	decoyFile := filepath.Join(tmpDir, "decoy.db")
+	if err := os.WriteFile(decoyFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoyFile, dbFile); err != nil {
+		t.Fatal(err)
+	}
+	guard := vault.NewMountGuard(vaultDir, 5*time.Minute, mountsPath)
+	bus := newTestBus()
+	v := NewEncryptedVault(guard, bus)
+	if err := v.Unlock("SenhaForte#2026"); err == nil {
+		t.Fatalf("expected symlink clinica.db to be rejected on Unlock")
+	}
+	if err := os.Remove(dbFile); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Pré-criação 0600, journal_mode=DELETE, foreign_keys=1, busy_timeout=5000 e ausência de -wal/-shm.
+	const pass = "SenhaForte#2026"
+	if err := v.Unlock(pass); err != nil {
+		t.Fatalf("Unlock failed: %v", err)
+	}
+	info, err := os.Stat(dbFile)
+	if err != nil {
+		t.Fatalf("stat clinica.db: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected clinica.db permissions 0600, got %04o", perm)
+	}
+
+	v.mu.Lock()
+	var jm string
+	var fk, bt int
+	if err := v.db.QueryRow(`PRAGMA journal_mode;`).Scan(&jm); err != nil || !strings.EqualFold(jm, "delete") {
+		v.mu.Unlock()
+		t.Fatalf("expected journal_mode=delete, got %q err=%v", jm, err)
+	}
+	if err := v.db.QueryRow(`PRAGMA foreign_keys;`).Scan(&fk); err != nil || fk != 1 {
+		v.mu.Unlock()
+		t.Fatalf("expected foreign_keys=1, got %d err=%v", fk, err)
+	}
+	if err := v.db.QueryRow(`PRAGMA busy_timeout;`).Scan(&bt); err != nil || bt != 5000 {
+		v.mu.Unlock()
+		t.Fatalf("expected busy_timeout=5000, got %d err=%v", bt, err)
+	}
+	v.mu.Unlock()
+
+	if _, err := v.CreatePatient("PAC-DEL-1", "Ativo"); err != nil {
+		t.Fatalf("CreatePatient failed: %v", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(dbFile + suffix); !os.IsNotExist(err) {
+			t.Fatalf("expected no %s file in DELETE journal mode, stat err=%v", suffix, err)
+		}
+	}
+
+	// 3. Unlock com senha incorreta sobre cofre já aberto DEVE trancar e publicar EvtVaultLocked.
+	v.mu.Lock()
+	openedKeyRef := v.key
+	v.mu.Unlock()
+	prevLockedEvents := bus.countTopic(contracts.EvtVaultLocked)
+
+	if err := v.Unlock("SenhaIncorreta"); !errors.Is(err, ErrInvalidVaultPass) {
+		t.Fatalf("expected ErrInvalidVaultPass on wrong pass over open vault, got %v", err)
+	}
+	if v.Status() != contracts.VaultLocked {
+		t.Fatalf("expected VaultLocked after wrong pass over open vault, got %v", v.Status())
+	}
+	if bus.countTopic(contracts.EvtVaultLocked) <= prevLockedEvents {
+		t.Fatalf("expected EvtVaultLocked published when wrong Unlock locks open vault")
+	}
+	for i, b := range openedKeyRef {
+		if b != 0 {
+			t.Fatalf("openedKeyRef byte %d not zeroed on failed Unlock: 0x%02X", i, b)
+		}
+	}
+
+	// 4. TouchActivity após expiração de auto-lock DEVE executar lockLocked e publicar EvtVaultLocked.
+	shortGuard := vault.NewMountGuard(vaultDir, 50*time.Millisecond, mountsPath)
+	shortBus := newTestBus()
+	sv := NewEncryptedVault(shortGuard, shortBus)
+	if err := sv.Unlock(pass); err != nil {
+		t.Fatalf("shortGuard Unlock failed: %v", err)
+	}
+	sv.mu.Lock()
+	shortKeyRef := sv.key
+	sv.mu.Unlock()
+
+	time.Sleep(80 * time.Millisecond)
+	sv.TouchActivity()
+
+	sv.mu.Lock()
+	stillHasState := sv.db != nil || len(sv.key) > 0
+	sv.mu.Unlock()
+	if stillHasState {
+		t.Fatalf("expected TouchActivity on expired session to lock and clear db/key immediately")
+	}
+	for i, b := range shortKeyRef {
+		if b != 0 {
+			t.Fatalf("shortKeyRef byte %d not zeroed by expired TouchActivity: 0x%02X", i, b)
+		}
+	}
+	if shortBus.countTopic(contracts.EvtVaultLocked) != 1 {
+		t.Fatalf("expected 1 EvtVaultLocked from expired TouchActivity, got %d", shortBus.countTopic(contracts.EvtVaultLocked))
+	}
+
+	// 5. Corrida TOCTOU: desmontagem durante Unlock (Argon2id) + acesso concorrente sob -race.
+	if err := os.WriteFile(mountsPath, []byte(mountedSpec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raceVault := NewEncryptedVault(vault.NewMountGuard(vaultDir, 5*time.Minute, mountsPath), newTestBus())
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		time.Sleep(5 * time.Millisecond)
+		_ = os.WriteFile(mountsPath, []byte("/dev/sda1 / ext4 rw 0 0\n"), 0o600)
+	}()
+	go func() {
+		defer wg.Done()
+		_ = raceVault.Unlock(pass)
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			_ = raceVault.Status()
+			raceVault.TouchActivity()
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+	wg.Wait()
+	if st := raceVault.Status(); st != contracts.VaultDiskMissing {
+		t.Fatalf("expected VaultDiskMissing after unmount race, got %v", st)
+	}
+	raceVault.mu.Lock()
+	leakedAfterUnmount := raceVault.db != nil || len(raceVault.key) > 0
+	raceVault.mu.Unlock()
+	if leakedAfterUnmount {
+		t.Fatalf("expected no active db or key left after unmount race")
+	}
+}
+
+// TestEncryptedVaultAADTamperCheckAndAttendancePadding valida a vinculação
+// criptográfica por AAD no AES-256-GCM (vault_meta, patients e clinical_sessions),
+// o tamanho fixo de 1 byte de Attendance sem vazamento de comprimento e o erro
+// de integridade quando o texto decifrado de Attendance é inválido (RF-PSI-02, RF-PSI-04).
+func TestEncryptedVaultAADTamperCheckAndAttendancePadding(t *testing.T) {
+	tmpDir := t.TempDir()
+	vaultDir := filepath.Join(tmpDir, "cofre_clinico")
+	if err := os.MkdirAll(vaultDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mountsPath := filepath.Join(tmpDir, "mounts")
+	if err := os.WriteFile(mountsPath, []byte("/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 "+vaultDir+" ext4 rw 0 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const pass = "SenhaAAD#2026"
+	v := NewEncryptedVault(vault.NewMountGuard(vaultDir, 5*time.Minute, mountsPath), newTestBus())
+	if err := v.Unlock(pass); err != nil {
+		t.Fatalf("Unlock failed: %v", err)
+	}
+	defer v.Lock()
+
+	p1, err := v.CreatePatient("PAC-001", "Ativo")
+	if err != nil {
+		t.Fatalf("CreatePatient p1: %v", err)
+	}
+	p2, err := v.CreatePatient("PAC-002", "Pausa")
+	if err != nil {
+		t.Fatalf("CreatePatient p2: %v", err)
+	}
+
+	s1, err := v.SaveSession(contracts.ClinicalSession{
+		PatientID:            p1.ID,
+		SessionDate:          "2026-12-14",
+		Attendance:           true,
+		EncryptedEvolutionMD: "Evolucao sessao 1",
+	})
+	if err != nil {
+		t.Fatalf("SaveSession s1: %v", err)
+	}
+	s2, err := v.SaveSession(contracts.ClinicalSession{
+		PatientID:            p1.ID,
+		SessionDate:          "2026-12-15",
+		Attendance:           false,
+		EncryptedEvolutionMD: "Evolucao sessao 2",
+	})
+	if err != nil {
+		t.Fatalf("SaveSession s2: %v", err)
+	}
+
+	// Atualiza s2 (caminho s.ID > 0) e confirma decifragem com AAD preservada.
+	s2.EncryptedEvolutionMD = "Evolucao sessao 2 atualizada"
+	if _, err := v.SaveSession(s2); err != nil {
+		t.Fatalf("SaveSession update s2: %v", err)
+	}
+	sessions, err := v.ListSessions(p1.ID)
+	if err != nil || len(sessions) != 2 {
+		t.Fatalf("ListSessions failed: %+v err=%v", sessions, err)
+	}
+	if sessions[0].Attendance || sessions[0].EncryptedEvolutionMD != "Evolucao sessao 2 atualizada" {
+		t.Fatalf("unexpected updated session: %+v", sessions[0])
+	}
+	if !sessions[1].Attendance {
+		t.Fatalf("expected s1 Attendance=true")
+	}
+
+	// Verifica ausência de vazamento de tamanho em Attendance: true e false têm exatamente 29 bytes (12 nonce + 1 byte + 16 tag).
+	v.mu.Lock()
+	var attEnc1, attEnc2 string
+	if err := v.db.QueryRow(`SELECT attendance_enc FROM clinical_sessions WHERE id = ?`, s1.ID).Scan(&attEnc1); err != nil {
+		v.mu.Unlock()
+		t.Fatal(err)
+	}
+	if err := v.db.QueryRow(`SELECT attendance_enc FROM clinical_sessions WHERE id = ?`, s2.ID).Scan(&attEnc2); err != nil {
+		v.mu.Unlock()
+		t.Fatal(err)
+	}
+	raw1, err := base64.StdEncoding.DecodeString(attEnc1)
+	if err != nil {
+		v.mu.Unlock()
+		t.Fatal(err)
+	}
+	raw2, err := base64.StdEncoding.DecodeString(attEnc2)
+	if err != nil {
+		v.mu.Unlock()
+		t.Fatal(err)
+	}
+	if len(raw1) != 29 || len(raw2) != 29 {
+		v.mu.Unlock()
+		t.Fatalf("expected fixed 29-byte ciphertext for 1-byte attendance, got len(true)=%d len(false)=%d", len(raw1), len(raw2))
+	}
+
+	// Copia chave para testes de adulteração e erro de integridade em attendance.
+	keyCopy := append([]byte(nil), v.key...)
+
+	// 1. Attendance com valor diferente de "1"/"0" (mesmo com AAD válida) deve falhar integridade.
+	badAttEnc, err := encryptWithKey(keyCopy, sessionFieldAAD(s1.ID, p1.ID, "attendance"), "true")
+	if err != nil {
+		v.mu.Unlock()
+		t.Fatal(err)
+	}
+	if _, err := v.db.Exec(`UPDATE clinical_sessions SET attendance_enc = ? WHERE id = ?`, badAttEnc, s1.ID); err != nil {
+		v.mu.Unlock()
+		t.Fatal(err)
+	}
+	v.mu.Unlock()
+
+	if _, err := v.ListSessions(p1.ID); err == nil {
+		t.Fatalf("expected integrity error when decrypted attendance is not '1' or '0'")
+	}
+
+	// Restaura attendance válida de s1.
+	v.mu.Lock()
+	if _, err := v.db.Exec(`UPDATE clinical_sessions SET attendance_enc = ? WHERE id = ?`, attEnc1, s1.ID); err != nil {
+		v.mu.Unlock()
+		t.Fatal(err)
+	}
+
+	// 2. Troca de ciphertext entre linhas de clinical_sessions deve falhar por AAD.
+	var evo1, evo2, date1 string
+	_ = v.db.QueryRow(`SELECT encrypted_evolution_md, session_date_enc FROM clinical_sessions WHERE id = ?`, s1.ID).Scan(&evo1, &date1)
+	_ = v.db.QueryRow(`SELECT encrypted_evolution_md FROM clinical_sessions WHERE id = ?`, s2.ID).Scan(&evo2)
+
+	if _, err := v.db.Exec(`UPDATE clinical_sessions SET encrypted_evolution_md = ? WHERE id = ?`, evo2, s1.ID); err != nil {
+		v.mu.Unlock()
+		t.Fatal(err)
+	}
+	v.mu.Unlock()
+	if _, err := v.ListSessions(p1.ID); err == nil {
+		t.Fatalf("expected AAD mismatch when swapping encrypted_evolution_md between sessions")
+	}
+
+	// 3. Troca de colunas na mesma sessão (session_date_enc -> encrypted_evolution_md) deve falhar por AAD.
+	v.mu.Lock()
+	_, _ = v.db.Exec(`UPDATE clinical_sessions SET encrypted_evolution_md = ? WHERE id = ?`, date1, s1.ID)
+	v.mu.Unlock()
+	if _, err := v.ListSessions(p1.ID); err == nil {
+		t.Fatalf("expected AAD mismatch when swapping columns in clinical_sessions")
+	}
+
+	// 4. Troca entre linhas e entre colunas em patients deve falhar por AAD.
+	v.mu.Lock()
+	var alias1, status1, alias2 string
+	_ = v.db.QueryRow(`SELECT code_alias_enc, status_enc FROM patients WHERE id = ?`, p1.ID).Scan(&alias1, &status1)
+	_ = v.db.QueryRow(`SELECT code_alias_enc FROM patients WHERE id = ?`, p2.ID).Scan(&alias2)
+	_, _ = v.db.Exec(`UPDATE patients SET code_alias_enc = ? WHERE id = ?`, alias2, p1.ID)
+	v.mu.Unlock()
+	if _, err := v.ListPatients(); err == nil {
+		t.Fatalf("expected AAD mismatch when swapping code_alias_enc between patients")
+	}
+
+	v.mu.Lock()
+	_, _ = v.db.Exec(`UPDATE patients SET code_alias_enc = ?, status_enc = ? WHERE id = ?`, alias1, alias1, p1.ID)
+	v.mu.Unlock()
+	if _, err := v.ListPatients(); err == nil {
+		t.Fatalf("expected AAD mismatch when swapping code_alias_enc into status_enc")
+	}
+
+	// 5. vault_meta.verifier sem AAD esperada deve falhar no Unlock.
+	v.mu.Lock()
+	wrongVerifier, err := encryptWithKey(keyCopy, "vault_meta:wrong:1", vaultVerifierPlain)
+	if err != nil {
+		v.mu.Unlock()
+		t.Fatal(err)
+	}
+	_, _ = v.db.Exec(`UPDATE vault_meta SET verifier = ? WHERE id = 1`, wrongVerifier)
+	v.mu.Unlock()
+	v.Lock()
+
+	if err := v.Unlock(pass); !errors.Is(err, ErrInvalidVaultPass) {
+		t.Fatalf("expected ErrInvalidVaultPass when vault_meta.verifier AAD is tampered, got %v", err)
+	}
+}
+
+// TestSQLiteStoreClinicalBarrierAndNormalization valida a normalização de caminhos
+// em containsVaultPath (//, /./, /../), a barreira RF-PSI-06 em Tags, Query,
+// LinkWithRelation, GetLinks e AddBookmark, além da deduplicação na migração (RF-PSI-06, RF-ARQ-04, RF-CORE-02, RF-CORE-03).
+func TestSQLiteStoreClinicalBarrierAndNormalization(t *testing.T) {
+	const mp = "/mnt/cofre_clinico"
+
+	// Testes unitários de containsVaultPath.
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"/mnt/cofre_clinico", true},
+		{"/mnt/cofre_clinico/clinica.db", true},
+		{"/mnt//cofre_clinico/./clinica.db", true},
+		{"/mnt/tmp/../cofre_clinico/clinica.db", true},
+		{"file:///mnt/tmp/../cofre_clinico/prontuario.md", true},
+		{"Backup em /MNT/A/../COFRE_CLINICO/nota.md hoje", true},
+		{"/mnt/cofre_clinico/../outro/arquivo.txt", false},
+		{"/mnt/cofre_clinico_backup/clinica.db", false},
+		{"/home/user/docs", false},
+	} {
+		if got := containsVaultPath(tc.text, mp); got != tc.want {
+			t.Fatalf("containsVaultPath(%q, %q) = %v, want %v", tc.text, mp, got, tc.want)
+		}
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "core.db")
+	store, err := OpenSQLiteStore(dbPath, mp)
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore failed: %v", err)
+	}
+
+	// Barreira em SearchRegistry.Upsert com path normalizado em item.Tags.
+	if err := store.Upsert(contracts.SearchItem{
+		ID:         "file:tag-leak",
+		Module:     contracts.ModFiles,
+		EntityType: "file",
+		Title:      "Backup",
+		Snippet:    "Nota normal",
+		Tags:       []string{"arq", "/mnt/tmp/../cofre_clinico/clinica.db"},
+	}); err != nil {
+		t.Fatalf("Upsert with vault tag failed: %v", err)
+	}
+	var cnt int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM search_index WHERE id = 'file:tag-leak'`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("expected item with vault tag not persisted, count=%d err=%v", cnt, err)
+	}
+
+	// Inserção direta em search_index com path do cofre em tags -> filtrada por Query.
+	if _, err := store.db.Exec(
+		`INSERT INTO search_index (id, module, entity_type, title, snippet, tags, updated_at) VALUES (?, ?, ?, ?, ?, ?, '2026-12-14T00:00:00Z')`,
+		"rogue-tag", string(contracts.ModFiles), "file", "Public Title", "Public Snippet", `["/mnt//./cofre_clinico/clinica.db"]`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Upsert(contracts.SearchItem{
+		ID:         "doc:ok",
+		Module:     contracts.ModTeaching,
+		EntityType: "lesson",
+		Title:      "Aula Publica",
+		Snippet:    "Conteudo seguro",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.Query("", 50)
+	if err != nil || len(res) != 1 || res[0].ID != "doc:ok" {
+		t.Fatalf("expected only doc:ok returned by Query, got %+v err=%v", res, err)
+	}
+	if blocked, err := store.Query("/mnt/tmp/../cofre_clinico", 10); err != nil || len(blocked) != 0 {
+		t.Fatalf("expected Query with vault path to return empty, got %+v err=%v", blocked, err)
+	}
+
+	// Barreira em LinkWithRelation e GetLinks com tipos clínicos e caminhos no cofre.
+	if err := store.LinkWithRelation("task", "1", "file", "/mnt/tmp/../cofre_clinico/clinica.db", "ref"); !errors.Is(err, contracts.ErrClinicalPrivacyViolation) {
+		t.Fatalf("expected ErrClinicalPrivacyViolation on LinkWithRelation with vault path, got %v", err)
+	}
+	if _, err := store.GetLinks("patient", "1"); !errors.Is(err, contracts.ErrClinicalPrivacyViolation) {
+		t.Fatalf("expected ErrClinicalPrivacyViolation on GetLinks(patient), got %v", err)
+	}
+	if _, err := store.GetLinks("file", "/mnt//cofre_clinico/clinica.db"); !errors.Is(err, contracts.ErrClinicalPrivacyViolation) {
+		t.Fatalf("expected ErrClinicalPrivacyViolation on GetLinks(vault path), got %v", err)
+	}
+
+	// Barreira e deduplicação/upsert em BookmarkStore.AddBookmark.
+	if _, err := store.AddBookmark(contracts.FileBookmark{
+		Path:  "/mnt/tmp/../cofre_clinico/clinica.db",
+		Alias: "Proibido",
+	}); !errors.Is(err, contracts.ErrClinicalPrivacyViolation) {
+		t.Fatalf("expected ErrClinicalPrivacyViolation on AddBookmark inside vault, got %v", err)
+	}
+	b1, err := store.AddBookmark(contracts.FileBookmark{
+		Path:  "/home/user/docs/",
+		Alias: "Docs v1",
+		Tags:  []string{"a"},
+	})
+	if err != nil {
+		t.Fatalf("AddBookmark #1: %v", err)
+	}
+	b2, err := store.AddBookmark(contracts.FileBookmark{
+		Path:  "/home/user/./docs",
+		Alias: "Docs v2",
+		Tags:  []string{"a", "b"},
+	})
+	if err != nil {
+		t.Fatalf("AddBookmark #2: %v", err)
+	}
+	if b1.ID != b2.ID {
+		t.Fatalf("expected upsert to reuse bookmark ID %d, got %d", b1.ID, b2.ID)
+	}
+	bms, err := store.ListBookmarks()
+	if err != nil || len(bms) != 1 || bms[0].Alias != "Docs v2" || bms[0].Path != "/home/user/docs" {
+		t.Fatalf("expected single normalized bookmark, got %+v err=%v", bms, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verifica deduplicação automática de file_bookmarks e student_grades na migração de banco pré-existente.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = rawDB.Exec(`DROP INDEX IF EXISTS idx_file_bookmarks_path;`)
+	_, _ = rawDB.Exec(`DROP INDEX IF EXISTS idx_student_grades_unique;`)
+	_, _ = rawDB.Exec(`INSERT INTO file_bookmarks (path, alias, tags, created_at) VALUES ('/home/user/docs/', 'Dup', '[]', '2026-12-14T00:00:00Z')`)
+	_, _ = rawDB.Exec(`INSERT INTO academic_hierarchy (parent_id, level, name, semester) VALUES (NULL, 'CLASS', 'Turma Mig', '2026.2')`)
+	var classID int64
+	_ = rawDB.QueryRow(`SELECT id FROM academic_hierarchy WHERE name = 'Turma Mig'`).Scan(&classID)
+	_, _ = rawDB.Exec(`INSERT INTO student_grades (class_id, student_identifier, evaluation_name, score, weight, absences) VALUES (?, 'ALU-1', 'P1', 5.0, 1, 0)`, classID)
+	_, _ = rawDB.Exec(`INSERT INTO student_grades (class_id, student_identifier, evaluation_name, score, weight, absences) VALUES (?, 'ALU-1', 'P1', 9.0, 1, 2)`, classID)
+	_ = rawDB.Close()
+
+	reopened, err := OpenSQLiteStore(dbPath, mp)
+	if err != nil {
+		t.Fatalf("reopen OpenSQLiteStore after duplicate injection failed: %v", err)
+	}
+	defer reopened.Close()
+
+	bmsAfter, err := reopened.ListBookmarks()
+	if err != nil || len(bmsAfter) != 1 {
+		t.Fatalf("expected 1 deduplicated bookmark after migrate, got %+v err=%v", bmsAfter, err)
+	}
+	gradesAfter, err := reopened.ListStudentGrades(classID)
+	if err != nil || len(gradesAfter) != 1 || gradesAfter[0].Score != 9.0 {
+		t.Fatalf("expected 1 deduplicated grade keeping latest score=9.0, got %+v err=%v", gradesAfter, err)
+	}
+}
+
+// TestSQLiteStorePostponeRoutinesCalendarHealthAndGrades valida a promoção
+// atômica para ZOMBIE em IncrementPostpone, o reset virtual em ListRoutines(today),
+// o limite exclusivo start_time < end para eventos de duração zero em
+// ListEventsBetween, a normalização de data em UpsertHealthLog e o upsert em
+// SaveStudentGrade sem duplicatas (RF-TDAH-06, RF-TDAH-07, RF-CAL-01, RF-PSI-05, RF-DOC-04).
+func TestSQLiteStorePostponeRoutinesCalendarHealthAndGrades(t *testing.T) {
+	store, err := OpenSQLiteStore(filepath.Join(t.TempDir(), "core.db"), "/mnt/cofre_clinico")
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore failed: %v", err)
+	}
+	defer store.Close()
+
+	// Verifica PRAGMAs no core.db (WAL, foreign_keys=1 e busy_timeout=5000).
+	var jm string
+	var fk, bt int
+	if err := store.db.QueryRow(`PRAGMA journal_mode;`).Scan(&jm); err != nil || !strings.EqualFold(jm, "wal") {
+		t.Fatalf("expected journal_mode=wal, got %q err=%v", jm, err)
+	}
+	if err := store.db.QueryRow(`PRAGMA foreign_keys;`).Scan(&fk); err != nil || fk != 1 {
+		t.Fatalf("expected foreign_keys=1, got %d err=%v", fk, err)
+	}
+	if err := store.db.QueryRow(`PRAGMA busy_timeout;`).Scan(&bt); err != nil || bt != 5000 {
+		t.Fatalf("expected busy_timeout=5000, got %d err=%v", bt, err)
+	}
+
+	// 1. IncrementPostpone promove atomicamente para ZOMBIE ao atingir 3 adiamentos.
+	tk, err := store.CreateTask(contracts.Task{
+		Title:   "Tarefa adiada",
+		Context: contracts.CtxTDAH,
+		Status:  contracts.TaskStatusTodo,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		tk, err = store.IncrementPostpone(tk.ID)
+		if err != nil || tk.PostponeCount != i || tk.Status != contracts.TaskStatusTodo {
+			t.Fatalf("postpone #%d unexpected: %+v err=%v", i, tk, err)
+		}
+	}
+	tk, err = store.IncrementPostpone(tk.ID)
+	if err != nil || tk.PostponeCount != 3 || tk.Status != contracts.TaskStatusZombie {
+		t.Fatalf("postpone #3 expected ZOMBIE, got %+v err=%v", tk, err)
+	}
+
+	// 2. ListRoutines(today) retorna Done=false quando today != "" e reset_date != today.
+	rt, err := store.CreateRoutine("Alongar", "2026-12-14")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ToggleRoutine(rt.ID, "2026-12-14"); err != nil {
+		t.Fatal(err)
+	}
+	sameDay, err := store.ListRoutines("2026-12-14")
+	if err != nil || len(sameDay) != 1 || !sameDay[0].Done {
+		t.Fatalf("expected Done=true on same day, got %+v err=%v", sameDay, err)
+	}
+	nextDay, err := store.ListRoutines("2026-12-15")
+	if err != nil || len(nextDay) != 1 || nextDay[0].Done {
+		t.Fatalf("expected Done=false on different day without explicit reset, got %+v err=%v", nextDay, err)
+	}
+
+	// 3. ListEventsBetween exclui evento de duração zero no limite superior exato (start_time < end).
+	rangeStart := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	rangeEnd := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	if _, err := store.CreateEvent(contracts.CalendarEvent{
+		Title:     "Inicio exato",
+		Context:   contracts.CtxPESSOAL,
+		StartTime: rangeStart,
+		EndTime:   rangeStart,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateEvent(contracts.CalendarEvent{
+		Title:     "Meia noite seguinte",
+		Context:   contracts.CtxPESSOAL,
+		StartTime: rangeEnd,
+		EndTime:   rangeEnd,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	evs, err := store.ListEventsBetween(rangeStart, rangeEnd)
+	if err != nil || len(evs) != 1 || evs[0].Title != "Inicio exato" {
+		t.Fatalf("expected only zero-duration event at rangeStart, got %+v err=%v", evs, err)
+	}
+
+	// 4. UpsertHealthLog normaliza espaços de log.Date.
+	savedLog, err := store.UpsertHealthLog(contracts.HealthPersonalLog{
+		Date:       "  2026-12-14  ",
+		SleepHours: 7.0,
+	})
+	if err != nil || savedLog.Date != "2026-12-14" {
+		t.Fatalf("expected trimmed Date='2026-12-14', got %+v err=%v", savedLog, err)
+	}
+	fetchedLog, err := store.GetHealthLogByDate("2026-12-14")
+	if err != nil || fetchedLog == nil || fetchedLog.Date != "2026-12-14" {
+		t.Fatalf("expected GetHealthLogByDate to find trimmed date, got %+v err=%v", fetchedLog, err)
+	}
+
+	// 5. SaveStudentGrade com ID==0 faz upsert sem duplicar (class_id, student_identifier, evaluation_name).
+	cls, err := store.CreateAcademicNode(contracts.AcademicNode{
+		Level:    "CLASS",
+		Name:     "Turma Unica",
+		Semester: "2026.2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g1, err := store.SaveStudentGrade(contracts.StudentGrade{
+		ClassID:           cls.ID,
+		StudentIdentifier: "2026100",
+		EvaluationName:    "P1",
+		Score:             6.0,
+		Weight:            1.0,
+		Absences:          2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2, err := store.SaveStudentGrade(contracts.StudentGrade{
+		ClassID:           cls.ID,
+		StudentIdentifier: "2026100",
+		EvaluationName:    "P1",
+		Score:             8.5,
+		Weight:            2.0,
+		Absences:          1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g1.ID != g2.ID {
+		t.Fatalf("expected SaveStudentGrade upsert to preserve ID %d, got %d", g1.ID, g2.ID)
+	}
+	grades, err := store.ListStudentGrades(cls.ID)
+	if err != nil || len(grades) != 1 || grades[0].Score != 8.5 || grades[0].Weight != 2.0 || grades[0].Absences != 1 {
+		t.Fatalf("expected 1 updated student grade, got %+v err=%v", grades, err)
 	}
 }

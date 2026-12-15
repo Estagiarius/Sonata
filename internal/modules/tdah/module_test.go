@@ -840,6 +840,7 @@ func TestEnergyAdaptationEvent(t *testing.T) {
 		Styles: newTestStyles(t, false),
 		Bus:    bus,
 	})
+	m.nowFn = func() time.Time { return time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC) }
 
 	// Energia baixa (EnergyLevel <= 2).
 	bus.Publish(contracts.DomainEvent{
@@ -1198,4 +1199,256 @@ func TestConcurrentBusAndRenderRace(t *testing.T) {
 	}
 	wg.Wait()
 	assertRNF02(t, m.View(100, 30))
+}
+
+// syncBellWriter atua como io.Writer protegido por mutex para capturar BEL (\a) nos testes -race.
+type syncBellWriter struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+// Write grava bytes recebidos de TerminalOut sob exclusão mútua.
+func (w *syncBellWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+// String retorna o conteúdo capturado até o momento de forma segura para corridas.
+func (w *syncBellWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+// errTriageTaskStore envolve mockTaskStore para injetar falha em UpdateTask sem afetar leitura.
+type errTriageTaskStore struct {
+	*mockTaskStore
+	updateErr error
+}
+
+// UpdateTask retorna updateErr quando configurado antes de delegar ao mockTaskStore.
+func (s *errTriageTaskStore) UpdateTask(t contracts.Task) error {
+	if s.updateErr != nil {
+		return s.updateErr
+	}
+	return s.mockTaskStore.UpdateTask(t)
+}
+
+// TestPomodoroDriftBellClearTargetAndTunnelBox valida TerminalOut BEL, cálculo de
+// elapsed time sem drift no Pomodoro, limpeza do timer ao concluir/adiar alvo,
+// NavigateModulePayload ("toggle_timer"/"triage") e alinhamento de bordas no Modo Túnel (RF-TDAH-04, RF-TDAH-05).
+func TestPomodoroDriftBellClearTargetAndTunnelBox(t *testing.T) {
+	bus := newMockBus()
+	bellBuf := &syncBellWriter{}
+	store := &mockTaskStore{}
+	f1, _ := store.CreateTask(contracts.Task{Title: "Foco Timer", Context: contracts.CtxDEV, Status: contracts.TaskStatusFocus, Priority: 2})
+	_, _ = store.CreateTask(contracts.Task{Title: "Inbox Item", Context: contracts.CtxTDAH, Status: contracts.TaskStatusInbox})
+
+	curTime := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	m := New(Config{
+		Styles:       newTestStyles(t, false),
+		Bus:          bus,
+		Tasks:        store,
+		TerminalOut:  bellBuf,
+		FocusMinutes: 1, // 60s
+		BreakMinutes: 5,
+	})
+	m.nowFn = func() time.Time { return curTime }
+	drainCmds(t, m, m.Init())
+
+	// NavigateModulePayload toggle_timer inicia o timer diretamente no alvo f1.
+	_, navCmd := m.Update(contracts.NavigateModulePayload{Target: contracts.ModTDAH, SubAction: "toggle_timer"})
+	if !m.timerRunning || m.activeTimerID != f1.ID || navCmd == nil {
+		t.Fatalf("expected toggle_timer NavigateModulePayload to start timer on f1")
+	}
+
+	// Pulso imediato (0s decorridos) ainda decrementa ao menos 1s; salto de 5s decrementa 5s.
+	_, _ = m.Update(pomodoroTickMsg{gen: m.timerGen, at: curTime})
+	if m.remainingSecs != 59 {
+		t.Fatalf("expected min 1s decrement on zero-elapsed tick, got %d", m.remainingSecs)
+	}
+	curTime = curTime.Add(5 * time.Second)
+	_, _ = m.Update(pomodoroTickMsg{gen: m.timerGen, at: curTime})
+	if m.remainingSecs != 54 {
+		t.Fatalf("expected 5s elapsed decrement without drift, got %d", m.remainingSecs)
+	}
+
+	// Ao expirar (> 54s), muda para BREAK e executa bellCmd gravando "\a" em TerminalOut.
+	curTime = curTime.Add(60 * time.Second)
+	_, expireCmd := m.Update(pomodoroTickMsg{gen: m.timerGen, at: curTime})
+	if batch, ok := expireCmd().(tea.BatchMsg); ok && len(batch) > 0 && batch[0] != nil {
+		_ = batch[0]()
+	}
+	if !strings.Contains(bellBuf.String(), "\a") || m.timerPhase != "BREAK" {
+		t.Fatalf("expected BEL written to TerminalOut and BREAK phase, bell=%q phase=%s", bellBuf.String(), m.timerPhase)
+	}
+
+	// Adiar a tarefa-alvo ('p') deve limpar e pausar o timer vinculado imediatamente.
+	sendKey(t, m, keyRunes("p"))
+	if m.timerRunning || m.activeTimerID != 0 {
+		t.Fatalf("expected clearTimerIfTarget when postponing active timer task")
+	}
+
+	// NavigateModulePayload SubAction=="triage" abre modal de triagem da Inbox.
+	_, triageCmd := m.Update(contracts.NavigateModulePayload{Target: contracts.ModTDAH, SubAction: "triage"})
+	drainCmds(t, m, triageCmd)
+	if m.mode != modeInboxTriage {
+		t.Fatalf("expected modeInboxTriage after NavigateModulePayload('triage'), got %v", m.mode)
+	}
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+
+	// RenderTunnelView não pode ter duas bordas verticais coladas ("││") em linhas em branco.
+	tunnel := m.RenderTunnelView(80, 24)
+	assertRNF02(t, tunnel)
+	assertExactDimensions(t, tunnel, 80, 24)
+	if strings.Contains(ui.StripANSI(tunnel), "\u2502\u2502") {
+		t.Fatalf("RenderTunnelView blank spacer lines missing innerW padding:\n%s", ui.StripANSI(tunnel))
+	}
+}
+
+// TestReloadDataPruningMidnightResetFocusCapsAndRitualErrors valida consumo de
+// pendingReload em dataLoadedMsg, poda seletiva de pendingCaptures, virada da
+// meia-noite em lastRoutineDay, limite de 3 focos ignorando zumbis, excedente
+// movido para todoTasks, GetTask em triageTaskCmd, clamp de cursores, erros no
+// ritual, localMicroSteps por runas e expiração de alerta de energia por data.
+func TestReloadDataPruningMidnightResetFocusCapsAndRitualErrors(t *testing.T) {
+	bus := newMockBus()
+	base := &mockTaskStore{}
+	store := &errTriageTaskStore{mockTaskStore: base}
+	day1 := time.Date(2026, 12, 15, 23, 59, 55, 0, time.UTC)
+	curTime := day1
+
+	// Cria 4 focos ativos + 1 foco com PostponeCount >= 3 (Zumbi) + 1 rotina + 1 concluída.
+	f1, _ := base.CreateTask(contracts.Task{Title: "Foco 1", Context: contracts.CtxDEV, Status: contracts.TaskStatusFocus, Priority: 5})
+	_, _ = base.CreateTask(contracts.Task{Title: "Foco 2", Context: contracts.CtxDEV, Status: contracts.TaskStatusFocus, Priority: 4})
+	_, _ = base.CreateTask(contracts.Task{Title: "Foco 3", Context: contracts.CtxDEV, Status: contracts.TaskStatusFocus, Priority: 3})
+	_, _ = base.CreateTask(contracts.Task{Title: "Foco 4 Excedente", Context: contracts.CtxDEV, Status: contracts.TaskStatusFocus, Priority: 2})
+	_, _ = base.CreateTask(contracts.Task{Title: "Zumbi Status Foco", Context: contracts.CtxTDAH, Status: contracts.TaskStatusFocus, PostponeCount: 4})
+	_, _ = base.CreateTask(contracts.Task{Title: "Concluida 1", Context: contracts.CtxTDAH, Status: contracts.TaskStatusDone})
+	inb, _ := base.CreateTask(contracts.Task{Title: "Inbox para Triar", Context: contracts.CtxTDAH, Status: contracts.TaskStatusInbox})
+	base.routines = []contracts.RoutineItem{{ID: 1, Title: "Agua", Done: true, ResetDate: "2026-12-15"}}
+	base.lastResetDay = "2026-12-15"
+
+	m := New(Config{
+		Styles: newTestStyles(t, false),
+		Bus:    bus,
+		Tasks:  store,
+	})
+	m.nowFn = func() time.Time { return curTime }
+	drainCmds(t, m, m.Init())
+
+	// Foco 4 excedente deve ter sido preservado em todoTasks e Zumbi separado em zombieTasks.
+	if len(m.focusTasks) != 3 || len(m.zombieTasks) != 1 {
+		t.Fatalf("expected 3 focuses and 1 zombie, got focus=%d zombie=%d", len(m.focusTasks), len(m.zombieTasks))
+	}
+	foundSurplus := false
+	for _, td := range m.todoTasks {
+		if td.Title == "Foco 4 Excedente" {
+			foundSurplus = true
+			break
+		}
+	}
+	if !foundSurplus {
+		t.Fatalf("expected surplus focus moved to todoTasks, got %+v", m.todoTasks)
+	}
+
+	// Poda seletiva de pendingCaptures + consumePendingReload mesmo durante dataLoadedMsg.
+	m.busMu.Lock()
+	m.pendingReload = true
+	m.pendingCaptures = []contracts.QuickCapturePayload{
+		{TaskID: f1.ID, Title: "Ja no DB", Context: contracts.CtxTDAH},
+		{TaskID: 999, Title: "Ainda Pendente", Context: contracts.CtxTDAH},
+	}
+	m.busMu.Unlock()
+
+	_, followReloadCmd := m.Update(dataLoadedMsg{
+		tasks:     []contracts.Task{f1},
+		subtasks:  make(map[int64][]contracts.Task),
+		loadedDay: "2026-12-15",
+	})
+	if followReloadCmd == nil {
+		t.Fatalf("expected consumePendingReload inside dataLoadedMsg to schedule follow-up loadDataCmd")
+	}
+	left := m.snapshotPendingCaptures()
+	if len(left) != 1 || left[0].TaskID != 999 {
+		t.Fatalf("expected only unpersisted capture 999 kept after pruning, got %+v", left)
+	}
+
+	// Simula virada de meia-noite no PomodoroTickMsg -> ResetRoutinesIfNewDay disparado para 2026-12-16.
+	m.timerRunning = true
+	m.timerGen = 1
+	m.remainingSecs = 20
+	curTime = curTime.Add(10 * time.Second) // 2026-12-16
+	_, midnightCmd := m.Update(pomodoroTickMsg{gen: 1, at: curTime})
+	drainCmds(t, m, midnightCmd)
+	if len(base.resetCalls) < 2 || base.resetCalls[len(base.resetCalls)-1] != "2026-12-16" {
+		t.Fatalf("expected midnight rollover ResetRoutinesIfNewDay for 2026-12-16, got %v", base.resetCalls)
+	}
+	m.timerRunning = false
+
+	// Alerta de baixa energia de ontem ("2026-12-15") expira no novo dia ("2026-12-16").
+	bus.Publish(contracts.DomainEvent{
+		Topic:  contracts.EvtHealthEnergyLogged,
+		Source: contracts.ModHealthPsi,
+		Payload: contracts.HealthEnergyPayload{
+			Date:        "2026-12-15",
+			SleepHours:  4.0,
+			EnergyLevel: 1,
+		},
+	})
+	if strings.Contains(ui.StripANSI(m.View(100, 30)), "Baixa energia") {
+		t.Fatalf("expected yesterday's low-energy alert to expire on 2026-12-16")
+	}
+
+	// Em countActiveFocuses, 2 focos reais + 1 zumbi (Status=Focus, PostponeCount>=3) deve contar 2.
+	_ = base.UpdateTask(contracts.Task{ID: f1.ID, Title: f1.Title, Context: f1.Context, Status: contracts.TaskStatusTodo})
+	for _, ft := range base.tasks {
+		if ft.Title == "Foco 4 Excedente" {
+			ft.Status = contracts.TaskStatusTodo
+			_ = base.UpdateTask(ft)
+		}
+	}
+	cnt, err := countActiveFocuses(base)
+	if err != nil || cnt != 2 {
+		t.Fatalf("expected countActiveFocuses==2 excluding zombie focus, got %d (err=%v)", cnt, err)
+	}
+
+	// triageTaskCmd busca registro fresco com GetTask (preservando Título atualizado no store).
+	updatedInb := inb
+	updatedInb.Title = "Titulo Atualizado DB"
+	_ = base.UpdateTask(updatedInb)
+	staleInb := inb
+	staleInb.Title = "Titulo Antigo Stale"
+	resMsg := m.triageTaskCmd(staleInb, contracts.TaskStatusTodo, "triado")().(taskOpDoneMsg)
+	if resMsg.err != nil {
+		t.Fatalf("triageTaskCmd failed: %v", resMsg.err)
+	}
+	freshAfter, _ := base.GetTask(inb.ID)
+	if freshAfter.Title != "Titulo Atualizado DB" || freshAfter.Status != contracts.TaskStatusTodo {
+		t.Fatalf("expected triageTaskCmd to preserve fresh DB fields, got %+v", freshAfter)
+	}
+
+	// Clamping de replaceCursor e ritualCursor.
+	m.replaceCursor = 99
+	m.ritualStep = ritualStepReviewDone
+	m.ritualCursor = 99
+	m.clampCursors()
+	if m.replaceCursor >= len(m.focusTasks) || m.ritualCursor > 0 && m.ritualCursor >= len(m.doneTasks) {
+		t.Fatalf("expected replaceCursor and ritualCursor clamped cleanly, got %d / %d", m.replaceCursor, m.ritualCursor)
+	}
+
+	// Erro em taskOpDoneMsg durante modeRitual preenche ritualMessage.
+	m.mode = modeRitual
+	_, _ = m.Update(taskOpDoneMsg{err: errors.New("db locked")})
+	if !strings.Contains(m.ritualMessage, "db locked") {
+		t.Fatalf("expected ritualMessage to display taskOpDoneMsg error, got %q", m.ritualMessage)
+	}
+	m.mode = modeNormal
+
+	// localMicroSteps trunca por runas preservando título legível e RNF-02.
+	steps := localMicroSteps("Revisão estratégica de arquitetura distribuída e observabilidade contínua")
+	if len(steps) != 3 || !strings.Contains(steps[0], "...") {
+		t.Fatalf("expected rune-truncated localMicroSteps, got %+v", steps)
+	}
 }

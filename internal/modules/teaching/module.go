@@ -120,6 +120,7 @@ type Module struct {
 	selectedModelIdx      int
 	currentModel          string
 	aiBusy                bool
+	modelsBusy            bool
 	spinnerTick           int
 	aiDraftKind           aiDraftKind
 	aiPromptInput         lineInput
@@ -180,9 +181,13 @@ func New(cfg Config) *Module {
 		aiPromptInput:          newLineInput("Prompt: "),
 		ragQueryInput:          newLineInput("Topico: "),
 	}
+	m.matPathInput.preserveUTF8 = true
 
 	if cfg.Bus != nil {
 		cfg.Bus.Subscribe(contracts.EvtLessonCompleted, func(ev contracts.DomainEvent) {
+			if ev.Source == contracts.ModTeaching {
+				return
+			}
 			payload, ok := ev.Payload.(contracts.LessonCompletedPayload)
 			if !ok {
 				return
@@ -360,14 +365,40 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 
+	case contracts.NavigateModulePayload:
+		if msg.Target != contracts.ModTeaching {
+			return m, tea.Batch(cmds...)
+		}
+		if strings.EqualFold(strings.TrimSpace(msg.SubAction), "diary") {
+			m.activeSubTab = subTabDiario
+			m.focusPane = paneMain
+			if cmd := m.drainPendingLessonEvents(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+
 	case academicNodesLoadedMsg:
 		if msg.err != nil {
 			m.statusMsg = "Erro ao carregar hierarquia: " + sanitizeRNF02(msg.err.Error())
 			return m, tea.Batch(cmds...)
 		}
 		m.academicNodes = msg.nodes
+		for _, n := range msg.nodes {
+			if n.ID > m.localSeq {
+				m.localSeq = n.ID
+			}
+		}
+		if m.pendingDiaryTarget != nil && m.pendingDiaryTarget.ClassID > 0 {
+			m.expandAncestors(m.pendingDiaryTarget.ClassID)
+		}
 		m.rebuildTreeRows()
-		if len(m.treeRows) > 0 {
+		if m.pendingDiaryTarget != nil && m.pendingDiaryTarget.ClassID > 0 {
+			m.selectNodeByID(m.pendingDiaryTarget.ClassID)
+		}
+		if m.pendingDiaryTarget != nil && m.pendingDiaryTarget.ClassID == 0 {
+			target := *m.pendingDiaryTarget
+			cmds = append(cmds, m.resolveLessonCompletedCmd(target))
+		} else if len(m.treeRows) > 0 {
 			if cmd := m.triggerClassDataLoad(true); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
@@ -379,7 +410,11 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 			m.statusMsg = "Erro ao criar no: " + sanitizeRNF02(msg.err.Error())
 			return m, tea.Batch(cmds...)
 		}
+		if msg.node.ID > m.localSeq {
+			m.localSeq = msg.node.ID
+		}
 		m.academicNodes = append(m.academicNodes, msg.node)
+		m.expandAncestors(msg.node.ID)
 		m.rebuildTreeRows()
 		m.selectNodeByID(msg.node.ID)
 		m.statusMsg = fmt.Sprintf("Adicionado: %s", sanitizeRNF02(msg.node.Name))
@@ -387,8 +422,13 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 
+	case lessonResolvedMsg:
+		if cmd := m.handleLessonResolved(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
 	case classDataLoadedMsg:
-		if msg.seq != 0 && msg.seq != m.dataLoadSeq && msg.classID != m.activeClassID {
+		if msg.seq != m.dataLoadSeq {
 			return m, tea.Batch(cmds...)
 		}
 		if msg.err != nil {
@@ -413,6 +453,10 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 			m.statusMsg = "Erro ao salvar plano: " + sanitizeRNF02(msg.err.Error())
 			return m, tea.Batch(cmds...)
 		}
+		if msg.plan.ClassID != 0 && m.activeClassID != 0 && msg.plan.ClassID != m.activeClassID {
+			m.statusMsg = fmt.Sprintf("Plano salvo: %s", sanitizeRNF02(msg.plan.Topic))
+			return m, tea.Batch(cmds...)
+		}
 		m.upsertPlanInMemory(msg.plan)
 		if m.hasDiaryPlan && (m.diaryActivePlan.ID == msg.plan.ID || m.diaryActivePlan.ID == 0) {
 			m.diaryActivePlan = msg.plan
@@ -425,25 +469,43 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 			m.statusMsg = "Erro ao marcar ministrada: " + sanitizeRNF02(msg.err.Error())
 			return m, tea.Batch(cmds...)
 		}
+		if msg.plan.ClassID != 0 && m.activeClassID != 0 && msg.plan.ClassID != m.activeClassID {
+			m.clearPendingDiaryEventForPlan(msg.plan.ID)
+			m.statusMsg = fmt.Sprintf("Aula concluida: %s", sanitizeRNF02(msg.plan.Topic))
+			return m, tea.Batch(cmds...)
+		}
 		m.upsertPlanInMemory(msg.plan)
 		m.openPlanInDiary(msg.plan)
-		// Clear redundant self-published pending event for the same plan ID.
+		// Descarta evento redundante enfileirado para o mesmo plano.
 		m.clearPendingDiaryEventForPlan(msg.plan.ID)
 
 	case gradeSavedMsg:
 		if msg.err != nil {
 			m.statusMsg = "Erro ao salvar nota: " + sanitizeRNF02(msg.err.Error())
+			if msg.classID == m.activeClassID {
+				if cmd := m.triggerClassDataLoad(true); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			}
 			return m, tea.Batch(cmds...)
 		}
 		if msg.classID == m.activeClassID && len(msg.grades) > 0 {
-			m.grades = msg.grades
-			m.rebuildGradeGrid(true)
+			if msg.fullRefresh {
+				m.grades = msg.grades
+				m.rebuildGradeGrid(true)
+			} else {
+				m.applyGradeUpdatesInMemory(msg.grades)
+			}
 		}
 		m.statusMsg = fmt.Sprintf("Nota salva em (%d,%d)", m.gradeRow, m.gradeCol)
 
 	case materialSavedMsg:
 		if msg.err != nil {
 			m.statusMsg = "Erro ao salvar material: " + sanitizeRNF02(msg.err.Error())
+			return m, tea.Batch(cmds...)
+		}
+		if msg.material.SubjectID != 0 && m.activeSubjectID != 0 && msg.material.SubjectID != m.activeSubjectID {
+			m.statusMsg = fmt.Sprintf("Material salvo: %s", sanitizeRNF02(msg.material.Title))
 			return m, tea.Batch(cmds...)
 		}
 		replaced := false
@@ -462,7 +524,7 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 		m.statusMsg = fmt.Sprintf("Material salvo: %s", sanitizeRNF02(msg.material.Title))
 
 	case ollamaModelsMsg:
-		m.aiBusy = false
+		m.modelsBusy = false
 		if msg.err != nil {
 			m.ollamaOnline = false
 			if msg.cycle {
@@ -490,6 +552,7 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	case aiGenerateResultMsg:
 		m.aiBusy = false
 		m.spinnerTick++
+		m.closeModal()
 		if msg.err != nil {
 			m.ollamaOnline = false
 			m.statusMsg = "Ollama offline: " + sanitizeRNF02(msg.err.Error())
@@ -521,6 +584,7 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 			m.statusMsg = "Erro na busca RAG: " + sanitizeRNF02(msg.err.Error())
 			return m, tea.Batch(cmds...)
 		}
+		m.closeModal()
 		m.ollamaOnline = msg.online
 		m.statusMsg = fmt.Sprintf("RAG (%s): %d hits", msg.mode, msg.matchCount)
 		m.aiResultTitle = "CONSULTA RAG - PLANOS E MATERIAIS"
@@ -562,13 +626,127 @@ func (m *Module) drainPendingLessonEvents() tea.Cmd {
 	target := latest
 	m.pendingDiaryTarget = &target
 
-	if latest.ClassID > 0 && latest.ClassID != m.activeClassID {
+	if latest.ClassID == 0 {
+		return m.resolveLessonCompletedCmd(latest)
+	}
+
+	m.expandAncestors(latest.ClassID)
+	m.selectNodeByID(latest.ClassID)
+	subjID := m.subjectForClass(latest.ClassID)
+	if latest.ClassID != m.activeClassID || !m.dataLoadedOnce {
+		m.resetDiaryState()
 		m.activeClassID = latest.ClassID
-		m.selectNodeByID(latest.ClassID)
+		if subjID > 0 {
+			m.activeSubjectID = subjID
+		}
 		m.dataLoadSeq++
 		return m.loadClassDataCmd(m.dataLoadSeq, latest.ClassID, m.activeSubjectID)
 	}
+	if subjID > 0 {
+		m.activeSubjectID = subjID
+	}
 
+	m.applyPendingDiaryTarget()
+	return nil
+}
+
+// resolveLessonCompletedCmd procura assincronamente a turma de destino quando um
+// evento EvtLessonCompleted chega sem ClassID explícito (RF-CORE-04, RF-DOC-03).
+func (m *Module) resolveLessonCompletedCmd(payload contracts.LessonCompletedPayload) tea.Cmd {
+	store := m.teaching
+	cachedNodes := append([]contracts.AcademicNode(nil), m.academicNodes...)
+	preferredClassID := m.activeClassID
+	return func() tea.Msg {
+		nodes := cachedNodes
+		if store != nil {
+			if loaded, err := store.ListAcademicNodes(); err == nil && len(loaded) > 0 {
+				nodes = loaded
+			}
+		}
+
+		var classes []contracts.AcademicNode
+		for _, n := range nodes {
+			if strings.EqualFold(strings.TrimSpace(n.Level), "CLASS") {
+				classes = append(classes, n)
+			}
+		}
+		if len(classes) == 0 {
+			return lessonResolvedMsg{
+				payload: payload,
+				found:   false,
+				warning: "[!] Nenhuma turma cadastrada para abrir aula no Diario.",
+			}
+		}
+
+		var fallbackClassID int64
+		for _, cls := range classes {
+			if cls.ID == preferredClassID && preferredClassID > 0 {
+				fallbackClassID = cls.ID
+			}
+			if store == nil {
+				continue
+			}
+			plans, err := store.ListLessonPlans(cls.ID)
+			if err != nil {
+				continue
+			}
+			for _, p := range plans {
+				if payload.PlanID > 0 && p.ID == payload.PlanID {
+					return lessonResolvedMsg{payload: payload, classID: cls.ID, found: true}
+				}
+			}
+			if strings.TrimSpace(payload.Topic) != "" {
+				for _, p := range plans {
+					if strings.EqualFold(strings.TrimSpace(p.Topic), strings.TrimSpace(payload.Topic)) {
+						if payload.Date.IsZero() || p.Date == payload.Date.Format("2006-01-02") {
+							return lessonResolvedMsg{payload: payload, classID: cls.ID, found: true}
+						}
+						if fallbackClassID == 0 {
+							fallbackClassID = cls.ID
+						}
+					}
+				}
+			}
+		}
+
+		if fallbackClassID == 0 {
+			fallbackClassID = classes[0].ID
+		}
+		return lessonResolvedMsg{
+			payload: payload,
+			classID: fallbackClassID,
+			found:   true,
+		}
+	}
+}
+
+// handleLessonResolved aplica no módulo a turma resolvida por resolveLessonCompletedCmd (RF-DOC-03).
+func (m *Module) handleLessonResolved(msg lessonResolvedMsg) tea.Cmd {
+	if !msg.found {
+		m.pendingDiaryTarget = nil
+		m.statusMsg = sanitizeRNF02(msg.warning)
+		return nil
+	}
+	target := msg.payload
+	target.ClassID = msg.classID
+	m.pendingDiaryTarget = &target
+	m.activeSubTab = subTabDiario
+	m.focusPane = paneMain
+	m.expandAncestors(msg.classID)
+	m.selectNodeByID(msg.classID)
+	subjID := m.subjectForClass(msg.classID)
+	if msg.classID != m.activeClassID || !m.dataLoadedOnce {
+		m.resetDiaryState()
+		m.activeClassID = msg.classID
+		if subjID > 0 {
+			m.activeSubjectID = subjID
+		}
+		m.dataLoadSeq++
+		return m.loadClassDataCmd(m.dataLoadSeq, msg.classID, m.activeSubjectID)
+	}
+	if subjID > 0 {
+		m.activeSubjectID = subjID
+	}
 	m.applyPendingDiaryTarget()
 	return nil
 }
@@ -668,12 +846,17 @@ func (m *Module) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 		m.openRAGQueryModal()
 		return nil
 	case "M":
-		m.aiBusy = true
+		m.modelsBusy = true
 		m.statusMsg = "Listando modelos Ollama..."
 		return m.fetchOllamaModelsCmd(true)
 	case "a":
 		if m.focusPane == paneSidebar || len(m.treeRows) == 0 {
 			m.openAddNodeModal()
+			return nil
+		}
+	case "I":
+		if m.focusPane == paneSidebar || len(m.treeRows) == 0 {
+			m.openAddInstModal()
 			return nil
 		}
 	}

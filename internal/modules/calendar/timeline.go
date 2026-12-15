@@ -333,17 +333,25 @@ func buildDailyRows(day time.Time, allEvents []contracts.CalendarEvent, transiti
 				conflicts[j] = true
 			}
 		}
-		if i+1 < len(dayEvents) {
-			next := dayEvents[i+1]
-			if !next.IsTransitionBuffer {
-				c1 := normalizeContextCode(dayEvents[i].Context, false)
-				c2 := normalizeContextCode(next.Context, false)
-				gap := next.StartTime.Sub(dayEvents[i].EndTime)
-				if c1 != c2 && gap >= 0 && gap < transGap {
-					needsTrans[i] = true
-					nextCtx[i] = c2
-				}
+		// Localiza o próximo evento não-transição que inicia após ou no término de dayEvents[i].
+		c1 := normalizeContextCode(dayEvents[i].Context, false)
+		for j := i + 1; j < len(dayEvents); j++ {
+			if dayEvents[j].IsTransitionBuffer {
+				continue
 			}
+			if dayEvents[j].StartTime.Before(dayEvents[i].EndTime) {
+				continue
+			}
+			gap := dayEvents[j].StartTime.Sub(dayEvents[i].EndTime)
+			if gap >= transGap {
+				break
+			}
+			c2 := normalizeContextCode(dayEvents[j].Context, false)
+			if c1 != c2 && !hasTransitionInRange(dayEvents, dayEvents[i].EndTime, dayEvents[j].StartTime, transGap) {
+				needsTrans[i] = true
+				nextCtx[i] = c2
+			}
+			break
 		}
 	}
 

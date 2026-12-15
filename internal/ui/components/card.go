@@ -98,7 +98,7 @@ func RenderCard(styles *ui.Styles, title string, content string, width, height i
 	}
 
 	innerHeight := height - 2
-	lines := normalizeLines(content)
+	lines := propagateSGRLines(normalizeLines(content))
 
 	rows := make([]string, 0, height)
 	rows = append(rows, topLine)
@@ -127,14 +127,14 @@ func RenderCard(styles *ui.Styles, title string, content string, width, height i
 		if lipgloss.Width(bodyLine) > innerWidth {
 			bodyLine = Truncate(bodyLine, innerWidth)
 		}
+		if hasOpenSGR(bodyLine) {
+			bodyLine += "\x1b[0m"
+		}
 		lw := lipgloss.Width(bodyLine)
 		if lw < innerWidth {
 			bodyLine += strings.Repeat(" ", innerWidth-lw)
 		} else if lw > innerWidth {
 			bodyLine = padRightCells(bodyLine, innerWidth)
-		}
-		if strings.Contains(bodyLine, "\x1b") && !strings.HasSuffix(bodyLine, "\x1b[0m") {
-			bodyLine += "\x1b[0m"
 		}
 		if bodyLine == "" {
 			bodyLine = emptyLine
@@ -148,10 +148,15 @@ func RenderCard(styles *ui.Styles, title string, content string, width, height i
 
 // renderCardTopBorder monta a linha superior do cartão com título embutido no formato
 // "<topLeft><horiz> [ <título> ] <preenchimento><topRight>" (Seção 4.3).
-// Remove ANSI, quebras de linha e tabulações do título, trunca quando necessário para
-// respeitar width (RNF-04) e retorna borda lisa quando title é vazio ou width < 10.
+// Remove ANSI, quebras de linha (\r\n, \r, \n) e tabulações do título, trunca quando
+// necessário para respeitar width (RNF-04) e retorna borda lisa quando title é vazio ou width < 10.
 func renderCardTopBorder(title string, width int, topLeft, topRight, horiz string, borderStyle, titleStyle lipgloss.Style) string {
-	cleanTitle := strings.TrimSpace(ui.StripANSI(strings.ReplaceAll(strings.ReplaceAll(title, "\n", " "), "\t", " ")))
+	cleanTitle := ui.StripANSI(title)
+	cleanTitle = strings.ReplaceAll(cleanTitle, "\r\n", " ")
+	cleanTitle = strings.ReplaceAll(cleanTitle, "\r", "")
+	cleanTitle = strings.ReplaceAll(cleanTitle, "\n", " ")
+	cleanTitle = strings.ReplaceAll(cleanTitle, "\t", " ")
+	cleanTitle = strings.TrimSpace(cleanTitle)
 	if cleanTitle == "" || width < 10 {
 		return borderStyle.Render(topLeft + strings.Repeat(horiz, width-2) + topRight)
 	}

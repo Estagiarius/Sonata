@@ -93,7 +93,9 @@ type Module struct {
 	pomodoro    contracts.PomodoroStatusPayload
 	hasPomodoro bool
 
-	loadSeq       uint64
+	// dataSeq e aiSeq isolam sequências de carregamento de dados e sondagem de IA (RNF-05).
+	dataSeq       uint64
+	aiSeq         uint64
 	lastDataSeq   uint64
 	lastAISeq     uint64
 	mu            sync.Mutex
@@ -291,11 +293,12 @@ func (m *Module) ContextualHints() []contracts.KeyHint {
 }
 
 // Update processa mensagens do Bubble Tea (redimensionamento SIGWINCH, resultados assíncronos
-// de dados/IA, eventos do EventBus e teclado), descartando respostas antigas via seq (RNF-04, RNF-05).
+// de dados/IA, eventos do EventBus e teclado), descartando respostas antigas via dataSeq/aiSeq (RNF-04, RNF-05).
 func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	var cmds []tea.Cmd
 
-	if m.drainPendingEvents(true) {
+	drainedPomo, needReload := m.drainPendingEvents(true)
+	if needReload {
 		cmds = append(cmds, m.nextLoadDataCmd(), m.nextCheckAICmd())
 	}
 
@@ -305,7 +308,8 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 		m.height = msg.Height
 
 	case dashboardDataMsg:
-		if msg.seq >= m.lastDataSeq {
+		// Exige correspondência exata com dataSeq para que respostas antigas nunca revertam EvtVaultLocked.
+		if msg.seq == m.dataSeq && msg.seq >= m.lastDataSeq {
 			m.lastDataSeq = msg.seq
 			m.agenda = msg.agenda
 			m.focusTask = msg.focusTask
@@ -319,21 +323,23 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 		}
 
 	case aiStatusMsg:
-		if msg.seq >= m.lastAISeq {
+		if msg.seq == m.aiSeq && msg.seq >= m.lastAISeq {
 			m.lastAISeq = msg.seq
 			m.aiOnline = msg.online
 			m.aiModel = msg.model
 		}
 
 	case busEventMsg:
-		if msg.hasPomodoro {
+		if msg.hasPomodoro && !drainedPomo {
 			m.pomodoro = msg.pomodoro
 			m.hasPomodoro = true
 		}
 		if msg.vaultLocked {
 			m.vaultStatus = contracts.VaultLocked
+			m.dataSeq++
+			m.lastDataSeq = m.dataSeq
 		}
-		if msg.reload {
+		if msg.reload && !needReload {
 			cmds = append(cmds, m.nextLoadDataCmd(), m.nextCheckAICmd())
 		}
 		if busCmd := m.armBusListenerCmd(); busCmd != nil {
@@ -356,8 +362,8 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 }
 
 // drainPendingEvents transfere sob mutex os eventos acumulados do EventBus para o estado do módulo,
-// retornando true se um recarregamento assíncrono deve ser agendado (RF-CORE-04, RNF-05).
-func (m *Module) drainPendingEvents(triggerReload bool) bool {
+// informando se houve atualização de Pomodoro e se um recarregamento assíncrono deve ser agendado (RF-CORE-04, RNF-05).
+func (m *Module) drainPendingEvents(triggerReload bool) (bool, bool) {
 	m.mu.Lock()
 	pomo := m.pendingPomo
 	m.pendingPomo = nil
@@ -367,14 +373,19 @@ func (m *Module) drainPendingEvents(triggerReload bool) bool {
 	m.pendingLock = false
 	m.mu.Unlock()
 
+	updatedPomo := false
 	if pomo != nil {
 		m.pomodoro = *pomo
 		m.hasPomodoro = true
+		updatedPomo = true
 	}
 	if vaultLocked {
 		m.vaultStatus = contracts.VaultLocked
+		// Avança dataSeq imediatamente para invalidar cargas anteriores que ainda estavam em voo.
+		m.dataSeq++
+		m.lastDataSeq = m.dataSeq
 	}
-	return triggerReload && reload
+	return updatedPomo, triggerReload && reload
 }
 
 // handleKey processa a navegação 100% por teclado entre quadrantes e itens (RNF-03):
@@ -532,8 +543,8 @@ func (m *Module) publishNavigate(payload contracts.NavigateModulePayload) {
 // inbox, logs recentes de saúde, status do cofre clínico e uso de disco via syscall.Statfs,
 // com degradação graciosa para dependências nulas ou com erro (RF-CORE-05, RNF-05, RNF-06).
 func (m *Module) nextLoadDataCmd() tea.Cmd {
-	m.loadSeq++
-	seq := m.loadSeq
+	m.dataSeq++
+	seq := m.dataSeq
 
 	tasks := m.tasks
 	calendar := m.calendar
@@ -547,6 +558,10 @@ func (m *Module) nextLoadDataCmd() tea.Cmd {
 		if nowFn != nil {
 			now = nowFn()
 		}
+		loc := now.Location()
+		if loc == nil {
+			loc = time.Local
+		}
 
 		res := dashboardDataMsg{
 			seq:         seq,
@@ -554,8 +569,8 @@ func (m *Module) nextLoadDataCmd() tea.Cmd {
 		}
 
 		if calendar != nil {
-			dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-			dayEnd := dayStart.Add(24*time.Hour - time.Nanosecond)
+			dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+			dayEnd := dayStart.AddDate(0, 0, 1)
 			if evs, err := calendar.ListEventsBetween(dayStart, dayEnd); err == nil && len(evs) > 0 {
 				sorted := make([]contracts.CalendarEvent, len(evs))
 				copy(sorted, evs)
@@ -656,8 +671,8 @@ func resolveNextStep(tasks contracts.TaskStore, focusTask contracts.Task) string
 // nextCheckAICmd consulta assincronamente se o Ollama local está online e qual modelo
 // está disponível, usando timeout curto para degradar graciosamente quando offline (RNF-05, RNF-06).
 func (m *Module) nextCheckAICmd() tea.Cmd {
-	m.loadSeq++
-	seq := m.loadSeq
+	m.aiSeq++
+	seq := m.aiSeq
 	ai := m.ai
 
 	return func() tea.Msg {
@@ -683,7 +698,8 @@ func (m *Module) nextCheckAICmd() tea.Cmd {
 }
 
 // armBusListenerCmd arma uma única goroutine TEA aguardando eventSignal e emitindo
-// busEventMsg ao receber notificações do EventBus, evitando múltiplas esperas concorrentes (RF-CORE-04, RNF-05).
+// um sinal busEventMsg{} ao receber notificações do EventBus, deixando a drenagem
+// atômica para drainPendingEvents no loop principal e evitando sobrescrita por snapshots antigos (RF-CORE-04, RNF-05).
 func (m *Module) armBusListenerCmd() tea.Cmd {
 	if m.bus == nil {
 		return nil
@@ -702,21 +718,8 @@ func (m *Module) armBusListenerCmd() tea.Cmd {
 
 		m.mu.Lock()
 		m.listenerArmed = false
-		pomo := m.pendingPomo
-		m.pendingPomo = nil
-		reload := m.pendingReload
-		m.pendingReload = false
-		vaultLocked := m.pendingLock
-		m.pendingLock = false
 		m.mu.Unlock()
 
-		var msg busEventMsg
-		if pomo != nil {
-			msg.hasPomodoro = true
-			msg.pomodoro = *pomo
-		}
-		msg.reload = reload
-		msg.vaultLocked = vaultLocked
-		return msg
+		return busEventMsg{}
 	}
 }

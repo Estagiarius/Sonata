@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -171,5 +172,84 @@ func TestOllamaClientGracefulOfflineAndTimeout(t *testing.T) {
 	}
 	if elapsed > 900*time.Millisecond {
 		t.Fatalf("expected IsAvailable to time out quickly (<=600ms), took %v", elapsed)
+	}
+}
+
+// TestOllamaClientFailClosedAllowlistAndAvailabilityDrain valida que Generate e
+// Embed operam em modo fail-closed aceitando apenas a allowlist explicita de
+// modulos nao clinicos (rejeitando vazio, ModHealthPsi e desconhecidos sem
+// trafego HTTP) e que IsAvailable drena ate 256 KiB do corpo (RF-PSI-06, RNF-05).
+func TestOllamaClientFailClosedAllowlistAndAvailabilityDrain(t *testing.T) {
+	var hits atomic.Int32
+	largeBody := strings.Repeat("a", 200<<10) // 200 KiB (< 256 KiB)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/tags":
+			_, _ = w.Write([]byte(`{"models":[{"name":"` + largeBody + `"}]}`))
+		case "/api/generate":
+			_ = json.NewEncoder(w).Encode(map[string]any{"response": "ok"})
+		case "/api/embeddings":
+			_ = json.NewEncoder(w).Encode(map[string]any{"embedding": []float32{1.0}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, srv.Client())
+
+	blockedCallers := []contracts.ModuleID{
+		"",
+		contracts.ModHealthPsi,
+		"HEALTH_PSI",
+		"health-psi",
+		"unknown",
+		" teaching ",
+		"psi",
+	}
+	for _, caller := range blockedCallers {
+		if out, err := client.Generate(context.Background(), contracts.AIRequest{
+			CallerModule: caller,
+			UserPrompt:   "prompt",
+		}); !errors.Is(err, contracts.ErrClinicalPrivacyViolation) || out != "" {
+			t.Fatalf("Generate(%q): expected ErrClinicalPrivacyViolation, got out=%q err=%v", caller, out, err)
+		}
+		if vec, err := client.Embed(context.Background(), caller, "texto"); !errors.Is(err, contracts.ErrClinicalPrivacyViolation) || vec != nil {
+			t.Fatalf("Embed(%q): expected ErrClinicalPrivacyViolation, got vec=%v err=%v", caller, vec, err)
+		}
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP requests for blocked callers, got %d", got)
+	}
+
+	allowedCallers := []contracts.ModuleID{
+		contracts.ModTeaching,
+		contracts.ModTDAH,
+		contracts.ModCoding,
+		contracts.ModDashboard,
+		contracts.ModCalendar,
+		contracts.ModFiles,
+	}
+	for _, caller := range allowedCallers {
+		out, err := client.Generate(context.Background(), contracts.AIRequest{
+			CallerModule: caller,
+			UserPrompt:   "ok",
+		})
+		if err != nil || out != "ok" {
+			t.Fatalf("Generate(%q): expected success, got out=%q err=%v", caller, out, err)
+		}
+		vec, err := client.Embed(context.Background(), caller, "ok")
+		if err != nil || len(vec) != 1 || vec[0] != 1.0 {
+			t.Fatalf("Embed(%q): expected success, got vec=%v err=%v", caller, vec, err)
+		}
+	}
+
+	if !client.IsAvailable(context.Background()) {
+		t.Fatalf("expected IsAvailable=true even with 200 KiB /api/tags body")
+	}
+	if availabilityDrainBytes != 256<<10 {
+		t.Fatalf("expected availabilityDrainBytes == 256 KiB, got %d", availabilityDrainBytes)
 	}
 }

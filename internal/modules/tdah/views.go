@@ -241,7 +241,7 @@ func (m *Module) renderFocusPanelBody(innerW, innerH int) string {
 	}
 
 	var topAlerts []string
-	if energy, ok := m.snapshotEnergy(); ok && (energy.EnergyLevel <= 2 || energy.SleepHours < 6) {
+	if energy, ok := m.snapshotEnergy(); ok && (energy.Date == "" || energy.Date == m.todayStr()) && (energy.EnergyLevel <= 2 || energy.SleepHours < 6) {
 		alert := fmt.Sprintf("[!] Baixa energia (E:%d/5 S:%.1fh): 1-2 focos leves", energy.EnergyLevel, energy.SleepHours)
 		if lipgloss.Width(alert) > innerW {
 			alert = "[!] Baixa energia: prefira 1-2 focos leves"
@@ -657,14 +657,15 @@ func (m *Module) RenderTunnelView(width, height int) string {
 		return strings.Repeat(" ", leftPad) + rendered + strings.Repeat(" ", rightPad)
 	}
 
+	blankRow := strings.Repeat(" ", innerW)
 	contentLines := []string{
 		centerLine(headerText, m.styles.CtxTDAH.Bold(true), false),
-		"",
+		blankRow,
 		centerLine(taskText, m.styles.TitleFocused, false),
-		"",
+		blankRow,
 		centerLine(progressText, m.styles.TextPrimary, true),
-		"",
-		"",
+		blankRow,
+		blankRow,
 		centerLine(hintsText, m.styles.TextSecondary, false),
 	}
 

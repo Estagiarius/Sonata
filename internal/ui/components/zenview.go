@@ -56,7 +56,7 @@ func RenderZen(styles *ui.Styles, content string, width, height, maxReadingWidth
 	normalized = strings.ReplaceAll(normalized, "\t", "    ")
 
 	wrapped := ansi.Wrap(normalized, colWidth, "")
-	lines := strings.Split(wrapped, "\n")
+	lines := propagateSGRLines(strings.Split(wrapped, "\n"))
 
 	if scrollOffset < 0 {
 		scrollOffset = 0
@@ -82,7 +82,7 @@ func RenderZen(styles *ui.Styles, content string, width, height, maxReadingWidth
 		}
 		if lipgloss.Width(line) > colWidth {
 			line = ansi.Truncate(line, colWidth, "")
-			if strings.Contains(line, "\x1b") && !strings.HasSuffix(line, "\x1b[0m") {
+			if hasOpenSGR(line) {
 				line += "\x1b[0m"
 			}
 		}
@@ -90,13 +90,16 @@ func RenderZen(styles *ui.Styles, content string, width, height, maxReadingWidth
 		lw := lipgloss.Width(line)
 		var rendered string
 		if line != "" {
-			if strings.Contains(line, "\x1b") {
+			if hasNonResetANSI(line) {
 				rendered = line
-				if !strings.HasSuffix(rendered, "\x1b[0m") {
+				if hasOpenSGR(rendered) {
 					rendered += "\x1b[0m"
 				}
 			} else {
-				rendered = styles.TextPrimary.Render(line)
+				plain := ui.StripANSI(line)
+				if plain != "" {
+					rendered = styles.TextPrimary.Render(plain)
+				}
 			}
 		}
 

@@ -14,7 +14,7 @@ A árvore abaixo reflete integralmente a saída de `go list ./...` no workspace.
 | 2 | `tui-workspace/configs` | Sim | `doc.go`, `embed.go`, `theme.default.toml` | Embedding do tema padrão "Calm Focus" via `//go:embed` |
 | 3 | `tui-workspace/internal/contracts` | Sim | `ai.go`, `doc.go`, `events.go`, `module.go`, `search.go`, `storage.go` | Interfaces puras, `ModuleID`, eventos `EventTopic`, DTOs de domínio e sentinelas de erro |
 | 4 | `tui-workspace/internal/core` | Sim | `app.go`, `bus.go`, `core_test.go`, `doc.go`, `keymap.go`, `registry.go` | Model raiz TEA (`App`), barramento `InMemoryBus`, `Registry` das 7 abas, overlays e `ParseQuickCapture` |
-| 5 | `tui-workspace/internal/ui` | Sim | `doc.go`, `styles.go`, `theme.go`, `theme_test.go` | Loader XDG do `theme.toml`, detecção TrueColor/ANSI 16 (`DetectANSI16`), `Styles` e `ValidateRNF02` |
+| 5 | `tui-workspace/internal/ui` | Sim | `doc.go`, `styles.go`, `syncwriter.go`, `theme.go`, `theme_test.go` | Loader XDG do `theme.toml`, escritor thread-safe (`SyncTTYOutput`, `SyncWriter`), detecção TrueColor/ANSI 16 (`DetectANSI16`), `Styles` e `ValidateRNF02` |
 | 6 | `tui-workspace/internal/ui/components` | Sim | `card.go`, `components_test.go`, `doc.go`, `helpers.go`, `modal.go`, `progress.go`, `sparkline.go`, `statusbar.go`, `zenview.go` | Widgets ASCII/Box-Drawing reutilizáveis independentes de domínio |
 | 7 | `tui-workspace/internal/infra/db` | Sim | `db_test.go`, `doc.go`, `sqlcipher.go`, `sqlite.go` | `SQLiteStore` (`core.db`, 13 tabelas) e `EncryptedVault` (`clinica.db`, AES-256-GCM + Argon2id) |
 | 8 | `tui-workspace/internal/infra/ollama` | Sim | `client.go`, `client_test.go`, `doc.go` | Cliente HTTP `localhost:11434` (`AIService`) com barreira bloqueando `ModHealthPsi` |

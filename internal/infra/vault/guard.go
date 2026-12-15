@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -20,7 +22,32 @@ const (
 	DefaultAutoLockDuration = 5 * time.Minute
 	// DefaultMountsFile é a fonte da tabela de montagens do kernel consultada pela guarda.
 	DefaultMountsFile = "/proc/mounts"
+	// mountsScannerInitBuf define o tamanho inicial do buffer de leitura de mountsFile (64 KiB, RNF-06).
+	mountsScannerInitBuf = 64 * 1024
+	// mountsScannerMaxBuf define o limite máximo de linha em mountsFile (4 MiB, RF-PSI-01).
+	mountsScannerMaxBuf = 4 * 1024 * 1024
 )
+
+// volatileFSTypes lista sistemas de arquivos voláteis e pseudo-fs rejeitados para o cofre clínico (RF-PSI-01).
+var volatileFSTypes = map[string]bool{
+	"tmpfs":      true,
+	"ramfs":      true,
+	"overlay":    true,
+	"proc":       true,
+	"sysfs":      true,
+	"devtmpfs":   true,
+	"cgroup":     true,
+	"cgroup2":    true,
+	"squashfs":   true,
+	"autofs":     true,
+	"devpts":     true,
+	"mqueue":     true,
+	"hugetlbfs":  true,
+	"pstore":     true,
+	"securityfs": true,
+	"debugfs":    true,
+	"tracefs":    true,
+}
 
 // MountGuard verifica o isolamento físico do ponto de montagem do cofre clínico
 // (RF-PSI-01) e controla o temporizador de auto-lock por inatividade
@@ -32,6 +59,14 @@ type MountGuard struct {
 	mountsFile       string
 	autoLockDuration time.Duration
 	nowFn            func() time.Time // relógio injetável para testes determinísticos
+	// forceRealChecks força validações reais de sistema em testes unitários (RF-PSI-01).
+	forceRealChecks bool
+	// lstatFn permite injetar os.Lstat determinístico em testes do MountGuard (RF-PSI-01).
+	lstatFn func(string) (os.FileInfo, error)
+	// statFn permite injetar os.Stat determinístico em testes do MountGuard (RF-PSI-01).
+	statFn func(string) (os.FileInfo, error)
+	// evalSymlinksFn permite injetar filepath.EvalSymlinks em testes de caminhos /dev/* (RF-PSI-01).
+	evalSymlinksFn func(string) (string, error)
 
 	unlocked     bool      // sessão clínica destrancada?
 	lastActivity time.Time // instante da última atividade; zero quando trancado
@@ -39,7 +74,7 @@ type MountGuard struct {
 
 // NewMountGuard constrói um MountGuard aplicando os valores padrão para entradas
 // vazias ou não positivas. O ponto de montagem é normalizado com filepath.Clean.
-// A guarda inicia trancada.
+// A guarda inicia trancada (RF-PSI-01, RF-PSI-03).
 func NewMountGuard(mountPoint string, autoLockDuration time.Duration, mountsFile string) *MountGuard {
 	mp := strings.TrimSpace(mountPoint)
 	if mp == "" {
@@ -71,13 +106,11 @@ func (g *MountGuard) MountPoint() string {
 }
 
 // IsMountedOnSeparateDevice lê mountsFile (ex.: /proc/mounts) e verifica se
-// MountPoint está montado em um dispositivo de bloco/virtual distinto de "/"
-// (RF-PSI-01). Devolve o dispositivo encontrado. Retorna mounted=false sem erro
-// quando o ponto não está montado ou divide o dispositivo da raiz; retorna erro
-// se o arquivo não puder ser lido ou se "/" estiver ausente (o chamador deve
-// tratar erro como cofre bloqueado, fail-closed). Campos com escapes octais
-// (ex.: \040 para espaço) são decodificados. Em caso de linhas duplicadas, a
-// última entrada vence, como na semântica de montagens sobrepostas.
+// MountPoint está montado em um dispositivo de bloco/persistente distinto de "/"
+// (RF-PSI-01). Rejeita sistemas de arquivos voláteis/pseudo-fs e, quando
+// mountsFile == DefaultMountsFile, rejeita mountPoint symlink, resolve symlinks
+// de /dev/* antes de comparar dispositivos e compara syscall.Stat_t.Dev entre "/"
+// e MountPoint para barrar bind mounts da partição raiz.
 func (g *MountGuard) IsMountedOnSeparateDevice() (mounted bool, device string, err error) {
 	f, err := os.Open(g.mountsFile)
 	if err != nil {
@@ -87,28 +120,53 @@ func (g *MountGuard) IsMountedOnSeparateDevice() (mounted bool, device string, e
 
 	var rootDev string
 	var vaultDev string
+	var vaultFSType string
 
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, mountsScannerInitBuf), mountsScannerMaxBuf)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		if len(fields) < 3 {
 			continue
 		}
 		dev := unescapeMountField(fields[0])
 		mp := filepath.Clean(unescapeMountField(fields[1]))
+		fsType := unescapeMountField(fields[2])
 		if mp == "/" {
 			rootDev = dev
 		}
 		if mp == g.mountPoint {
 			vaultDev = dev
+			vaultFSType = fsType
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return false, "", fmt.Errorf("read mounts file %s: %w", g.mountsFile, err)
+	}
+
+	isRealSystem := g.mountsFile == DefaultMountsFile || g.forceRealChecks
+	var mountLstatInfo os.FileInfo
+	var mountLstatErr error
+	if isRealSystem {
+		lstat := os.Lstat
+		if g.lstatFn != nil {
+			lstat = g.lstatFn
+		}
+		mountLstatInfo, mountLstatErr = lstat(g.mountPoint)
+		if mountLstatErr == nil {
+			if mountLstatInfo.Mode()&os.ModeSymlink != 0 {
+				return false, "", fmt.Errorf("mountpoint %s must not be a symlink", g.mountPoint)
+			}
+			if !mountLstatInfo.IsDir() {
+				return false, "", fmt.Errorf("mountpoint %s is not a directory", g.mountPoint)
+			}
+		} else if !os.IsNotExist(mountLstatErr) {
+			return false, "", fmt.Errorf("lstat mountpoint %s: %w", g.mountPoint, mountLstatErr)
+		}
 	}
 
 	if vaultDev == "" {
@@ -120,6 +178,48 @@ func (g *MountGuard) IsMountedOnSeparateDevice() (mounted bool, device string, e
 	if rootDev == "" {
 		return false, "", fmt.Errorf("root filesystem '/' not found in %s", g.mountsFile)
 	}
+	if isVolatileFSType(vaultFSType) {
+		return false, "", nil
+	}
+
+	if isRealSystem {
+		if mountLstatErr != nil {
+			return false, "", fmt.Errorf("mountpoint %s not accessible: %w", g.mountPoint, mountLstatErr)
+		}
+
+		evalSymlinks := filepath.EvalSymlinks
+		if g.evalSymlinksFn != nil {
+			evalSymlinks = g.evalSymlinksFn
+		}
+		resolvedRoot := resolveDevPath(rootDev, evalSymlinks)
+		resolvedVault := resolveDevPath(vaultDev, evalSymlinks)
+		if resolvedVault == resolvedRoot {
+			return false, resolvedVault, nil
+		}
+
+		stat := os.Stat
+		if g.statFn != nil {
+			stat = g.statFn
+		}
+		rootInfo, rErr := stat("/")
+		if rErr != nil {
+			return false, "", fmt.Errorf("stat root '/': %w", rErr)
+		}
+		mountInfo, mErr := stat(g.mountPoint)
+		if mErr != nil {
+			return false, "", fmt.Errorf("stat mountpoint %s: %w", g.mountPoint, mErr)
+		}
+		rootStat, okRoot := rootInfo.Sys().(*syscall.Stat_t)
+		mountStat, okMount := mountInfo.Sys().(*syscall.Stat_t)
+		if !okRoot || !okMount {
+			return false, "", errors.New("unable to inspect device id via syscall.Stat_t")
+		}
+		if rootStat.Dev == mountStat.Dev {
+			return false, vaultDev, nil
+		}
+		return true, vaultDev, nil
+	}
+
 	if vaultDev == rootDev {
 		return false, vaultDev, nil
 	}
@@ -246,4 +346,24 @@ func isOctal3(s string) bool {
 		}
 	}
 	return true
+}
+
+// isVolatileFSType informa se fsType corresponde a um sistema de arquivos
+// volátil ou pseudo-fs inadequado para persistência do cofre clínico (RF-PSI-01).
+func isVolatileFSType(fsType string) bool {
+	return volatileFSTypes[strings.ToLower(strings.TrimSpace(fsType))]
+}
+
+// resolveDevPath resolve symlinks de caminhos /dev/* utilizando evalFn (padrão
+// filepath.EvalSymlinks) antes de comparar dispositivos contra a raiz (RF-PSI-01).
+func resolveDevPath(dev string, evalFn func(string) (string, error)) string {
+	clean := filepath.Clean(strings.TrimSpace(dev))
+	if !strings.HasPrefix(clean, "/dev/") || evalFn == nil {
+		return clean
+	}
+	resolved, err := evalFn(clean)
+	if err != nil || strings.TrimSpace(resolved) == "" {
+		return clean
+	}
+	return filepath.Clean(resolved)
 }

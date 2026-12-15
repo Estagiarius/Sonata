@@ -392,6 +392,9 @@ func runCmd(t *testing.T, mod *Module, cmd tea.Cmd) {
 	if msg == nil {
 		return
 	}
+	if _, isTick := msg.(vaultTickMsg); isTick {
+		return
+	}
 	if batch, ok := msg.(tea.BatchMsg); ok {
 		for _, sub := range batch {
 			if sub != nil {
@@ -494,6 +497,7 @@ func TestEstadoADiskMissingAndPersonalOnlyIsolation(t *testing.T) {
 		Health: health,
 	})
 	mod.nowFn = fixedNow
+	mod.tickInterval = time.Millisecond
 	runCmd(t, mod, mod.Init())
 
 	assertViewContract(t, mod, "disk_missing")
@@ -555,6 +559,7 @@ func TestEstadoAUnlockTransitionToEstadoBAndPasswordZeroing(t *testing.T) {
 		Health: health,
 	})
 	mod.nowFn = fixedNow
+	mod.tickInterval = time.Millisecond
 	runCmd(t, mod, mod.Init())
 
 	assertViewContract(t, mod, "vault_locked_idle")
@@ -641,6 +646,7 @@ func TestEstadoBClinicalWorkflowsAndZenWrapping(t *testing.T) {
 		Health: health,
 	})
 	mod.nowFn = fixedNow
+	mod.tickInterval = time.Millisecond
 	runCmd(t, mod, mod.Init())
 
 	initialTouches := vault.TouchCount()
@@ -749,6 +755,7 @@ func TestCtrlLAndEvtVaultLockedAndExternalLockWipeMemory(t *testing.T) {
 		Health: health,
 	})
 	mod.nowFn = fixedNow
+	mod.tickInterval = time.Millisecond
 	runCmd(t, mod, mod.Init())
 
 	if len(mod.patients) == 0 || len(mod.sessions) == 0 {
@@ -849,6 +856,7 @@ func TestPersonalHealthFormPublishesEvtHealthEnergyLogged(t *testing.T) {
 		Health: health,
 	})
 	mod.nowFn = fixedNow
+	mod.tickInterval = time.Millisecond
 	runCmd(t, mod, mod.Init())
 
 	// Open Personal Health submodule with 'h'.
@@ -920,5 +928,351 @@ func TestPersonalHealthFormPublishesEvtHealthEnergyLogged(t *testing.T) {
 		if !strings.Contains(viewB, want) {
 			t.Fatalf("Estado B MINHA SAUDE card missing %q:\n%s", want, viewB)
 		}
+	}
+}
+
+// interceptVault envolve mockVault para injetar falhas pontuais e publicar EvtVaultLocked no Lock().
+type interceptVault struct {
+	*mockVault
+	listPatErr  error
+	saveSessErr error
+	lockBus     contracts.EventBus
+}
+
+// ListPatients injeta listPatErr antes de delegar para o mockVault subjacente.
+func (v *interceptVault) ListPatients() ([]contracts.Patient, error) {
+	if v.listPatErr != nil {
+		return nil, v.listPatErr
+	}
+	return v.mockVault.ListPatients()
+}
+
+// SaveSession injeta saveSessErr antes de delegar para o mockVault subjacente.
+func (v *interceptVault) SaveSession(s contracts.ClinicalSession) (contracts.ClinicalSession, error) {
+	if v.saveSessErr != nil {
+		return contracts.ClinicalSession{}, v.saveSessErr
+	}
+	return v.mockVault.SaveSession(s)
+}
+
+// Lock tranca o mockVault subjacente e opcionalmente publica EvtVaultLocked como EncryptedVault real.
+func (v *interceptVault) Lock() {
+	v.mockVault.Lock()
+	if v.lockBus != nil {
+		v.lockBus.Publish(contracts.DomainEvent{
+			Topic:  contracts.EvtVaultLocked,
+			Source: contracts.ModHealthPsi,
+		})
+	}
+}
+
+// TestVaultTickAutoLockAndDiskMissingWipe valida que vaultTickMsg zera a RAM clínica após
+// auto-lock externo e que VaultDiskMissing limpa passwordInput/passwordFocused (RF-PSI-01, RF-PSI-03).
+func TestVaultTickAutoLockAndDiskMissingWipe(t *testing.T) {
+	vault := newMockVault(contracts.VaultUnlocked)
+	health := newMockHealthStore()
+	bus := newTestBus()
+
+	mod := New(Config{
+		Styles: newTestStyles(t, false),
+		Bus:    bus,
+		Vault:  vault,
+		Health: health,
+	})
+	mod.nowFn = fixedNow
+	mod.tickInterval = time.Millisecond
+	runCmd(t, mod, mod.Init())
+
+	// Abre editor de evolução para popular buffer em RAM antes do auto-lock.
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	if len(mod.patients) == 0 || len(mod.sessions) == 0 || mod.evolutionEditor.Value() == "" {
+		t.Fatalf("expected clinical RAM populated before tick auto-lock")
+	}
+
+	// Simula expiração externa do cofre e chegada do vaultTickMsg periódico.
+	vault.SetStatus(contracts.VaultLocked)
+	_, _ = mod.Update(vaultTickMsg{})
+
+	if len(mod.patients) != 0 || len(mod.sessions) != 0 || mod.evolutionEditor.Value() != "" || mod.clinicalLoaded {
+		t.Fatalf("expected clinical state wiped after vaultTickMsg auto-lock, got patients=%d sessions=%d editor=%q",
+			len(mod.patients), len(mod.sessions), mod.evolutionEditor.Value())
+	}
+	if !strings.Contains(ui.StripANSI(mod.View(100, 30)), "COFRE CLINICO ISOLADO") {
+		t.Fatalf("expected Estado A after vaultTickMsg lock")
+	}
+
+	// Em VaultLocked com senha digitada em foco, VaultDiskMissing deve zerar tudo e cancelar captura.
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+	typeRunes(t, mod, "seg")
+	if !mod.IsCapturingText() || mod.passwordInput.Len() != 3 {
+		t.Fatalf("expected focused 3-rune password before disk missing")
+	}
+	vault.SetStatus(contracts.VaultDiskMissing)
+	_, _ = mod.Update(vaultTickMsg{})
+	if mod.passwordInput.Len() != 0 || mod.passwordFocused || mod.IsCapturingText() {
+		t.Fatalf("expected passwordInput zeroed and blurred on VaultDiskMissing, got len=%d focused=%v cap=%v",
+			mod.passwordInput.Len(), mod.passwordFocused, mod.IsCapturingText())
+	}
+}
+
+// TestSecretInputGrowthZeroingBytesAndTabClear valida zeragem ao realocar slice de runas,
+// codificação UTF-8 em BytesAndZero e limpeza da senha ao pressionar Tab (RF-PSI-02, RF-PSI-03).
+func TestSecretInputGrowthZeroingBytesAndTabClear(t *testing.T) {
+	var s secretInput
+	// Preenche até atingir a capacidade inicial do buffer (16) para observar a realocação.
+	for _, r := range "0123456789abcdef" {
+		s.HandleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	prevBacking := s.runes[:cap(s.runes)]
+	prevCap := cap(s.runes)
+
+	// Inserção seguinte força crescimento e deve zerar prevBacking antes da troca de slice.
+	for _, r := range "ghiÁ" {
+		s.HandleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	if cap(s.runes) > prevCap {
+		for i, r := range prevBacking {
+			if r != 0 {
+				t.Fatalf("expected old backing rune[%d] zeroed on growth, got %q", i, r)
+			}
+		}
+	}
+
+	gotBytes := s.BytesAndZero()
+	if string(gotBytes) != "0123456789abcdefghiÁ" {
+		t.Fatalf("BytesAndZero() = %q, want UTF-8 passphrase", string(gotBytes))
+	}
+	if s.Len() != 0 {
+		t.Fatalf("expected secretInput empty after BytesAndZero, got len=%d", s.Len())
+	}
+
+	// Verifica que Tab enquanto digita senha no cofre trancado zera o buffer imediatamente.
+	vault := newMockVault(contracts.VaultLocked)
+	mod := New(Config{Styles: newTestStyles(t, false), Vault: vault, Health: newMockHealthStore()})
+	mod.nowFn = fixedNow
+	mod.tickInterval = time.Millisecond
+	runCmd(t, mod, mod.Init())
+
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+	typeRunes(t, mod, "abc123")
+	if mod.passwordInput.Len() != 6 {
+		t.Fatalf("expected 6 runes in passwordInput before Tab")
+	}
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	if mod.passwordInput.Len() != 0 || mod.passwordFocused {
+		t.Fatalf("expected Tab to zero passwordInput and release focus")
+	}
+}
+
+// TestSaveSessionFailurePreservesEditorAndUnlockRollback valida que erro em SaveSession
+// preserva o texto no editor Zen e que erro em ListPatients reverte Unlock com Lock() (RF-PSI-02, RF-PSI-04).
+func TestSaveSessionFailurePreservesEditorAndUnlockRollback(t *testing.T) {
+	base := newMockVault(contracts.VaultUnlocked)
+	iv := &interceptVault{mockVault: base}
+	mod := New(Config{
+		Styles: newTestStyles(t, false),
+		Bus:    newTestBus(),
+		Vault:  iv,
+		Health: newMockHealthStore(),
+	})
+	mod.nowFn = fixedNow
+	mod.tickInterval = time.Millisecond
+	runCmd(t, mod, mod.Init())
+
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	typeRunes(t, mod, " trecho importante")
+	iv.saveSessErr = errors.New("disco protegido")
+
+	_, saveCmd := mod.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
+	runCmd(t, mod, saveCmd)
+
+	if mod.mode != clinicalModeEditEvolution {
+		t.Fatalf("expected editor to stay open on SaveSession error, got mode=%v", mod.mode)
+	}
+	if !strings.Contains(mod.evolutionEditor.Value(), "trecho importante") {
+		t.Fatalf("expected editor content preserved after SaveSession failure, got %q", mod.evolutionEditor.Value())
+	}
+	if mod.savingSession || mod.clinicalErrMsg == "" {
+		t.Fatalf("expected savingSession=false and clinicalErrMsg populated, got saving=%v err=%q",
+			mod.savingSession, mod.clinicalErrMsg)
+	}
+	if !strings.Contains(ui.StripANSI(mod.View(100, 30)), "disco protegido") {
+		t.Fatalf("expected clinical error rendered inside evolution card:\n%s", ui.StripANSI(mod.View(100, 30)))
+	}
+
+	// Testa rollback de unlockVaultCmd quando Unlock funciona mas ListPatients falha.
+	baseLocked := newMockVault(contracts.VaultLocked)
+	ivLocked := &interceptVault{
+		mockVault:  baseLocked,
+		listPatErr: errors.New("db corrompido"),
+	}
+	modLocked := New(Config{
+		Styles: newTestStyles(t, false),
+		Bus:    newTestBus(),
+		Vault:  ivLocked,
+		Health: newMockHealthStore(),
+	})
+	modLocked.nowFn = fixedNow
+	modLocked.tickInterval = time.Millisecond
+	runCmd(t, modLocked, modLocked.Init())
+
+	sendKey(t, modLocked, tea.KeyMsg{Type: tea.KeyEnter})
+	typeRunes(t, modLocked, "segredo123")
+	_, unlockCmd := modLocked.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	runCmd(t, modLocked, unlockCmd)
+
+	if ivLocked.Status() != contracts.VaultLocked || ivLocked.LockCount() != 1 {
+		t.Fatalf("expected Lock() rollback on ListPatients error, got status=%v lockCount=%d",
+			ivLocked.Status(), ivLocked.LockCount())
+	}
+}
+
+// TestNarrowNewPatientModalAndWrappedZenCursorScroll valida o modal NOVO PACIENTE
+// em largura <44 e o tracking do cursor em linhas longas com RenderWithSentinel (RNF-02, RNF-04).
+func TestNarrowNewPatientModalAndWrappedZenCursorScroll(t *testing.T) {
+	vault := newMockVault(contracts.VaultUnlocked)
+	mod := New(Config{
+		Styles: newTestStyles(t, false),
+		Bus:    newTestBus(),
+		Vault:  vault,
+		Health: newMockHealthStore(),
+	})
+	mod.nowFn = fixedNow
+	mod.tickInterval = time.Millisecond
+	runCmd(t, mod, mod.Init())
+
+	// Abre modal de novo paciente em tela estreita (<44 colunas).
+	mod.mu.Lock()
+	mod.mode = clinicalModeNewPatient
+	mod.patientCodeInput.SetValue("PCT-099")
+	mod.mu.Unlock()
+
+	viewNarrow := mod.View(38, 16)
+	if err := ui.ValidateRNF02(viewNarrow); err != nil {
+		t.Fatalf("narrow new-patient modal violated RNF-02: %v", err)
+	}
+	plainNarrow := ui.StripANSI(viewNarrow)
+	if !strings.Contains(plainNarrow, "NOVO PACIENTE") || !strings.Contains(plainNarrow, "PCT-099") {
+		t.Fatalf("expected NOVO PACIENTE modal visible at 38x16:\n%s", plainNarrow)
+	}
+
+	// RenderWithSentinel deve manter sentinela SGR visível e compatível com RNF-02 no editor Zen longo.
+	mod.mu.Lock()
+	mod.mode = clinicalModeEditEvolution
+	mod.editingSessionID = 10
+	mod.evolutionEditor.SetValue(strings.Repeat("palavra ", 28))
+	mod.mu.Unlock()
+
+	withSentinel := mod.evolutionEditor.RenderWithSentinel()
+	if !strings.Contains(withSentinel, "\x1b[7m_\x1b[0m") {
+		t.Fatalf("expected SGR sentinel in RenderWithSentinel()")
+	}
+	zenView := mod.View(80, 24)
+	if err := ui.ValidateRNF02(zenView); err != nil {
+		t.Fatalf("wrapped Zen editor violated RNF-02: %v", err)
+	}
+	if !strings.Contains(ui.StripANSI(zenView), "_") {
+		t.Fatalf("expected cursor sentinel visible inside wrapped Zen viewport:\n%s", ui.StripANSI(zenView))
+	}
+}
+
+// TestPersonalViewEvtLockDedupStaleSeqsAndPatientCreatedMode valida preservação de
+// personalView no EvtVaultLocked, deduplicação em lockVaultNow, sequências obsoletas
+// e preservação de clinicalModeEditEvolution ao receber patientCreatedMsg (RF-PSI-03, RF-PSI-04, RF-PSI-05).
+func TestPersonalViewEvtLockDedupStaleSeqsAndPatientCreatedMode(t *testing.T) {
+	bus := newTestBus()
+	base := newMockVault(contracts.VaultUnlocked)
+	iv := &interceptVault{mockVault: base, lockBus: bus}
+
+	mod := New(Config{
+		Styles: newTestStyles(t, false),
+		Bus:    bus,
+		Vault:  iv,
+		Health: newMockHealthStore(),
+	})
+	mod.nowFn = fixedNow
+	mod.tickInterval = time.Millisecond
+	runCmd(t, mod, mod.Init())
+
+	// Entra em Minha Saúde a partir do Estado B e recebe EvtVaultLocked externo.
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if !mod.personalView || !mod.personalFromUnlocked {
+		t.Fatalf("expected personalView opened from unlocked Estado B")
+	}
+	bus.Publish(contracts.DomainEvent{Topic: contracts.EvtVaultLocked, Source: contracts.ModHealthPsi})
+	if !mod.personalView || mod.personalFromUnlocked || len(mod.patients) != 0 {
+		t.Fatalf("expected personalView kept with personalFromUnlocked=false and clinical RAM wiped")
+	}
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Novo módulo com vault cujo Lock() já publica EvtVaultLocked -> lockVaultNow() não deve duplicar evento.
+	bus2 := newTestBus()
+	base2 := newMockVault(contracts.VaultUnlocked)
+	iv2 := &interceptVault{mockVault: base2, lockBus: bus2}
+	mod2 := New(Config{
+		Styles: newTestStyles(t, false),
+		Bus:    bus2,
+		Vault:  iv2,
+		Health: newMockHealthStore(),
+	})
+	mod2.nowFn = fixedNow
+	mod2.tickInterval = time.Millisecond
+	runCmd(t, mod2, mod2.Init())
+
+	sendKey(t, mod2, tea.KeyMsg{Type: tea.KeyCtrlL})
+	if got := len(bus2.Events()); got != 1 {
+		t.Fatalf("expected exactly 1 EvtVaultLocked event on Ctrl+L, got %d", got)
+	}
+
+	// Novo módulo destrancado para testar sequências obsoletas e patientCreatedMsg durante edição Zen.
+	mod3 := New(Config{
+		Styles: newTestStyles(t, false),
+		Bus:    newTestBus(),
+		Vault:  newMockVault(contracts.VaultUnlocked),
+		Health: newMockHealthStore(),
+	})
+	mod3.nowFn = fixedNow
+	mod3.tickInterval = time.Millisecond
+	runCmd(t, mod3, mod3.Init())
+
+	// Mensagens com sessionsReqSeq / healthReqSeq obsoletas devem ser descartadas.
+	mod3.mu.Lock()
+	mod3.sessionsReqSeq = 5
+	mod3.healthReqSeq = 4
+	mod3.mu.Unlock()
+
+	_, _ = mod3.Update(sessionsLoadedMsg{
+		seq:       4,
+		patientID: 1,
+		sessions:  []contracts.ClinicalSession{{ID: 999, EncryptedEvolutionMD: "obsoleto"}},
+	})
+	_, _ = mod3.Update(healthLoadedMsg{
+		seq:    3,
+		recent: []contracts.HealthPersonalLog{{ID: 888, Date: "1999-01-01"}},
+	})
+	for _, s := range mod3.sessions {
+		if s.ID == 999 {
+			t.Fatalf("stale sessionsLoadedMsg should have been ignored")
+		}
+	}
+	for _, h := range mod3.recentHealthLogs {
+		if h.ID == 888 {
+			t.Fatalf("stale healthLoadedMsg should have been ignored")
+		}
+	}
+
+	// patientCreatedMsg atrasado não pode sobrescrever clinicalModeEditEvolution ativo.
+	mod3.mu.Lock()
+	mod3.mode = clinicalModeEditEvolution
+	mod3.evolutionEditor.SetValue("rascunho ativo")
+	mod3.mu.Unlock()
+
+	_, _ = mod3.Update(patientCreatedMsg{
+		patient:  contracts.Patient{ID: 77, CodeAlias: "PCT-077", Status: "Ativo"},
+		patients: []contracts.Patient{{ID: 77, CodeAlias: "PCT-077", Status: "Ativo"}},
+	})
+	if mod3.mode != clinicalModeEditEvolution || mod3.evolutionEditor.Value() != "rascunho ativo" {
+		t.Fatalf("patientCreatedMsg disrupted active clinicalModeEditEvolution: mode=%v val=%q",
+			mod3.mode, mod3.evolutionEditor.Value())
 	}
 }

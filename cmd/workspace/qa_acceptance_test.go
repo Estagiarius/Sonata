@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -81,6 +84,12 @@ func newTestBundle(t *testing.T, mountsFile, vaultPath, ollamaURL string, autoLo
 		t.Fatalf("buildWorkspace failed: %v", err)
 	}
 	t.Cleanup(func() {
+		if b.app != nil {
+			b.app.Close()
+		}
+		if b.calendar != nil {
+			b.calendar.Close()
+		}
 		b.vault.Lock()
 		_ = b.store.Close()
 	})
@@ -181,7 +190,7 @@ func TestQA2_ClinicalVaultIsolationAndPrivacyBarrier(t *testing.T) {
 	if err := os.WriteFile(mountsFile, []byte("/dev/nvme0n1p2 / ext4 rw 0 0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	b := newTestBundle(t, mountsFile, vaultDir, "http://127.0.0.1:1", 40*time.Millisecond)
+	b := newTestBundle(t, mountsFile, vaultDir, "http://127.0.0.1:1", 300*time.Millisecond)
 	if b.vault.Status() != contracts.VaultDiskMissing {
 		t.Fatalf("expected VaultDiskMissing, got %v", b.vault.Status())
 	}
@@ -229,8 +238,8 @@ func TestQA2_ClinicalVaultIsolationAndPrivacyBarrier(t *testing.T) {
 		t.Fatalf("expected PCT-999 visible while vault unlocked, got:\n%s", unlockedView)
 	}
 
-	// Aguarda expiração do auto-lock (40ms no teste) e verifica retorno a VaultLocked com limpeza da UI.
-	time.Sleep(80 * time.Millisecond)
+	// Aguarda expiração do auto-lock (300ms no teste) e verifica retorno a VaultLocked com limpeza da UI.
+	time.Sleep(350 * time.Millisecond)
 	if b.vault.Status() != contracts.VaultLocked {
 		t.Fatalf("expected auto-lock after inactivity, got %v", b.vault.Status())
 	}
@@ -456,5 +465,217 @@ func TestQA4_OllamaOfflineGracefulDegradation(t *testing.T) {
 	}
 	if !strings.Contains(view, "Ollama: off") {
 		t.Fatalf("expected discrete offline Ollama status indicator in header, got:\n%s", view)
+	}
+}
+
+// TestQA5_CLIFlagParsing valida o tratamento explícito de flags CLI em parseFlags:
+// --help retorna flag.ErrHelp, flags desconhecidas retornam erro e argumentos
+// válidos preenchem workspaceOptions sem descarte silencioso.
+func TestQA5_CLIFlagParsing(t *testing.T) {
+	if _, err := parseFlags([]string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp for --help, got %v", err)
+	}
+	if _, err := parseFlags([]string{"--flag-invalida"}); err == nil || errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected non-ErrHelp error for invalid flag, got %v", err)
+	}
+	opts, err := parseFlags([]string{
+		"--dry-run-ui",
+		"--vault-path", "/tmp/cofre",
+		"--ollama-url", "http://127.0.0.1:11434",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error parsing valid flags: %v", err)
+	}
+	if !opts.dryRunUI || opts.vaultPath != "/tmp/cofre" || opts.ollamaURL != "http://127.0.0.1:11434" {
+		t.Fatalf("unexpected parsed opts: %+v", opts)
+	}
+}
+
+// TestQA6_CalendarDOCCompletionOpensTeachingDiaryWithForeignKeys valida ponta a ponta
+// a imposição de foreign_keys=ON no core.db e o fluxo do módulo Calendário (Alt+2)
+// ao concluir uma aula [DOC] com 'x', abrindo o módulo Docência em [2]Diario (RF-CAL-04, RF-DOC-03, RF-CORE-04).
+func TestQA6_CalendarDOCCompletionOpensTeachingDiaryWithForeignKeys(t *testing.T) {
+	tmp := t.TempDir()
+	mountsFile := filepath.Join(tmp, "proc_mounts")
+	b := newTestBundle(t, mountsFile, filepath.Join(tmp, "cofre"), "http://127.0.0.1:1", time.Minute)
+	wrap := &coreAppWrapper{bundle: b}
+
+	now := time.Now().In(time.Local)
+	todayStr := now.Format("2006-01-02")
+
+	// Confirma que _pragma=foreign_keys(1) está ativo na conexão real core.db.
+	if _, err := b.store.SaveLessonPlan(contracts.LessonPlan{
+		ClassID: 999999,
+		Date:    todayStr,
+		Topic:   "FK Test",
+	}); err == nil {
+		t.Fatalf("expected foreign key error for nonexistent ClassID=999999")
+	}
+
+	start := time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, time.Local)
+	end := time.Date(now.Year(), now.Month(), now.Day(), 11, 0, 0, 0, time.Local)
+	if _, err := b.store.CreateEvent(contracts.CalendarEvent{
+		Title:     "Aula de Grafos",
+		Context:   contracts.CtxDOC,
+		StartTime: start,
+		EndTime:   end,
+	}); err != nil {
+		t.Fatalf("CreateEvent failed: %v", err)
+	}
+
+	_, sizeCmd := b.app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	executeAppCmds(t, wrap, sizeCmd, 8)
+
+	_, alt2Cmd := b.app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}, Alt: true})
+	executeAppCmds(t, wrap, alt2Cmd, 10)
+	if got := b.app.Registry().Active().ID(); got != contracts.ModCalendar {
+		t.Fatalf("expected ModCalendar active, got %s", got)
+	}
+
+	_, xCmd := b.app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	executeAppCmds(t, wrap, xCmd, 16)
+
+	if got := b.app.Registry().Active().ID(); got != contracts.ModTeaching {
+		t.Fatalf("expected active module ModTeaching after DOC 'x', got %s", got)
+	}
+	view := b.app.View()
+	if !strings.Contains(view, "[2]Diario") {
+		t.Fatalf("expected [2]Diario tab marker in teaching view, got:\n%s", view)
+	}
+	if !strings.Contains(view, "Aula de Grafos") {
+		t.Fatalf("expected lesson topic 'Aula de Grafos' in teaching diary view, got:\n%s", view)
+	}
+	if err := ui.ValidateRNF02(view); err != nil {
+		t.Fatalf("RNF-02 validation failed on teaching diary view: %v", err)
+	}
+}
+
+// TestQA7_TunnelModeVaultAutoLockAndDashboardPomodoroToggle valida o auto-lock
+// do Cofre Clínico durante o Modo Túnel (F11) via coreTickMsg e o acionamento/pausa
+// remota do Pomodoro no Dashboard (Alt+1 -> Tab -> Space) sobre o módulo TDAH
+// (RF-PSI-03, RF-TDAH-04, RF-TDAH-05, RF-CORE-04, RNF-02).
+func TestQA7_TunnelModeVaultAutoLockAndDashboardPomodoroToggle(t *testing.T) {
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "cofre_tunnel")
+	if err := os.MkdirAll(vaultDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mountsFile := filepath.Join(tmp, "proc_mounts")
+	mountsContent := "/dev/nvme0n1p2 / ext4 rw 0 0\n/dev/sda1 " + vaultDir + " ext4 rw 0 0\n"
+	if err := os.WriteFile(mountsFile, []byte(mountsContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	b := newTestBundle(t, mountsFile, vaultDir, "http://127.0.0.1:1", 50*time.Millisecond)
+	wrap := &coreAppWrapper{bundle: b}
+
+	if err := b.vault.Unlock("MestraTunnel#2026"); err != nil {
+		t.Fatalf("vault.Unlock failed: %v", err)
+	}
+	if b.vault.Status() != contracts.VaultUnlocked {
+		t.Fatalf("expected VaultUnlocked before Tunnel Mode, got %v", b.vault.Status())
+	}
+
+	_, sizeCmd := b.app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	executeAppCmds(t, wrap, sizeCmd, 8)
+
+	// Parte A: ativa Modo Túnel (F11) e confirma auto-lock do cofre em coreTickMsg.
+	_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeyF11})
+	if !b.app.IsTunnelMode() {
+		t.Fatalf("expected Tunnel Mode active after F11")
+	}
+
+	initCmd := b.app.Init()
+	if initCmd == nil {
+		t.Fatalf("expected non-nil App.Init() batch")
+	}
+	initMsg := initCmd()
+	batch, ok := initMsg.(tea.BatchMsg)
+	if !ok || len(batch) == 0 {
+		t.Fatalf("expected non-empty tea.BatchMsg from App.Init(), got %T (len=%d)", initMsg, len(batch))
+	}
+	// Invoca exclusivamente o último elemento do batch (tickCmd -> core.coreTickMsg),
+	// evitando waitBusEventCmd que bloqueia até sinalização no bus.
+	tickProducer := batch[len(batch)-1]
+	if tickProducer == nil {
+		t.Fatalf("expected non-nil tickCmd in App.Init() batch")
+	}
+	tickMsg := tickProducer()
+	if gotType := fmt.Sprintf("%T", tickMsg); gotType != "core.coreTickMsg" {
+		t.Fatalf("expected core.coreTickMsg from Init batch tail, got %s", gotType)
+	}
+
+	_, _ = b.app.Update(tickMsg)
+	if !b.app.IsTunnelMode() {
+		t.Fatalf("expected Tunnel Mode to remain active after coreTickMsg")
+	}
+	if got := b.vault.Status(); got != contracts.VaultLocked {
+		t.Fatalf("expected VaultLocked after autoLock expiry during Tunnel Mode, got %v", got)
+	}
+	tunnelView := b.app.View()
+	if err := ui.ValidateRNF02(tunnelView); err != nil {
+		t.Fatalf("RNF-02 validation failed in Tunnel Mode: %v", err)
+	}
+
+	// Parte B: sai do Modo Túnel, cria foco TDAH e testa toggle do Pomodoro via Dashboard.
+	_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if b.app.IsTunnelMode() {
+		t.Fatalf("expected Esc to exit Tunnel Mode")
+	}
+
+	if _, err := b.store.CreateTask(contracts.Task{
+		Title:   "Revisar protocolo QA",
+		Context: contracts.CtxTDAH,
+		Status:  contracts.TaskStatusFocus,
+	}); err != nil {
+		t.Fatalf("CreateTask focus failed: %v", err)
+	}
+
+	var pomoMu sync.Mutex
+	var pomoPayloads []contracts.PomodoroStatusPayload
+	b.bus.Subscribe(contracts.EvtPomodoroUpdated, func(ev contracts.DomainEvent) {
+		p, ok := ev.Payload.(contracts.PomodoroStatusPayload)
+		if !ok {
+			return
+		}
+		pomoMu.Lock()
+		pomoPayloads = append(pomoPayloads, p)
+		pomoMu.Unlock()
+	})
+
+	_, alt7Cmd := b.app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}, Alt: true})
+	executeAppCmds(t, wrap, alt7Cmd, 10)
+	_, alt1Cmd := b.app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}, Alt: true})
+	executeAppCmds(t, wrap, alt1Cmd, 10)
+
+	// Move quadrante do Dashboard para Foco Atual (quadFocus) e pressiona Space.
+	_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	// Não realimenta o pomodoroTickCmd retornado no executeAppCmds pois tea.Tick bloqueia 1s por tick.
+	_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeySpace})
+
+	if got := b.app.Registry().Active().ID(); got != contracts.ModTDAH {
+		t.Fatalf("expected Space on Dashboard quadFocus to route to ModTDAH, got %s", got)
+	}
+	pomoMu.Lock()
+	if len(pomoPayloads) == 0 || !pomoPayloads[len(pomoPayloads)-1].Running {
+		pomoMu.Unlock()
+		t.Fatalf("expected latest EvtPomodoroUpdated Running=true, got %+v", pomoPayloads)
+	}
+	pomoMu.Unlock()
+
+	tdahView := b.app.View()
+	if err := ui.ValidateRNF02(tdahView); err != nil {
+		t.Fatalf("RNF-02 validation failed on TDAH view after toggle: %v", err)
+	}
+
+	// Volta ao Dashboard (preservando quadFocus, RF-CORE-01) e pressiona Space para pausar.
+	_, backCmd := b.app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}, Alt: true})
+	executeAppCmds(t, wrap, backCmd, 10)
+	_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeySpace})
+
+	pomoMu.Lock()
+	defer pomoMu.Unlock()
+	if len(pomoPayloads) < 2 || pomoPayloads[len(pomoPayloads)-1].Running {
+		t.Fatalf("expected latest EvtPomodoroUpdated Running=false after pause toggle, got %+v", pomoPayloads)
 	}
 }

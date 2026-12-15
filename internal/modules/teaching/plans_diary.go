@@ -141,6 +141,20 @@ func (m *Module) syncDiaryInputsFromPlan(plan contracts.LessonPlan) {
 	m.diaryPendingInput.Blur()
 }
 
+// resetDiaryState limpa o plano e os buffers do Diário ao trocar de turma (RF-DOC-03).
+func (m *Module) resetDiaryState() {
+	m.diaryActivePlan = contracts.LessonPlan{}
+	m.hasDiaryPlan = false
+	m.diaryEditing = false
+	m.diaryField = 0
+	m.diaryDeliveredInput.Reset()
+	m.diaryStopInput.Reset()
+	m.diaryPendingInput.Reset()
+	m.diaryDeliveredInput.Blur()
+	m.diaryStopInput.Blur()
+	m.diaryPendingInput.Blur()
+}
+
 // applyPendingDiaryTarget localiza e abre no Diário o plano referenciado por um
 // evento EvtLessonCompleted pendente, criando rascunho em memória caso ainda não exista (RF-DOC-03, RF-CORE-04).
 func (m *Module) applyPendingDiaryTarget() {
@@ -188,9 +202,15 @@ func (m *Module) applyPendingDiaryTarget() {
 		Status:  "Ministrada",
 	}
 	if fallbackPlan.Topic == "" {
-		fallbackPlan.Topic = fmt.Sprintf("Aula #%d", target.PlanID)
+		if target.PlanID > 0 {
+			fallbackPlan.Topic = fmt.Sprintf("Aula #%d", target.PlanID)
+		} else {
+			fallbackPlan.Topic = "Aula ministrada"
+		}
 	}
-	m.upsertPlanInMemory(fallbackPlan)
+	if fallbackPlan.ID > 0 {
+		m.upsertPlanInMemory(fallbackPlan)
+	}
 	m.openPlanInDiary(fallbackPlan)
 }
 

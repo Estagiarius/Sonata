@@ -322,12 +322,25 @@ func (m *Module) runRAGSearchCmd(query string) tea.Cmd {
 				online = true
 				mode = "Hibrido (Ollama Embed + Lexical)"
 
-				// Embed top lexical candidates (or all if corpus is small) to combine semantic + lexical ranking.
+				// Ordena primeiro por pontuação lexical para aplicar embedding exatamente nos 12 melhores candidatos.
+				sort.SliceStable(candidates, func(i, j int) bool {
+					if math.Abs(candidates[i].lexScore-candidates[j].lexScore) > 1e-6 {
+						return candidates[i].lexScore > candidates[j].lexScore
+					}
+					if candidates[i].when != candidates[j].when {
+						return candidates[i].when > candidates[j].when
+					}
+					return candidates[i].title < candidates[j].title
+				})
+
 				limitEmbed := len(candidates)
 				if limitEmbed > 12 {
 					limitEmbed = 12
 				}
 				for i := 0; i < limitEmbed; i++ {
+					if ctx.Err() != nil {
+						break
+					}
 					docVec, err := ai.Embed(ctx, contracts.ModTeaching, candidates[i].title+" "+candidates[i].searchText)
 					if err != nil || len(docVec) == 0 {
 						continue
@@ -604,7 +617,7 @@ func (m *Module) renderAIResultModalBody(contentWidth, maxLines int) string {
 	return strings.Join(visible, "\n")
 }
 
-// wrapTextLines quebra text em linhas de no máximo maxW colunas preservando palavras quando possível.
+// wrapTextLines quebra text em linhas de no máximo maxW colunas (por runa) preservando palavras quando possível.
 func wrapTextLines(text string, maxW int) []string {
 	if maxW <= 1 {
 		maxW = 20
@@ -613,7 +626,7 @@ func wrapTextLines(text string, maxW int) []string {
 	rawLines := strings.Split(text, "\n")
 	var out []string
 	for _, line := range rawLines {
-		if len(line) <= maxW {
+		if len([]rune(line)) <= maxW {
 			out = append(out, line)
 			continue
 		}
@@ -623,22 +636,30 @@ func wrapTextLines(text string, maxW int) []string {
 			continue
 		}
 		cur := ""
+		curLen := 0
 		for _, w := range words {
-			for len(w) > maxW {
+			rw := []rune(w)
+			for len(rw) > maxW {
 				if cur != "" {
 					out = append(out, cur)
 					cur = ""
+					curLen = 0
 				}
-				out = append(out, w[:maxW])
-				w = w[maxW:]
+				out = append(out, string(rw[:maxW]))
+				rw = rw[maxW:]
 			}
+			wStr := string(rw)
+			wLen := len(rw)
 			if cur == "" {
-				cur = w
-			} else if len(cur)+1+len(w) <= maxW {
-				cur += " " + w
+				cur = wStr
+				curLen = wLen
+			} else if curLen+1+wLen <= maxW {
+				cur += " " + wStr
+				curLen += 1 + wLen
 			} else {
 				out = append(out, cur)
-				cur = w
+				cur = wStr
+				curLen = wLen
 			}
 		}
 		if cur != "" {

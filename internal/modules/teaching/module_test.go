@@ -1100,3 +1100,435 @@ func TestViewDimensionsAndStrictRNF02(t *testing.T) {
 		_ = mod.View(30, 10)
 	}
 }
+
+// errGradeStore envolve mockTeachingStore para injetar falha em SaveStudentGrade.
+type errGradeStore struct {
+	*mockTeachingStore
+	saveErr error
+}
+
+// SaveStudentGrade retorna saveErr quando configurado antes de delegar ao store.
+func (s *errGradeStore) SaveStudentGrade(grade contracts.StudentGrade) (contracts.StudentGrade, error) {
+	if s.saveErr != nil {
+		return contracts.StudentGrade{}, s.saveErr
+	}
+	return s.mockTeachingStore.SaveStudentGrade(grade)
+}
+
+// spyAIService envolve mockAIService registrando todos os textos passados ao método Embed.
+type spyAIService struct {
+	*mockAIService
+	mu            sync.Mutex
+	embeddedTexts []string
+}
+
+// Embed registra o texto consultado e delega a geração do embedding ao mockAIService.
+func (a *spyAIService) Embed(ctx context.Context, caller contracts.ModuleID, text string) ([]float32, error) {
+	a.mu.Lock()
+	a.embeddedTexts = append(a.embeddedTexts, text)
+	a.mu.Unlock()
+	return a.mockAIService.Embed(ctx, caller, text)
+}
+
+// TestLessonEventsIgnoreSelfResolveClassZeroAndClearDiary valida que eventos do
+// próprio ModTeaching são ignorados, ClassID==0 resolve a turma alvo (ou avisa
+// quando não há turmas), nenhum rascunho ID==0 entra em Planos, NavigateModulePayload
+// abre Diário e a troca de turma limpa o Diário (RF-CORE-04, RF-DOC-03).
+func TestLessonEventsIgnoreSelfResolveClassZeroAndClearDiary(t *testing.T) {
+	styles := newTestStyles(t, false)
+	store := seedDefaultAcademicStore()
+	bus := newMockEventBus()
+
+	mod := teaching.New(teaching.Config{
+		Styles:   styles,
+		Bus:      bus,
+		Teaching: store,
+	})
+	execCmds(t, mod, mod.Init())
+
+	// Evento originado do próprio ModTeaching deve ser ignorado pelo listener do bus.
+	bus.Publish(contracts.DomainEvent{
+		Topic:  contracts.EvtLessonCompleted,
+		Source: contracts.ModTeaching,
+		Payload: contracts.LessonCompletedPayload{
+			ClassID: 4,
+			Topic:   "Fila Circular",
+		},
+	})
+	execCmds(t, mod, mod.OnFocus())
+	if !strings.Contains(mod.SubTabsHeader(), ">[1]Planos") {
+		t.Fatalf("expected self-originated EvtLessonCompleted ignored, header=%q", mod.SubTabsHeader())
+	}
+
+	// Evento externo com ClassID == 0 deve resolver Turma B pelo tema e abrir [2]Diario.
+	bus.Publish(contracts.DomainEvent{
+		Topic:  contracts.EvtLessonCompleted,
+		Source: contracts.ModCalendar,
+		Payload: contracts.LessonCompletedPayload{
+			ClassID: 0,
+			Topic:   "Arvores Binarias de Busca",
+		},
+	})
+	execCmds(t, mod, mod.OnFocus())
+	if !strings.Contains(mod.SubTabsHeader(), ">[2]Diario") {
+		t.Fatalf("expected [2]Diario after resolving ClassID==0 event, header=%q", mod.SubTabsHeader())
+	}
+	vResolved := ui.StripANSI(mod.View(100, 30))
+	if !strings.Contains(vResolved, "Arvores Binarias de Busca") {
+		t.Fatalf("expected Turma B lesson resolved in Diario view:\n%s", vResolved)
+	}
+
+	// Evento com PlanID == 0 para Turma A abre Diário sem poluir [1]Planos e limpa ao trocar de turma.
+	bus.Publish(contracts.DomainEvent{
+		Topic:  contracts.EvtLessonCompleted,
+		Source: contracts.ModCalendar,
+		Payload: contracts.LessonCompletedPayload{
+			PlanID:  0,
+			ClassID: 4,
+			Topic:   "Aula Externa Rascunho",
+		},
+	})
+	execCmds(t, mod, mod.OnFocus())
+	if !strings.Contains(ui.StripANSI(mod.View(100, 30)), "Aula Externa Rascunho") {
+		t.Fatalf("expected unsaved external lesson shown in Diario")
+	}
+	sendRune(t, mod, "1")
+	vPlans := ui.StripANSI(mod.View(100, 30))
+	if strings.Contains(vPlans, "Aula Externa Rascunho") {
+		t.Fatalf("unsaved ID==0 diary draft must NOT be inserted into plans list:\n%s", vPlans)
+	}
+
+	// Trocar da Turma A para Turma B deve limpar o rascunho de Diário em andamento.
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	sendRune(t, mod, "j")
+	sendRune(t, mod, "2")
+	vSwitched := ui.StripANSI(mod.View(100, 30))
+	if strings.Contains(vSwitched, "Aula Externa Rascunho") || !strings.Contains(vSwitched, "Arvores Binarias de Busca") {
+		t.Fatalf("expected diary reset when switching class to Turma B, got:\n%s", vSwitched)
+	}
+
+	// NavigateModulePayload com SubAction=="diary" alterna para [2]Diario diretamente.
+	sendRune(t, mod, "1")
+	_, navCmd := mod.Update(contracts.NavigateModulePayload{
+		Target:    contracts.ModTeaching,
+		SubAction: "diary",
+	})
+	execCmds(t, mod, navCmd)
+	if !strings.Contains(mod.SubTabsHeader(), ">[2]Diario") {
+		t.Fatalf("expected NavigateModulePayload(diary) to activate [2]Diario, got %q", mod.SubTabsHeader())
+	}
+
+	// Em store vazio sem turmas, ClassID == 0 deve exibir aviso amigável sem pânico.
+	emptyStore := newMockTeachingStore()
+	emptyBus := newMockEventBus()
+	emptyMod := teaching.New(teaching.Config{
+		Styles:   styles,
+		Bus:      emptyBus,
+		Teaching: emptyStore,
+	})
+	execCmds(t, emptyMod, emptyMod.Init())
+	emptyBus.Publish(contracts.DomainEvent{
+		Topic:   contracts.EvtLessonCompleted,
+		Source:  contracts.ModCalendar,
+		Payload: contracts.LessonCompletedPayload{ClassID: 0, Topic: "Sem Turma"},
+	})
+	execCmds(t, emptyMod, emptyMod.OnFocus())
+	vEmpty := ui.StripANSI(emptyMod.View(100, 30))
+	if !strings.Contains(vEmpty, "Nenhuma turma") {
+		t.Fatalf("expected warning when ClassID==0 has no classes in store:\n%s", vEmpty)
+	}
+	if err := ui.ValidateRNF02(emptyMod.View(100, 30)); err != nil {
+		t.Fatalf("empty class resolution view violated RNF-02: %v", err)
+	}
+}
+
+// TestCreateSecondRootInstitutionAndRawMaterialPath valida criação de segunda instituição raiz
+// via Tab no modal e via tecla 'I', e preservação de FilePath UTF-8 em TeachingMaterial (RF-DOC-01, RF-DOC-05).
+func TestCreateSecondRootInstitutionAndRawMaterialPath(t *testing.T) {
+	styles := newTestStyles(t, false)
+	store := seedDefaultAcademicStore()
+	mod := teaching.New(teaching.Config{
+		Styles:   styles,
+		Teaching: store,
+	})
+	execCmds(t, mod, mod.Init())
+
+	// No nó raiz (INST), 'a' abre criação de COURSE; Tab alterna para criar nova INST raiz.
+	sendRune(t, mod, "a")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	typeString(t, mod, "UFSC")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+
+	// Em qualquer turma da árvore, 'I' abre diretamente criação de nova INST raiz.
+	sendRune(t, mod, "I")
+	typeString(t, mod, "PUC")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+
+	nodes, _ := store.ListAcademicNodes()
+	var instCount int
+	var hasUFSC, hasPUC bool
+	for _, n := range nodes {
+		if n.Level == "INST" && n.ParentID == nil {
+			instCount++
+			if n.Name == "UFSC" {
+				hasUFSC = true
+			}
+			if n.Name == "PUC" {
+				hasPUC = true
+			}
+		}
+	}
+	if instCount < 3 || !hasUFSC || !hasPUC {
+		t.Fatalf("expected both second and third root INST nodes saved, got nodes=%+v", nodes)
+	}
+
+	// Volta o cursor da árvore até o primeiro nó raiz ("Instituto Federal") que contém a disciplina (ID 3).
+	for i := 0; i < 10; i++ {
+		sendRune(t, mod, "k")
+	}
+
+	// Em [4]Materiais, FilePath com acentuação UTF-8 é preservado integralmente na persistência.
+	sendRune(t, mod, "4")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	sendRune(t, mod, "n")
+	typeString(t, mod, "Apostila Arvores")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	utfPath := "/home/docência/Árvores/aula_01.pdf"
+	for _, r := range utfPath {
+		sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	typeString(t, mod, "avl")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+
+	mats, _ := store.ListMaterials(3)
+	foundUTF := false
+	for _, mat := range mats {
+		if mat.FilePath == utfPath {
+			foundUTF = true
+			break
+		}
+	}
+	if !foundUTF {
+		t.Fatalf("expected raw UTF-8 FilePath %q preserved in store, got %+v", utfPath, mats)
+	}
+	if err := ui.ValidateRNF02(mod.View(100, 30)); err != nil {
+		t.Fatalf("material view with UTF-8 path violated RNF-02: %v", err)
+	}
+}
+
+// TestGradesWeightNormalizationNaNRejectionReuseIDAndErrorReload valida normalização de
+// peso <= 0 para 1.0, rejeição de NaN/Inf, reúso de ID em submitAddGrade e recarga em erro (RF-DOC-04).
+func TestGradesWeightNormalizationNaNRejectionReuseIDAndErrorReload(t *testing.T) {
+	styles := newTestStyles(t, false)
+	base := seedDefaultAcademicStore()
+	errStore := &errGradeStore{mockTeachingStore: base}
+
+	mod := teaching.New(teaching.Config{
+		Styles:   styles,
+		Teaching: errStore,
+	})
+	execCmds(t, mod, mod.Init())
+
+	sendRune(t, mod, "3")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+
+	// Lança "Zoe" P1 com peso 0 (normalizado para 1.0) e nota 8.0.
+	sendRune(t, mod, "n")
+	typeString(t, mod, "Zoe")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	typeString(t, mod, "P1")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	typeString(t, mod, "0")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	typeString(t, mod, "8.0")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	typeString(t, mod, "0")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+
+	// Lança "Zoe" P2 com peso 1.0 e nota 10.0 -> média esperada 9.0.
+	sendRune(t, mod, "n")
+	typeString(t, mod, "Zoe")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	typeString(t, mod, "P2")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	typeString(t, mod, "1.0")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	typeString(t, mod, "10.0")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	typeString(t, mod, "0")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+
+	vZoeAvg := ui.StripANSI(mod.View(100, 30))
+	if !strings.Contains(vZoeAvg, "Zoe") || !strings.Contains(vZoeAvg, "9.0") {
+		t.Fatalf("expected Zoe weighted average 9.0 rendered with weight<=0 normalized to 1.0:\n%s", vZoeAvg)
+	}
+
+	// Tenta lançar novamente ("Zoe", "P1") com "NaN" -> deve rejeitar sem fechar modal.
+	sendRune(t, mod, "n")
+	typeString(t, mod, "Zoe")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	typeString(t, mod, "P1")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	typeString(t, mod, "NaN")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	typeString(t, mod, "9.0")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+	if !mod.IsCapturingText() || !strings.Contains(ui.StripANSI(mod.View(100, 30)), "Peso invalido") {
+		t.Fatalf("expected NaN weight rejected in add-grade modal")
+	}
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Tenta editar célula existente com "Inf" -> deve rejeitar.
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	typeString(t, mod, "Inf")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+	if !mod.IsCapturingText() || !strings.Contains(ui.StripANSI(mod.View(100, 30)), "Nota invalida") {
+		t.Fatalf("expected Inf score rejected in cell edit modal")
+	}
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Re-lança ("Zoe", "P1") via submitAddGrade com nova nota 6.0 -> deve reusar ID existente sem duplicar.
+	sendRune(t, mod, "n")
+	typeString(t, mod, "Zoe")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	typeString(t, mod, "P1")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	typeString(t, mod, "1")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	typeString(t, mod, "6.0")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	typeString(t, mod, "1")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+
+	grades, _ := base.ListStudentGrades(4)
+	p1Matches := 0
+	for _, g := range grades {
+		if g.StudentIdentifier == "Zoe" && g.EvaluationName == "P1" {
+			p1Matches++
+			if g.Score != 6.0 {
+				t.Fatalf("expected Zoe P1 updated to 6.0, got %v", g.Score)
+			}
+		}
+	}
+	if p1Matches != 1 {
+		t.Fatalf("expected existing grade ID reused without duplication, got %d records", p1Matches)
+	}
+
+	// Erro em SaveStudentGrade deve recarregar as notas autoritativas da store (desfazendo alteração local).
+	errStore.saveErr = errors.New("falha sql simulada")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	typeString(t, mod, "0.0")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+
+	vReloaded := ui.StripANSI(mod.View(100, 30))
+	if !strings.Contains(vReloaded, "8.5") {
+		t.Fatalf("expected authoritative cell value 8.5 restored after SaveStudentGrade failure:\n%s", vReloaded)
+	}
+}
+
+// TestTeachingRAGSortingModelsBusyAndUTF8Wrap valida ordenação lexical antes do
+// corte top-12 no RAG híbrido, separação de modelsBusy/aiBusy e quebra por runas UTF-8 (RF-DOC-06, RNF-02).
+func TestTeachingRAGSortingModelsBusyAndUTF8Wrap(t *testing.T) {
+	styles := newTestStyles(t, false)
+	store := seedDefaultAcademicStore()
+	// Insere 14 materiais irrelevantes antes de um material relevante para garantir que o corte top-12
+	// ocorra APÓS a ordenação lexical.
+	for i := 0; i < 14; i++ {
+		_, _ = store.SaveMaterial(contracts.TeachingMaterial{
+			SubjectID: 3,
+			Title:     "Banana Irrelevante " + string(rune('A'+i)),
+			FilePath:  "/tmp/banana.pdf",
+			Tags:      []string{"fruta"},
+			CreatedAt: time.Date(2026, 1, 1+i, 10, 0, 0, 0, time.UTC),
+		})
+	}
+	_, _ = store.SaveMaterial(contracts.TeachingMaterial{
+		SubjectID: 3,
+		Title:     "Algoritmo de Dijkstra em Grafos",
+		FilePath:  "/tmp/dijkstra.pdf",
+		Tags:      []string{"grafo", "caminho minimo"},
+		CreatedAt: time.Date(2026, 5, 2, 10, 0, 0, 0, time.UTC),
+	})
+
+	longUTFWord := strings.Repeat("ação", 28)
+	spyAI := &spyAIService{
+		mockAIService: &mockAIService{
+			available:   true,
+			models:      []string{"llama3:8b", "mistral:7b"},
+			generateOut: "Plano com termo longo: " + longUTFWord,
+		},
+	}
+
+	mod := teaching.New(teaching.Config{
+		Styles:   styles,
+		Teaching: store,
+		AI:       spyAI,
+	})
+	execCmds(t, mod, mod.Init())
+
+	// Executa busca RAG por "Dijkstra" e valida que o material #15 entrou no top-12 embarcado.
+	sendRune(t, mod, "r")
+	typeString(t, mod, "Dijkstra")
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+
+	spyAI.mu.Lock()
+	embedded := append([]string(nil), spyAI.embeddedTexts...)
+	spyAI.mu.Unlock()
+	if len(embedded) > 13 { // 1 query + <=12 candidatos
+		t.Fatalf("expected at most 1 query + 12 candidate embeddings, got %d", len(embedded))
+	}
+	foundDijkstra := false
+	for _, txt := range embedded {
+		if strings.Contains(txt, "Dijkstra") {
+			foundDijkstra = true
+			break
+		}
+	}
+	if !foundDijkstra {
+		t.Fatalf("expected top lexical candidate Dijkstra included in top-12 embeddings, embedded=%v", embedded)
+	}
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Testa independência entre modelsBusy e aiBusy enquanto geração está em andamento.
+	sendRune(t, mod, "g")
+	typeString(t, mod, "Acoes")
+	_, genCmd := mod.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if genCmd == nil {
+		t.Fatalf("expected async generate cmd")
+	}
+
+	// Dispara troca de modelo 'M' concorrente e entrega ollamaModelsMsg antes do término de genCmd.
+	_, modelsCmd := mod.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'M'}})
+	if modelsCmd != nil {
+		modelsMsg := modelsCmd()
+		_, _ = mod.Update(modelsMsg)
+	}
+	vStillBusy := ui.StripANSI(mod.View(100, 30))
+	if !strings.Contains(vStillBusy, "Ollama processando...") {
+		t.Fatalf("ollamaModelsMsg must not clear active aiBusy indicator:\n%s", vStillBusy)
+	}
+
+	// Conclui geração com palavras acentuadas longas e valida RNF-02 em largura estreita.
+	execCmds(t, mod, genCmd)
+	vResult := mod.View(80, 24)
+	if err := ui.ValidateRNF02(vResult); err != nil {
+		t.Fatalf("AI result with wrapped UTF-8 words violated RNF-02: %v", err)
+	}
+	if !strings.Contains(ui.StripANSI(vResult), "acaoacao") {
+		t.Fatalf("expected wrapped transliterated text in AI result modal:\n%s", ui.StripANSI(vResult))
+	}
+}

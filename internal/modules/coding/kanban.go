@@ -262,7 +262,8 @@ func (m *Module) updateBoardKey(msg tea.KeyMsg) tea.Cmd {
 		if q != "" {
 			m.manualFilterInput.SetValue(q)
 			m.applyManualFilter()
-			return lookupSystemManualCmd(q)
+			m.systemManualLoading = true
+			return lookupSystemManualCmd(q, lookupTargetManuals)
 		}
 		return nil
 	}
@@ -270,7 +271,7 @@ func (m *Module) updateBoardKey(msg tea.KeyMsg) tea.Cmd {
 }
 
 // moveSelectedCard desloca o cartão selecionado delta colunas (-1/+1) e persiste
-// a nova coluna via saveCardCmd de forma assíncrona (RF-DEV-01, RNF-05).
+// a nova coluna via saveCardCmd sem duplicar cartões temporários em voo (RF-DEV-01, RNF-05).
 func (m *Module) moveSelectedCard(delta int) tea.Cmd {
 	card, ok := m.selectedCard()
 	if !ok {
@@ -300,6 +301,13 @@ func (m *Module) moveSelectedCard(delta int) tea.Cmd {
 	m.selectedCardID = card.ID
 	m.clampBoardSelection()
 	m.setStatus(fmt.Sprintf("Movendo card para %s...", kanbanColumns[targetCol].Label), false)
+	if card.ID < 0 {
+		if m.coding == nil {
+			return saveCardCmd(m.coding, m.search, card, card.ID)
+		}
+		m.dirtyTempCols[card.ID] = newColKey
+		return nil
+	}
 	return saveCardCmd(m.coding, m.search, card, 0)
 }
 
@@ -335,7 +343,7 @@ func (m *Module) updateQuickSearchKey(msg tea.KeyMsg) tea.Cmd {
 		}
 		m.quickLookupLoading = true
 		m.setStatus(fmt.Sprintf("Consultando man/tldr para %q...", sanitizeRNF02(q)), false)
-		return lookupSystemManualCmd(q)
+		return lookupSystemManualCmd(q, lookupTargetQuick)
 	default:
 		prev := m.quickSearchInput.Value()
 		m.quickSearchInput.Update(msg)
@@ -353,7 +361,7 @@ func (m *Module) openNewCardModal(repoPath, branch string) {
 	m.newCardField = 0
 	m.newCardTargetCol = kanbanColumns[m.activeCol].Key
 	m.newCardTitle.Reset()
-	m.newCardRepo.SetValue(sanitizeRNF02(repoPath))
+	m.newCardRepo.SetValue(repoPath)
 	m.newCardBranch.SetValue(sanitizeRNF02(branch))
 	m.newCardPriority.SetValue("1")
 	m.focusNewCardField(0)
@@ -423,7 +431,7 @@ func (m *Module) submitNewCardModal() tea.Cmd {
 	}
 	card := contracts.DevCard{
 		Title:     title,
-		RepoPath:  strings.TrimSpace(sanitizeRNF02(m.newCardRepo.Value())),
+		RepoPath:  strings.TrimSpace(m.newCardRepo.Value()),
 		Branch:    strings.TrimSpace(sanitizeRNF02(m.newCardBranch.Value())),
 		Column:    targetCol,
 		Priority:  prio,
@@ -472,9 +480,9 @@ func (m *Module) openSnapshotModal(card contracts.DevCard) tea.Cmd {
 		lineStr = strconv.Itoa(snap.Line)
 	}
 
-	m.snapDir.SetValue(sanitizeRNF02(projectDir))
+	m.snapDir.SetValue(projectDir)
 	m.snapBranch.SetValue(sanitizeRNF02(branch))
-	m.snapFile.SetValue(sanitizeRNF02(snap.FilePath))
+	m.snapFile.SetValue(snap.FilePath)
 	m.snapLine.SetValue(lineStr)
 	m.snapNextStep.SetValue(sanitizeRNF02(snap.NextStep))
 	m.focusSnapshotField(0)
@@ -540,9 +548,9 @@ func (m *Module) submitSnapshotModal() tea.Cmd {
 	}
 
 	snap := contracts.ContextSnapshot{
-		ProjectDir: strings.TrimSpace(sanitizeRNF02(m.snapDir.Value())),
+		ProjectDir: strings.TrimSpace(m.snapDir.Value()),
 		Branch:     strings.TrimSpace(sanitizeRNF02(m.snapBranch.Value())),
-		FilePath:   strings.TrimSpace(sanitizeRNF02(m.snapFile.Value())),
+		FilePath:   strings.TrimSpace(m.snapFile.Value()),
 		Line:       lineNum,
 		NextStep:   strings.TrimSpace(sanitizeRNF02(m.snapNextStep.Value())),
 		SavedAt:    time.Now(),
@@ -606,6 +614,10 @@ func (m *Module) updateConfirmDeleteModalKey(msg tea.KeyMsg) tea.Cmd {
 		m.clampBoardSelection()
 		if card.ID > 0 {
 			return deleteCardCmd(m.coding, m.search, card.ID)
+		}
+		if card.ID < 0 {
+			m.deletedTempIDs[card.ID] = true
+			delete(m.dirtyTempCols, card.ID)
 		}
 		m.setStatus("[OK] Card removido", false)
 		return nil

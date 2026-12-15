@@ -94,15 +94,25 @@ func IsPaletteKey(msg tea.KeyMsg) bool {
 	return msg.Type == tea.KeyCtrlK || msg.String() == KeyPalette
 }
 
+// IsTunnelPrimaryKey informa se msg corresponde ao atalho principal F11 para
+// alternar o Modo Túnel, permanecendo global mesmo durante digitação textual
+// (RF-TDAH-05, RNF-03).
+func IsTunnelPrimaryKey(msg tea.KeyMsg) bool {
+	return msg.Type == tea.KeyF11 || msg.String() == KeyTunnelF11
+}
+
+// IsTunnelCtrlFKey informa se msg corresponde ao atalho alternativo Ctrl+F do
+// Modo Túnel, que deve respeitar InputCaptureChecker em campos de texto
+// (RF-TDAH-05, RNF-03).
+func IsTunnelCtrlFKey(msg tea.KeyMsg) bool {
+	return msg.Type == tea.KeyCtrlF || msg.String() == KeyTunnelCtrlF
+}
+
 // IsTunnelKey informa se msg alterna o Modo Túnel livre de distrações
 // (F11 ou Ctrl+F, RF-TDAH-05). Ctrl+F atua como alternativa em emuladores
 // gráficos que reservam F11 para tela cheia.
 func IsTunnelKey(msg tea.KeyMsg) bool {
-	if msg.Type == tea.KeyF11 || msg.Type == tea.KeyCtrlF {
-		return true
-	}
-	s := msg.String()
-	return s == KeyTunnelF11 || s == KeyTunnelCtrlF
+	return IsTunnelPrimaryKey(msg) || IsTunnelCtrlFKey(msg)
 }
 
 // IsPrevTabKey informa se msg solicita retorno à aba anterior (F9, RNF-01, RNF-03).

@@ -168,37 +168,36 @@ func (m *Module) rebuildGradeGrid(preserveOrder bool) {
 }
 
 // computeWeightedAverage calcula a média ponderada pelas notas e pesos lançados,
-// usando média aritmética simples caso nenhum peso positivo esteja definido (RF-DOC-04).
+// normalizando pesos <= 0 para 1.0 e ignorando valores não finitos (RF-DOC-04).
 func computeWeightedAverage(grades []contracts.StudentGrade) float64 {
-	var sumWeighted, sumWeights, sumPlain float64
-	var count int
+	var sumWeighted, sumWeights float64
 	for _, g := range grades {
 		if strings.TrimSpace(g.EvaluationName) == "" {
 			continue
 		}
-		count++
-		sumPlain += g.Score
-		if g.Weight > 0 {
-			sumWeighted += g.Score * g.Weight
-			sumWeights += g.Weight
+		if math.IsNaN(g.Score) || math.IsInf(g.Score, 0) {
+			continue
 		}
+		w := g.Weight
+		if math.IsNaN(w) || math.IsInf(w, 0) || w <= 0 {
+			w = 1.0
+		}
+		sumWeighted += g.Score * w
+		sumWeights += w
 	}
 	if sumWeights > 0 {
 		return sumWeighted / sumWeights
-	}
-	if count > 0 {
-		return sumPlain / float64(count)
 	}
 	return 0
 }
 
 // saveGradeUpdatesCmd persiste assincronamente as notas/faltas editadas no TeachingStore
-// e recarrega a lista consolidada da turma (RF-DOC-04, RNF-05).
+// e recarrega a lista consolidada da turma quando possível (RF-DOC-04, RNF-05).
 func (m *Module) saveGradeUpdatesCmd(classID int64, updates []contracts.StudentGrade) tea.Cmd {
 	store := m.teaching
 	return func() tea.Msg {
 		if store == nil {
-			return gradeSavedMsg{classID: classID, grades: updates}
+			return gradeSavedMsg{classID: classID, grades: updates, fullRefresh: false}
 		}
 		var savedList []contracts.StudentGrade
 		for _, g := range updates {
@@ -210,9 +209,9 @@ func (m *Module) saveGradeUpdatesCmd(classID int64, updates []contracts.StudentG
 		}
 		refreshed, err := store.ListStudentGrades(classID)
 		if err == nil {
-			savedList = refreshed
+			return gradeSavedMsg{classID: classID, grades: refreshed, fullRefresh: true}
 		}
-		return gradeSavedMsg{classID: classID, grades: savedList}
+		return gradeSavedMsg{classID: classID, grades: savedList, fullRefresh: false}
 	}
 }
 
@@ -301,7 +300,7 @@ func (m *Module) submitGradeCellEdit() tea.Cmd {
 	var updates []contracts.StudentGrade
 	if m.gradeEditCol < len(m.gradeCols) {
 		score, err := strconv.ParseFloat(raw, 64)
-		if err != nil || score < 0 {
+		if err != nil || math.IsNaN(score) || math.IsInf(score, 0) || score < 0 {
 			m.statusMsg = "Nota invalida (use numero >= 0, ex: 8.5)."
 			return nil
 		}
@@ -362,9 +361,13 @@ func (m *Module) submitGradeCellEdit() tea.Cmd {
 func (m *Module) applyGradeUpdatesInMemory(updates []contracts.StudentGrade) {
 	for _, u := range updates {
 		found := false
+		uStud := strings.TrimSpace(u.StudentIdentifier)
+		uEval := strings.TrimSpace(u.EvaluationName)
 		for i := range m.grades {
 			g := m.grades[i]
-			if (u.ID != 0 && g.ID == u.ID) || (g.StudentIdentifier == u.StudentIdentifier && g.EvaluationName == u.EvaluationName) {
+			if (u.ID != 0 && g.ID == u.ID) ||
+				(strings.EqualFold(strings.TrimSpace(g.StudentIdentifier), uStud) &&
+					strings.EqualFold(strings.TrimSpace(g.EvaluationName), uEval)) {
 				m.grades[i] = u
 				found = true
 				break
@@ -473,13 +476,24 @@ func (m *Module) submitAddGrade() tea.Cmd {
 		return nil
 	}
 	weightStr := strings.TrimSpace(strings.ReplaceAll(m.addGradeWeightInput.Value(), ",", "."))
-	weight, err := strconv.ParseFloat(weightStr, 64)
-	if err != nil || weight <= 0 {
+	var weight float64
+	if weightStr == "" {
 		weight = 1.0
+	} else {
+		parsedW, err := strconv.ParseFloat(weightStr, 64)
+		if err != nil || math.IsNaN(parsedW) || math.IsInf(parsedW, 0) {
+			m.statusMsg = "Peso invalido (use numero finito > 0)."
+			return nil
+		}
+		if parsedW <= 0 {
+			weight = 1.0
+		} else {
+			weight = parsedW
+		}
 	}
 	scoreStr := strings.TrimSpace(strings.ReplaceAll(m.addGradeScoreInput.Value(), ",", "."))
 	score, err := strconv.ParseFloat(scoreStr, 64)
-	if err != nil || score < 0 {
+	if err != nil || math.IsNaN(score) || math.IsInf(score, 0) || score < 0 {
 		m.statusMsg = "Nota invalida."
 		return nil
 	}
@@ -488,7 +502,18 @@ func (m *Module) submitAddGrade() tea.Cmd {
 		abs = 0
 	}
 
+	var existingID int64
+	for _, eg := range m.grades {
+		if eg.ClassID == m.activeClassID &&
+			strings.EqualFold(strings.TrimSpace(eg.StudentIdentifier), student) &&
+			strings.EqualFold(strings.TrimSpace(eg.EvaluationName), evalName) {
+			existingID = eg.ID
+			break
+		}
+	}
+
 	g := contracts.StudentGrade{
+		ID:                existingID,
 		ClassID:           m.activeClassID,
 		StudentIdentifier: student,
 		EvaluationName:    evalName,

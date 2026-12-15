@@ -3,7 +3,7 @@ package coding
 import (
 	"fmt"
 	"io"
-	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +34,8 @@ type Config struct {
 	Links contracts.LinkGraph
 	// RepoRoots lista os diretórios raiz escaneados pelo painel de repositórios Git (RF-DEV-05).
 	RepoRoots []string
+	// TerminalOut define o escritor thread-safe usado no fallback OSC 52 (io.Discard quando nil, RNF-07).
+	TerminalOut io.Writer
 }
 
 // subTabKind identifica a sub-aba ativa dentro do módulo de Programação.
@@ -145,6 +147,8 @@ type Module struct {
 	busMu           sync.Mutex
 	pendingCaptures []contracts.QuickCapturePayload
 	pendingNavs     []contracts.NavigateModulePayload
+	deletedTempIDs  map[int64]bool
+	dirtyTempCols   map[int64]string
 }
 
 // New constrói um módulo de Programação a partir de cfg, configurando estilos
@@ -173,13 +177,18 @@ func New(cfg Config) *Module {
 		search:            cfg.Search,
 		links:             cfg.Links,
 		repoRoots:         roots,
-		clipboardOut:      os.Stdout,
+		clipboardOut:      cfg.TerminalOut,
 		width:             100,
 		height:            28,
 		cardLinks:         make(map[int64][]contracts.SearchItem),
+		deletedTempIDs:    make(map[int64]bool),
+		dirtyTempCols:     make(map[int64]string),
 		quickSearchInput:  textInput{},
 		manualFilterInput: textInput{},
 	}
+	m.newCardRepo.preserveUTF8 = true
+	m.snapDir.preserveUTF8 = true
+	m.snapFile.preserveUTF8 = true
 
 	if m.bus != nil {
 		m.bus.Subscribe(contracts.EvtQuickCaptureCreated, func(ev contracts.DomainEvent) {
@@ -343,6 +352,13 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 
+	case contracts.NavigateModulePayload:
+		if msg.Target == contracts.ModCoding {
+			if navCmd := m.applyNavigatePayload(msg); navCmd != nil {
+				cmds = append(cmds, navCmd)
+			}
+		}
+
 	case cardsLoadedMsg:
 		if msg.err != nil {
 			m.setStatus("[!] Erro ao carregar cards: "+sanitizeRNF02(msg.err.Error()), true)
@@ -356,30 +372,53 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 		}
 
 	case cardSavedMsg:
+		if msg.tempID != 0 && m.deletedTempIDs[msg.tempID] {
+			delete(m.deletedTempIDs, msg.tempID)
+			delete(m.dirtyTempCols, msg.tempID)
+			if msg.err == nil && msg.card.ID > 0 {
+				cmds = append(cmds, deleteCardCmd(m.coding, m.search, msg.card.ID))
+			}
+			break
+		}
 		if msg.err != nil {
+			delete(m.dirtyTempCols, msg.tempID)
 			m.setStatus("[!] Erro ao salvar card: "+sanitizeRNF02(msg.err.Error()), true)
 			break
 		}
+		savedCard := msg.card
+		pendingCol, movedWhileSaving := m.dirtyTempCols[msg.tempID]
+		if msg.tempID != 0 {
+			delete(m.dirtyTempCols, msg.tempID)
+		}
+		if movedWhileSaving && pendingCol != "" {
+			savedCard.Column = pendingCol
+		}
 		replaced := false
 		for i := range m.cards {
-			if (msg.tempID != 0 && m.cards[i].ID == msg.tempID) || (msg.card.ID > 0 && m.cards[i].ID == msg.card.ID) {
-				m.cards[i] = msg.card
+			if (msg.tempID != 0 && m.cards[i].ID == msg.tempID) || (savedCard.ID > 0 && m.cards[i].ID == savedCard.ID) {
+				m.cards[i] = savedCard
 				replaced = true
 				break
 			}
 		}
-		if !replaced && msg.card.Title != "" {
-			m.cards = append(m.cards, msg.card)
+		if !replaced && savedCard.Title != "" {
+			m.cards = append(m.cards, savedCard)
 		}
 		if msg.tempID != 0 && m.selectedCardID == msg.tempID {
-			m.selectedCardID = msg.card.ID
+			m.selectedCardID = savedCard.ID
 		}
 		m.clampBoardSelection()
-		m.setStatus(fmt.Sprintf("[OK] Card %q salvo (%s)", sanitizeRNF02(msg.card.Title), kanbanColumns[columnIndexByKey(msg.card.Column)].Label), false)
+		if movedWhileSaving && savedCard.ID > 0 {
+			cmds = append(cmds, saveCardCmd(m.coding, m.search, savedCard, 0))
+		}
+		m.setStatus(fmt.Sprintf("[OK] Card %q salvo (%s)", sanitizeRNF02(savedCard.Title), kanbanColumns[columnIndexByKey(savedCard.Column)].Label), false)
 
 	case cardDeletedMsg:
 		if msg.err != nil {
 			m.setStatus("[!] Erro ao remover card: "+sanitizeRNF02(msg.err.Error()), true)
+			if m.coding != nil {
+				cmds = append(cmds, loadCardsCmd(m.coding, m.search))
+			}
 		} else {
 			m.setStatus("[OK] Card removido", false)
 		}
@@ -424,17 +463,18 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 
 	case branchDetectedMsg:
 		if msg.err == nil && msg.branch != "" && m.modal == modalSnapshot && !m.snapBranchEdited {
-			if strings.TrimSpace(m.snapBranch.Value()) == "" {
+			if sameDirPath(msg.dir, m.snapDir.Value()) && strings.TrimSpace(m.snapBranch.Value()) == "" {
 				m.snapBranch.SetValue(sanitizeRNF02(msg.branch))
 			}
 		}
 
 	case manualLookupMsg:
 		m.spinnerTick++
-		if m.subTab == subTabBoard {
+		switch msg.target {
+		case lookupTargetQuick:
 			m.quickLookupLoading = false
 			m.quickLookupResult = msg
-		} else {
+		default:
 			m.systemManualLoading = false
 			m.systemManualResult = msg
 			m.manualIdx = 0
@@ -569,33 +609,66 @@ func (m *Module) drainBusEvents() tea.Cmd {
 	}
 
 	for _, nav := range navs {
-		if strings.HasPrefix(nav.EntityID, "snippet:") {
-			m.subTab = subTabManuals
-			m.manualTabMode = manualsModeSnippets
-			if id, err := strconv.ParseInt(strings.TrimPrefix(nav.EntityID, "snippet:"), 10, 64); err == nil {
-				for i, s := range m.snippets {
-					if s.ID == id {
-						m.snippetIdx = i
-						break
-					}
-				}
-			}
-		} else if strings.HasPrefix(nav.EntityID, "devcard:") {
-			m.subTab = subTabBoard
-			if id, err := strconv.ParseInt(strings.TrimPrefix(nav.EntityID, "devcard:"), 10, 64); err == nil {
-				for _, c := range m.cards {
-					if c.ID == id {
-						m.activeCol = columnIndexByKey(c.Column)
-						m.selectedCardID = id
-						m.clampBoardSelection()
-						break
-					}
-				}
-			}
+		if navCmd := m.applyNavigatePayload(nav); navCmd != nil {
+			cmds = append(cmds, navCmd)
 		}
 	}
 
 	return tea.Batch(cmds...)
+}
+
+// applyNavigatePayload aplica sub-aba ou entidade alvo solicitada por EvtNavigateModule (RF-CORE-04).
+func (m *Module) applyNavigatePayload(nav contracts.NavigateModulePayload) tea.Cmd {
+	switch strings.ToLower(strings.TrimSpace(nav.SubAction)) {
+	case "board", "kanban":
+		m.subTab = subTabBoard
+	case "manuals":
+		m.subTab = subTabManuals
+		m.manualTabMode = manualsModeSheets
+	case "snippets":
+		m.subTab = subTabManuals
+		m.manualTabMode = manualsModeSnippets
+		if m.coding != nil {
+			return loadSnippetsCmd(m.coding, m.search, m.manualFilterInput.Value())
+		}
+	case "repos":
+		m.subTab = subTabRepos
+		m.reposLoading = true
+		return scanReposCmd(m.repoRoots)
+	}
+
+	if strings.HasPrefix(nav.EntityID, "snippet:") {
+		m.subTab = subTabManuals
+		m.manualTabMode = manualsModeSnippets
+		if id, err := strconv.ParseInt(strings.TrimPrefix(nav.EntityID, "snippet:"), 10, 64); err == nil {
+			for i, s := range m.snippets {
+				if s.ID == id {
+					m.snippetIdx = i
+					break
+				}
+			}
+		}
+	} else if strings.HasPrefix(nav.EntityID, "devcard:") {
+		m.subTab = subTabBoard
+		if id, err := strconv.ParseInt(strings.TrimPrefix(nav.EntityID, "devcard:"), 10, 64); err == nil {
+			for _, c := range m.cards {
+				if c.ID == id {
+					m.activeCol = columnIndexByKey(c.Column)
+					m.selectedCardID = id
+					m.clampBoardSelection()
+					break
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// sameDirPath compara dois diretórios após expansão de '~' e limpeza com filepath.Clean.
+func sameDirPath(a, b string) bool {
+	pa := filepath.Clean(expandHome(strings.TrimSpace(a)))
+	pb := filepath.Clean(expandHome(strings.TrimSpace(b)))
+	return pa == pb
 }
 
 // View renderiza a sub-aba ativa e eventual modal sobreposto respeitando
@@ -663,11 +736,12 @@ func (m *Module) blurAllModalInputs() {
 }
 
 // textInput implementa um buffer de entrada textual de linha única compatível
-// estritamente com RNF-02 (transliterando acentos e descartando símbolos inválidos).
+// estritamente com RNF-02 (transliterando acentos ou preservando UTF-8 em caminhos).
 type textInput struct {
-	runes   []rune
-	pos     int
-	focused bool
+	runes        []rune
+	pos          int
+	focused      bool
+	preserveUTF8 bool
 }
 
 // Focus ativa o foco de digitação no campo de texto.
@@ -685,9 +759,23 @@ func (ti *textInput) Reset() {
 // Value retorna o conteúdo textual atual do buffer.
 func (ti *textInput) Value() string { return string(ti.runes) }
 
-// SetValue substitui o conteúdo do buffer sanitizando s para RNF-02 e move o cursor ao final.
+// SetValue substitui o conteúdo do buffer (mantendo UTF-8 em caminhos ou
+// sanitizando para RNF-02) e move o cursor ao final.
 func (ti *textInput) SetValue(s string) {
-	ti.runes = []rune(sanitizeRNF02(s))
+	flat := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", " "), "\n", " "), "\t", " ")
+	flat = strings.ReplaceAll(flat, "\r", " ")
+	if ti.preserveUTF8 {
+		cleaned := make([]rune, 0, len(flat))
+		for _, r := range flat {
+			if r >= 0x20 && r != 0x7f && unicode.IsPrint(r) {
+				cleaned = append(cleaned, r)
+			}
+		}
+		ti.runes = cleaned
+		ti.pos = len(ti.runes)
+		return
+	}
+	ti.runes = []rune(sanitizeRNF02(flat))
 	ti.pos = len(ti.runes)
 }
 
@@ -744,12 +832,22 @@ func (ti *textInput) Update(msg tea.KeyMsg) {
 	}
 }
 
-// insertRunes filtra e translitera runas recebidas antes de inseri-las na posição atual.
+// insertRunes filtra e translitera runas recebidas (ou preserva UTF-8 imprimível)
+// antes de inseri-las na posição atual.
 func (ti *textInput) insertRunes(in []rune) {
 	cleaned := make([]rune, 0, len(in))
 	for _, r := range in {
 		if r == '\n' || r == '\r' || r == '\t' {
 			cleaned = append(cleaned, ' ')
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if ti.preserveUTF8 {
+			if unicode.IsPrint(r) {
+				cleaned = append(cleaned, r)
+			}
 			continue
 		}
 		if r >= 0x20 && r <= 0x7E {
@@ -769,7 +867,7 @@ func (ti *textInput) insertRunes(in []rune) {
 	ti.pos += len(cleaned)
 }
 
-// View renderiza o campo de texto dentro de maxWidth com janela deslizante de cursor e placeholder.
+// View renderiza o campo de texto dentro de maxWidth com janela deslizante de cursor, placeholder e sanitização RNF-02.
 func (ti *textInput) View(styles *ui.Styles, maxWidth int, placeholder string) string {
 	avail := maxWidth
 	if avail < 4 {
@@ -798,12 +896,12 @@ func (ti *textInput) View(styles *ui.Styles, maxWidth int, placeholder string) s
 
 	var b strings.Builder
 	if cur > 0 {
-		b.WriteString(styles.TextPrimary.Render(string(vis[:cur])))
+		b.WriteString(styles.TextPrimary.Render(sanitizeRNF02(string(vis[:cur]))))
 	}
 	if cur < len(vis) {
-		b.WriteString(cursorStyle.Render(string(vis[cur : cur+1])))
+		b.WriteString(cursorStyle.Render(sanitizeRNF02(string(vis[cur : cur+1]))))
 		if cur+1 < len(vis) {
-			b.WriteString(styles.TextPrimary.Render(string(vis[cur+1:])))
+			b.WriteString(styles.TextPrimary.Render(sanitizeRNF02(string(vis[cur+1:]))))
 		}
 	} else {
 		b.WriteString(cursorStyle.Render(" "))

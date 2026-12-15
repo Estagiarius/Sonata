@@ -855,3 +855,309 @@ func TestClipboardToolsMockManualsAndSnapshotBranchAutoDetect(t *testing.T) {
 		t.Fatalf("expected wl-copy status message, got %q", m.statusMsg)
 	}
 }
+
+// errDeleteCodingStore envolve mockCodingStore para simular falha em DeleteDevCard.
+type errDeleteCodingStore struct {
+	*mockCodingStore
+	delErr error
+}
+
+// DeleteDevCard retorna delErr quando configurado antes de delegar ao mockCodingStore.
+func (s *errDeleteCodingStore) DeleteDevCard(id int64) error {
+	if s.delErr != nil {
+		return s.delErr
+	}
+	return s.mockCodingStore.DeleteDevCard(id)
+}
+
+// TestEditorShellSplitStdioManualSanitizationAndManFlags valida parser com aspas,
+// conexão de os.Stdin/Stdout/Stderr, bloqueio de flag injection e passagem de "--" ao man (RF-DEV-02, RF-DEV-03).
+func TestEditorShellSplitStdioManualSanitizationAndManFlags(t *testing.T) {
+	args, err := splitShellCommand(`nvim -u "/home/meu user/init.vim" --cmd 'set nu'`)
+	if err != nil {
+		t.Fatalf("splitShellCommand failed: %v", err)
+	}
+	if len(args) != 5 || args[2] != "/home/meu user/init.vim" || args[4] != "set nu" {
+		t.Fatalf("unexpected splitShellCommand result: %#v", args)
+	}
+	if _, err := splitShellCommand(`vim "unclosed`); err == nil {
+		t.Fatalf("expected error on unterminated quote in splitShellCommand")
+	}
+
+	tmpDir := t.TempDir()
+	tmpFile := filepath.Join(tmpDir, "main.go")
+	_ = os.WriteFile(tmpFile, []byte("package main\n"), 0o644)
+
+	execCmd := buildEditorExecCmd(launchEditorMsg{
+		args:   []string{"/usr/bin/nvim", "-u", "/etc/vimrc"},
+		target: tmpFile,
+		line:   42,
+	})
+	if execCmd.Stdin != os.Stdin || execCmd.Stdout != os.Stdout || execCmd.Stderr != os.Stderr {
+		t.Fatalf("buildEditorExecCmd must wire os.Stdin, os.Stdout, and os.Stderr")
+	}
+
+	for _, bad := range []string{"---", "-x", `"-rf"`, `! -rf`, "--version"} {
+		if got := sanitizeManualTopic(bad); got != "" {
+			t.Fatalf("sanitizeManualTopic(%q) = %q, want empty", bad, got)
+		}
+	}
+	if got := sanitizeManualTopic("docker-compose"); got != "docker-compose" {
+		t.Fatalf("sanitizeManualTopic('docker-compose') = %q", got)
+	}
+	if got := defaultTopicForEntry(manualEntry{Title: "[Containers] Cheat: docker"}); got != "docker" {
+		t.Fatalf("defaultTopicForEntry prefix strip = %q, want 'docker'", got)
+	}
+
+	// Verifica que man é invocado com "--" antes do tópico.
+	binDir := t.TempDir()
+	manPath := filepath.Join(binDir, "man")
+	manScript := "#!/bin/sh\nprintf 'ARG1=%s ARG2=%s\\n' \"$1\" \"$2\"\n"
+	if err := os.WriteFile(manPath, []byte(manScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	msg := lookupSystemManualCmd("git", lookupTargetManuals)().(manualLookupMsg)
+	if !strings.Contains(msg.manText, "ARG1=-- ARG2=git") {
+		t.Fatalf("expected man to be invoked with '-- git', got %q (err=%q)", msg.manText, msg.errMsg)
+	}
+}
+
+// TestOSC52CapTmuxPassthroughAndDiscardFallback valida limite de 74 KiB, wrapping
+// DCS tmux para OSC 52 e fallback silencioso para io.Discard quando TerminalOut é nil (RF-DEV-04, RNF-07).
+func TestOSC52CapTmuxPassthroughAndDiscardFallback(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("TMUX", "/tmp/tmux-1000/default,1,0")
+
+	var out bytes.Buffer
+	m := New(Config{
+		Styles:      newTestStyles(t, false),
+		TerminalOut: &out,
+	})
+	if m.clipboardOut != &out {
+		t.Fatalf("expected Config.TerminalOut wired into clipboardOut")
+	}
+
+	// Em tmux, copyClipboardCmd envolve OSC 52 em passthrough DCS.
+	msgTmux := copyClipboardCmd("fmt.Println(1)", m.clipboardOut)().(clipboardCopiedMsg)
+	if msgTmux.err != nil {
+		t.Fatalf("expected tmux OSC 52 copy success, got %v", msgTmux.err)
+	}
+	if !strings.HasPrefix(out.String(), "\x1bPtmux;\x1b") || !strings.HasSuffix(out.String(), "\x1b\\") {
+		t.Fatalf("expected tmux DCS passthrough envelope, got %q", out.String())
+	}
+
+	// Acima de 74 KiB Base64 retorna erro gracioso sem escrever sequência inválida.
+	huge := strings.Repeat("A", 60*1024)
+	msgHuge := copyClipboardCmd(huge, &out)().(clipboardCopiedMsg)
+	if msgHuge.err == nil || !strings.Contains(msgHuge.err.Error(), "74 KiB") {
+		t.Fatalf("expected 74 KiB OSC 52 limit error, got %+v", msgHuge)
+	}
+
+	// Sem TerminalOut (nil), usa io.Discard sem tocar stdout nem retornar erro.
+	mNil := New(Config{Styles: newTestStyles(t, false)})
+	msgNil := copyClipboardCmd("ok", mNil.clipboardOut)().(clipboardCopiedMsg)
+	if msgNil.err != nil || msgNil.method != "osc52" {
+		t.Fatalf("expected io.Discard OSC 52 fallback without error, got %+v", msgNil)
+	}
+}
+
+// TestTempCardRaceMoveDeleteAndDeleteErrorReload valida proteção contra ressurreição
+// de card temporário removido em voo, reconciliação de movimento H/L antes do retorno
+// do save inicial e recarga autoritativa quando DeleteDevCard falha (RF-DEV-01, RNF-05).
+func TestTempCardRaceMoveDeleteAndDeleteErrorReload(t *testing.T) {
+	base := newMockCodingStore()
+	store := &errDeleteCodingStore{mockCodingStore: base}
+	m := New(Config{
+		Styles: newTestStyles(t, false),
+		Coding: store,
+	})
+	runCmd(t, m, m.Init())
+
+	// 1. Cria card temporário, captura saveCmd sem rodar e deleta imediatamente enquanto em voo.
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	typeString(t, m, "Temp Race Delete")
+	_, saveCmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
+	if saveCmd == nil {
+		t.Fatalf("expected saveCardCmd for new temp card")
+	}
+
+	// Deleta card temporário antes de cardSavedMsg retornar.
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'D'}})
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	if len(m.cards) != 0 {
+		t.Fatalf("expected temp card removed immediately from UI")
+	}
+
+	// Ao retornar cardSavedMsg, o card NÃO pode ressuscitar e deve ser removido do store.
+	runCmd(t, m, saveCmd)
+	if len(m.cards) != 0 {
+		t.Fatalf("deleted temp card resurrected in UI: %+v", m.cards)
+	}
+	persisted, _ := store.ListDevCards()
+	if len(persisted) != 0 {
+		t.Fatalf("deleted temp card leaked in store: %+v", persisted)
+	}
+
+	// 2. Cria card temporário e move para FOCUS com 'L' enquanto save inicial ainda não retornou.
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	typeString(t, m, "Temp Move")
+	_, saveMoveCmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'L'}})
+	runCmd(t, m, saveMoveCmd)
+
+	persistedAfterMove, _ := store.ListDevCards()
+	if len(persistedAfterMove) != 1 || persistedAfterMove[0].Column != colFocus {
+		t.Fatalf("expected exactly 1 persisted card moved to FOCUS, got %+v", persistedAfterMove)
+	}
+
+	// 3. Falha em DeleteDevCard recarrega os cards reais do banco.
+	store.delErr = os.ErrPermission
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'D'}})
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	if len(m.cards) != 1 || m.cards[0].Title != "Temp Move" {
+		t.Fatalf("expected card list reloaded after DeleteDevCard failure, got %+v", m.cards)
+	}
+}
+
+// TestBranchMatchLookupTargetNavigateUTF8PathsReposAndSnippetPaste valida correspondência
+// de diretório no branchDetectedMsg, roteamento de manualLookupMsg por target,
+// NavigateModulePayload direto, preservação UTF-8 de caminhos, ciclos/ordenação no scanner Git,
+// overflow de DirtyCount e colagem multilinha em snippets (RF-DEV-02 a RF-DEV-05, RNF-02).
+func TestBranchMatchLookupTargetNavigateUTF8PathsReposAndSnippetPaste(t *testing.T) {
+	root := t.TempDir()
+	// Cria dois repositórios reais cujo lowercase colide ("Alpha", "beta", "BETA") + diretório com acento UTF-8.
+	for _, sub := range []string{"Alpha", "beta", "BETA", "Área_Técnica"} {
+		repoPath := filepath.Join(root, sub)
+		if out, err := exec.Command("git", "init", "-b", "main", repoPath).CombinedOutput(); err != nil {
+			t.Fatalf("git init %s failed: %v (%s)", sub, err, string(out))
+		}
+	}
+	// Cria symlink apontando para o próprio root (ciclo) e symlink para um repo válido fora de root.
+	outside := t.TempDir()
+	outsideRepo := filepath.Join(outside, "Gamma")
+	if out, err := exec.Command("git", "init", "-b", "main", outsideRepo).CombinedOutput(); err != nil {
+		t.Fatalf("git init Gamma failed: %v (%s)", err, string(out))
+	}
+	if err := os.Symlink(root, filepath.Join(root, "cycle_link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideRepo, filepath.Join(root, "linked_gamma")); err != nil {
+		t.Fatal(err)
+	}
+
+	repos, err := scanGitRepos([]string{root}, 2)
+	if err != nil {
+		t.Fatalf("scanGitRepos failed: %v", err)
+	}
+	if len(repos) != 5 {
+		t.Fatalf("expected 5 unique repos (including symlinked Gamma without cycle hang), got %d", len(repos))
+	}
+	hasUTFRepo := false
+	for _, r := range repos {
+		if r.Name == "Área_Técnica" && strings.HasSuffix(r.Path, "Área_Técnica") {
+			hasUTFRepo = true
+		}
+	}
+	if !hasUTFRepo {
+		t.Fatalf("expected raw UTF-8 RepoStatus Name and Path preserved, got %+v", repos)
+	}
+
+	store := newMockCodingStore()
+	m := New(Config{
+		Styles:    newTestStyles(t, false),
+		Coding:    store,
+		RepoRoots: []string{root},
+	})
+	runCmd(t, m, m.Init())
+
+	// NavigateModulePayload direto em Update alterna para subTabRepos e carrega repos.
+	_, navCmd := m.Update(contracts.NavigateModulePayload{Target: contracts.ModCoding, SubAction: "repos"})
+	runCmd(t, m, navCmd)
+	if m.subTab != subTabRepos {
+		t.Fatalf("expected subTabRepos after NavigateModulePayload")
+	}
+
+	// Renderiza detalhe de repositório com DirtyCount > len(DirtyFiles) e valida overflow exato.
+	m.repos = []RepoStatus{
+		{
+			Name:       "Área_Técnica",
+			Path:       filepath.Join(root, "Área_Técnica"),
+			Branch:     "main",
+			DirtyCount: 50,
+			DirtyFiles: func() []string {
+				df := make([]string, 40)
+				for i := range df {
+					df[i] = " M file.go"
+				}
+				return df
+			}(),
+		},
+	}
+	m.repoIdx = 0
+	vRepos := m.View(100, 24)
+	assertExactDimensionsAndRNF02(t, vRepos, 100, 24)
+	if !strings.Contains(ui.StripANSI(vRepos), "... +36 arquivos") {
+		t.Fatalf("expected overflow summary '... +36 arquivos' reflecting DirtyCount=50, got:\n%s", ui.StripANSI(vRepos))
+	}
+
+	// Volta ao Board, testa branchDetectedMsg apenas no diretório correspondente + caminho UTF-8 preservado.
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	utfProj := filepath.Join(root, "Área_Técnica")
+	utfFile := filepath.Join(utfProj, "código.go")
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	typeString(t, m, "Card UTF8")
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlU})
+	for _, r := range utfProj {
+		sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlS})
+
+	// Abre snapshot e confirma branchDetectedMsg de outro diretório sendo ignorado.
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	m.snapBranch.Reset()
+	_, _ = m.Update(branchDetectedMsg{dir: "/tmp/outro_dir", branch: "wrong-branch"})
+	if m.snapBranch.Value() != "" {
+		t.Fatalf("expected branchDetectedMsg for mismatched dir ignored, got %q", m.snapBranch.Value())
+	}
+	_, _ = m.Update(branchDetectedMsg{dir: utfProj + "/", branch: "feat/utf"})
+	if m.snapBranch.Value() != "feat/utf" {
+		t.Fatalf("expected branchDetectedMsg for matching dir accepted, got %q", m.snapBranch.Value())
+	}
+	// Preenche arquivo UTF-8 e salva snapshot preservando caminhos brutos.
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	for _, r := range utfFile {
+		sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlS})
+
+	cards, _ := store.ListDevCards()
+	snap, _ := parseSnapshot(cards[len(cards)-1].ContextSnapshotJSON)
+	if snap.ProjectDir != utfProj || snap.FilePath != utfFile {
+		t.Fatalf("expected raw UTF-8 paths in ContextSnapshot, got proj=%q file=%q", snap.ProjectDir, snap.FilePath)
+	}
+
+	// Roteamento de manualLookupMsg por target independe da subTab visível.
+	m.subTab = subTabManuals
+	_, _ = m.Update(manualLookupMsg{target: lookupTargetQuick, query: "ls", tldrText: "quick ls only"})
+	if m.quickLookupResult.tldrText != "quick ls only" || m.systemManualResult.query == "ls" {
+		t.Fatalf("manualLookupMsg(lookupTargetQuick) routed to wrong target")
+	}
+
+	// Cola texto com \n e \t no campo de código do modal de novo snippet.
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	typeString(t, m, "Multi Snippet")
+	for i := 0; i < 4; i++ {
+		sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	}
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("func x() {\r\n\treturn\n}")})
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlS})
+
+	snips, _ := store.ListSnippets("")
+	if len(snips) == 0 || !strings.Contains(snips[0].Code, "\n\treturn\n") {
+		t.Fatalf("expected pasted newline and tab preserved in snippet code, got %+v", snips)
+	}
+}

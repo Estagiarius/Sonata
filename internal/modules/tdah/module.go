@@ -3,6 +3,7 @@ package tdah
 import (
 	"context"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -103,6 +104,8 @@ type Config struct {
 	FocusMinutes int
 	// BreakMinutes define a duração inicial do ciclo de pausa em minutos (padrão 5, RF-TDAH-04).
 	BreakMinutes int
+	// TerminalOut define o escritor thread-safe para emissão da campainha (\a - BEL) (io.Discard quando nil, RNF-07).
+	TerminalOut io.Writer
 }
 
 // focusRow representa uma linha linearizada no painel de focos (tarefa-foco ou micro-passo filho).
@@ -116,11 +119,12 @@ type focusRow struct {
 // contracts.InputCaptureChecker para o domínio TDAH (Alt+7), operando via tea.Cmd
 // assíncrono (RNF-05) e preservando estado entre trocas de aba (RF-CORE-01).
 type Module struct {
-	styles *ui.Styles
-	bus    contracts.EventBus
-	tasks  contracts.TaskStore
-	ai     contracts.AIService
-	search contracts.SearchRegistry
+	styles      *ui.Styles
+	bus         contracts.EventBus
+	tasks       contracts.TaskStore
+	ai          contracts.AIService
+	search      contracts.SearchRegistry
+	terminalOut io.Writer
 
 	baseFocusMins int
 	baseBreakMins int
@@ -136,13 +140,14 @@ type Module struct {
 	mode        uiMode
 
 	// Coleções carregadas assincronamente da TaskStore.
-	focusTasks    []contracts.Task
-	subtasksByPID map[int64][]contracts.Task
-	todoTasks     []contracts.Task
-	inboxTasks    []contracts.Task
-	doneTasks     []contracts.Task
-	zombieTasks   []contracts.Task
-	routines      []contracts.RoutineItem
+	focusTasks     []contracts.Task
+	subtasksByPID  map[int64][]contracts.Task
+	todoTasks      []contracts.Task
+	inboxTasks     []contracts.Task
+	doneTasks      []contracts.Task
+	zombieTasks    []contracts.Task
+	routines       []contracts.RoutineItem
+	lastRoutineDay string
 
 	// Cursores de navegação nos três painéis.
 	focusCursor   int
@@ -171,6 +176,7 @@ type Module struct {
 	timerPhase       string // "FOCUS" ou "BREAK"
 	timerRunning     bool
 	timerGen         int
+	lastTickAt       time.Time
 	remainingSecs    int
 	totalSecs        int
 	activeTimerID    int64
@@ -202,6 +208,7 @@ type dataLoadedMsg struct {
 	tasks      []contracts.Task
 	subtasks   map[int64][]contracts.Task
 	routines   []contracts.RoutineItem
+	loadedDay  string
 	resetErr   error
 	loadErr    error
 	routineErr error
@@ -246,6 +253,10 @@ func New(cfg Config) *Module {
 	if breakMins <= 0 {
 		breakMins = defaultBreakMinutes
 	}
+	termOut := cfg.TerminalOut
+	if termOut == nil {
+		termOut = io.Discard
+	}
 
 	m := &Module{
 		styles:        styles,
@@ -253,6 +264,7 @@ func New(cfg Config) *Module {
 		tasks:         cfg.Tasks,
 		ai:            cfg.AI,
 		search:        cfg.Search,
+		terminalOut:   termOut,
 		baseFocusMins: focusMins,
 		baseBreakMins: breakMins,
 		nowFn:         time.Now,
@@ -435,11 +447,9 @@ func (m *Module) ContextualHints() []contracts.KeyHint {
 func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	var cmds []tea.Cmd
 
-	// Verifica se o EventBus sinalizou novas capturas rápidas (Ctrl+Space) enquanto ocioso.
+	// Recarrega sempre que houver sinal pendente no EventBus (inclusive durante dataLoadedMsg em curso).
 	if m.consumePendingReload() {
-		if _, isLoaded := msg.(dataLoadedMsg); !isLoaded {
-			cmds = append(cmds, m.loadDataCmd(false))
-		}
+		cmds = append(cmds, m.loadDataCmd(false))
 	}
 
 	switch msg := msg.(type) {
@@ -451,12 +461,32 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 			m.height = msg.Height
 		}
 
+	case contracts.NavigateModulePayload:
+		if msg.Target == contracts.ModTDAH {
+			switch strings.ToLower(strings.TrimSpace(msg.SubAction)) {
+			case "toggle_timer":
+				if cmd := m.toggleTimer(); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			case "triage":
+				m.tunnelMode = false
+				m.openInboxTriage()
+				if m.tasks != nil {
+					cmds = append(cmds, m.loadDataCmd(false))
+				}
+			}
+		}
+
 	case dataLoadedMsg:
 		m.applyLoadedData(msg)
 
 	case taskOpDoneMsg:
 		if msg.err != nil {
-			m.setStatus(fmt.Sprintf("Erro: %s", sanitizeRNF02(msg.err.Error())), true)
+			errText := fmt.Sprintf("Erro: %s", sanitizeRNF02(msg.err.Error()))
+			m.setStatus(errText, true)
+			if m.mode == modeRitual {
+				m.ritualMessage = errText
+			}
 		} else if msg.status != "" {
 			m.setStatus(msg.status, false)
 		}
@@ -486,6 +516,9 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 		}
 
 	case pomodoroTickMsg:
+		if m.lastRoutineDay != "" && m.todayStr() != m.lastRoutineDay {
+			cmds = append(cmds, m.loadDataCmd(true))
+		}
 		if tickCmd := m.handlePomodoroTick(msg); tickCmd != nil {
 			cmds = append(cmds, tickCmd)
 		}
@@ -593,6 +626,7 @@ func (m *Module) handleFocusPanelKey(msg tea.KeyMsg) tea.Cmd {
 			if row.isSubtask {
 				return m.toggleSubtaskCmd(row.task)
 			}
+			m.clearTimerIfTarget(row.task.ID)
 			return m.completeTaskCmd(row.task)
 		}
 		return nil
@@ -624,6 +658,7 @@ func (m *Module) handleFocusPanelKey(msg tea.KeyMsg) tea.Cmd {
 		return nil
 	case "p":
 		if parent, ok := m.selectedParentFocus(); ok {
+			m.clearTimerIfTarget(parent.ID)
 			return m.postponeTaskCmd(parent)
 		}
 		m.setStatus("Nenhum foco selecionado para adiar.", true)
@@ -1075,14 +1110,27 @@ func (m *Module) concludeActiveFocus() tea.Cmd {
 	if isSub {
 		return m.toggleSubtaskCmd(task)
 	}
-	if m.timerRunning && m.activeTimerID == task.ID {
-		m.timerRunning = false
-		m.timerGen++
-		m.activeTimerID = 0
-		m.activeTimerTitle = ""
+	m.clearTimerIfTarget(task.ID)
+	return m.completeTaskCmd(task)
+}
+
+// clearTimerIfTarget pausa e desvincula o cronômetro Pomodoro quando taskID deixa
+// os focos ativos (conclusão, adiamento, arquivamento ou rebaixamento) (RF-TDAH-04).
+func (m *Module) clearTimerIfTarget(taskID int64) {
+	if taskID == 0 || m.activeTimerID != taskID {
+		return
+	}
+	wasRunning := m.timerRunning
+	m.timerRunning = false
+	m.timerGen++
+	m.lastTickAt = time.Time{}
+	m.activeTimerID = 0
+	m.activeTimerTitle = ""
+	if wasRunning {
+		m.publishPomodoro()
+	} else {
 		m.publishPomodoro()
 	}
-	return m.completeTaskCmd(task)
 }
 
 // --- Lógica do timer Pomodoro ---
@@ -1128,6 +1176,7 @@ func (m *Module) toggleTimer() tea.Cmd {
 	if m.timerRunning {
 		m.timerRunning = false
 		m.timerGen++
+		m.lastTickAt = time.Time{}
 		m.publishPomodoro()
 		return nil
 	}
@@ -1148,18 +1197,31 @@ func (m *Module) toggleTimer() tea.Cmd {
 
 	m.timerRunning = true
 	m.timerGen++
+	m.lastTickAt = m.nowFn()
 	m.publishPomodoro()
 	return m.scheduleTickCmd(m.timerGen)
 }
 
-// handlePomodoroTick decrementa o cronômetro a cada segundo quando msg.gen coincide
-// com timerGen; ao zerar, alterna FOCUS <-> BREAK, emite BEL (\a) e publica EvtPomodoroUpdated (RF-TDAH-04).
+// handlePomodoroTick decrementa o cronômetro com base no tempo decorrido desde
+// lastTickAt (mínimo 1s por pulso) quando msg.gen coincide com timerGen; ao zerar,
+// alterna FOCUS <-> BREAK, emite BEL (\a) em TerminalOut e publica EvtPomodoroUpdated (RF-TDAH-04).
 func (m *Module) handlePomodoroTick(msg pomodoroTickMsg) tea.Cmd {
 	if !m.timerRunning || msg.gen != m.timerGen {
 		return nil
 	}
 	m.spinnerTick++
-	m.remainingSecs--
+	now := msg.at
+	if now.IsZero() {
+		now = m.nowFn()
+	}
+	delta := 1
+	if !m.lastTickAt.IsZero() {
+		if elapsed := int(now.Sub(m.lastTickAt).Seconds()); elapsed > 1 {
+			delta = elapsed
+		}
+	}
+	m.lastTickAt = now
+	m.remainingSecs -= delta
 	if m.remainingSecs <= 0 {
 		if strings.EqualFold(m.timerPhase, "BREAK") {
 			m.timerPhase = "FOCUS"
@@ -1170,7 +1232,7 @@ func (m *Module) handlePomodoroTick(msg pomodoroTickMsg) tea.Cmd {
 		m.remainingSecs = m.totalSecs
 		m.publishPomodoro()
 		m.setStatus(fmt.Sprintf("Ciclo concluido! Fase: %s", m.timerPhase), false)
-		return tea.Batch(bellCmd(), m.scheduleTickCmd(m.timerGen))
+		return tea.Batch(m.bellCmd(), m.scheduleTickCmd(m.timerGen))
 	}
 
 	m.publishPomodoro()
@@ -1184,9 +1246,15 @@ func (m *Module) scheduleTickCmd(gen int) tea.Cmd {
 	})
 }
 
-// bellCmd emite o caractere de campainha padrão de terminal (\a - BEL) ao fim de um ciclo Pomodoro (RF-TDAH-04).
-func bellCmd() tea.Cmd {
-	return tea.Printf("\a")
+// bellCmd emite o caractere de campainha padrão de terminal (\a - BEL) em terminalOut ao fim de um ciclo Pomodoro (RF-TDAH-04).
+func (m *Module) bellCmd() tea.Cmd {
+	out := m.terminalOut
+	return func() tea.Msg {
+		if out != nil {
+			_, _ = io.WriteString(out, "\a")
+		}
+		return nil
+	}
 }
 
 // publishPomodoro envia contracts.EvtPomodoroUpdated ao EventBus para atualizar o
@@ -1231,9 +1299,12 @@ func (m *Module) resetAndLoadCmd() tea.Cmd {
 func (m *Module) loadDataCmd(resetDay bool) tea.Cmd {
 	tasksStore := m.tasks
 	today := m.todayStr()
+	if m.lastRoutineDay != today {
+		resetDay = true
+	}
 	return func() tea.Msg {
 		if tasksStore == nil {
-			return dataLoadedMsg{subtasks: make(map[int64][]contracts.Task)}
+			return dataLoadedMsg{subtasks: make(map[int64][]contracts.Task), loadedDay: today}
 		}
 		var resetErr error
 		if resetDay {
@@ -1256,6 +1327,7 @@ func (m *Module) loadDataCmd(resetDay bool) tea.Cmd {
 			tasks:      allTasks,
 			subtasks:   subtasks,
 			routines:   routines,
+			loadedDay:  today,
 			resetErr:   resetErr,
 			loadErr:    loadErr,
 			routineErr: routineErr,
@@ -1341,7 +1413,9 @@ func (m *Module) applyLoadedData(msg dataLoadedMsg) {
 		return m.focusTasks[i].ID < m.focusTasks[j].ID
 	})
 	if len(m.focusTasks) > maxDailyFocuses {
-		// Mantém eventuais focos excedentes fora da lista ativa de até 3 focos diários (RF-TDAH-02).
+		// Move eventuais focos excedentes para todoTasks preservando o limite visual de 3 focos (RF-TDAH-02).
+		surplus := append([]contracts.Task(nil), m.focusTasks[maxDailyFocuses:]...)
+		m.todoTasks = append(surplus, m.todoTasks...)
 		m.focusTasks = m.focusTasks[:maxDailyFocuses]
 	}
 
@@ -1353,13 +1427,45 @@ func (m *Module) applyLoadedData(msg dataLoadedMsg) {
 			}
 			return m.routines[i].ID < m.routines[j].ID
 		})
+		if msg.resetErr == nil && msg.loadedDay != "" {
+			m.lastRoutineDay = msg.loadedDay
+		}
 	}
 
-	// Limpa o cache local de fallback de captura rápida após recarga confirmada da TaskStore (RF-TDAH-01).
+	// Remove do cache de captura rápida apenas os itens já presentes na recarga da TaskStore (RF-TDAH-01).
 	if m.tasks != nil {
+		loadedIDs := make(map[int64]bool, len(msg.tasks))
+		for _, t := range msg.tasks {
+			if t.ID != 0 {
+				loadedIDs[t.ID] = true
+			}
+		}
 		m.busMu.Lock()
-		m.pendingCaptures = nil
+		kept := m.pendingCaptures[:0]
+		for _, pc := range m.pendingCaptures {
+			if pc.TaskID != 0 && !loadedIDs[pc.TaskID] {
+				kept = append(kept, pc)
+			}
+		}
+		if len(kept) == 0 {
+			m.pendingCaptures = nil
+		} else {
+			m.pendingCaptures = append([]contracts.QuickCapturePayload(nil), kept...)
+		}
 		m.busMu.Unlock()
+	}
+
+	if m.activeTimerID != 0 {
+		stillActive := false
+		for _, r := range m.visibleFocusRows() {
+			if r.task.ID == m.activeTimerID && r.task.Status != contracts.TaskStatusDone {
+				stillActive = true
+				break
+			}
+		}
+		if !stillActive {
+			m.clearTimerIfTarget(m.activeTimerID)
+		}
 	}
 
 	m.clampCursors()
@@ -1397,6 +1503,27 @@ func (m *Module) clampCursors() {
 		m.pickerCursor = 0
 	} else if m.pickerCursor >= len(cands) {
 		m.pickerCursor = len(cands) - 1
+	}
+
+	if len(m.focusTasks) == 0 {
+		m.replaceCursor = 0
+	} else if m.replaceCursor >= len(m.focusTasks) {
+		m.replaceCursor = len(m.focusTasks) - 1
+	}
+
+	var ritualLen int
+	switch m.ritualStep {
+	case ritualStepReviewDone:
+		ritualLen = len(m.doneTasks)
+	case ritualStepTriageInbox:
+		ritualLen = len(m.effectiveInboxTasks())
+	case ritualStepTomorrowFocus:
+		ritualLen = len(m.ritualTomorrowCandidates())
+	}
+	if ritualLen == 0 {
+		m.ritualCursor = 0
+	} else if m.ritualCursor >= ritualLen {
+		m.ritualCursor = ritualLen - 1
 	}
 }
 
@@ -1505,6 +1632,21 @@ func (m *Module) createSubtaskCmd(parent contracts.Task, title string) tea.Cmd {
 	}
 }
 
+// countActiveFocuses conta tarefas principais em FOCUS excluindo tarefas zumbis (PostponeCount >= 3) (RF-TDAH-02).
+func countActiveFocuses(store contracts.TaskStore) (int, error) {
+	all, err := store.ListTasks(contracts.TaskFilter{Status: contracts.TaskStatusFocus})
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, item := range all {
+		if item.ParentTaskID == nil && item.Status == contracts.TaskStatusFocus && item.PostponeCount < zombieThreshold {
+			count++
+		}
+	}
+	return count, nil
+}
+
 // createTaskCmd cria uma nova tarefa de foco ou backlog TODO na TaskStore com prioridade inicial e indexação global (RF-TDAH-02).
 func (m *Module) createTaskCmd(title, ctx, status string) tea.Cmd {
 	tasksStore := m.tasks
@@ -1517,10 +1659,16 @@ func (m *Module) createTaskCmd(title, ctx, status string) tea.Cmd {
 		if tasksStore == nil {
 			return taskOpDoneMsg{}
 		}
+		targetStatus := status
+		if targetStatus == contracts.TaskStatusFocus {
+			if cnt, err := countActiveFocuses(tasksStore); err == nil && cnt >= maxDailyFocuses {
+				targetStatus = contracts.TaskStatusTodo
+			}
+		}
 		created, err := tasksStore.CreateTask(contracts.Task{
 			Title:     sanitizeRNF02(title),
 			Context:   ctx,
-			Status:    status,
+			Status:    targetStatus,
 			Priority:  1,
 			CreatedAt: now,
 		})
@@ -1528,7 +1676,7 @@ func (m *Module) createTaskCmd(title, ctx, status string) tea.Cmd {
 			return taskOpDoneMsg{err: err}
 		}
 		upsertTaskSearch(searchReg, created)
-		if status == contracts.TaskStatusFocus {
+		if targetStatus == contracts.TaskStatusFocus {
 			return taskOpDoneMsg{status: "Foco criado e adicionado."}
 		}
 		return taskOpDoneMsg{status: "Tarefa criada no backlog TODO."}
@@ -1543,18 +1691,9 @@ func (m *Module) promoteTaskToFocusCmd(t contracts.Task) tea.Cmd {
 		if tasksStore == nil {
 			return taskOpDoneMsg{}
 		}
-		// Revalida a contagem na TaskStore para garantir o limite estrito de até 3 focos.
-		all, err := tasksStore.ListTasks(contracts.TaskFilter{Status: contracts.TaskStatusFocus})
-		if err == nil {
-			focusCount := 0
-			for _, item := range all {
-				if item.ParentTaskID == nil && item.Status == contracts.TaskStatusFocus {
-					focusCount++
-				}
-			}
-			if focusCount >= maxDailyFocuses {
-				return taskOpDoneMsg{err: fmt.Errorf("limite maximo de %d focos atingido", maxDailyFocuses)}
-			}
+		// Revalida a contagem na TaskStore para garantir o limite estrito de até 3 focos não zumbis.
+		if focusCount, err := countActiveFocuses(tasksStore); err == nil && focusCount >= maxDailyFocuses {
+			return taskOpDoneMsg{err: fmt.Errorf("limite maximo de %d focos atingido", maxDailyFocuses)}
 		}
 		t.Status = contracts.TaskStatusFocus
 		if err := tasksStore.UpdateTask(t); err != nil {
@@ -1598,7 +1737,8 @@ func (m *Module) swapFocusCmd(demote, promote contracts.Task) tea.Cmd {
 	}
 }
 
-// triageTaskCmd move uma tarefa (como da Inbox de captura rápida ou Zumbi) para um novo status, removendo-a do índice de busca se arquivada (RF-TDAH-01, RF-TDAH-07).
+// triageTaskCmd recarrega a tarefa mais recente na TaskStore, valida o teto de 3 focos e
+// aplica o novo status removendo-a do índice de busca se arquivada (RF-TDAH-01, RF-TDAH-02, RF-TDAH-07).
 func (m *Module) triageTaskCmd(t contracts.Task, newStatus, msg string) tea.Cmd {
 	tasksStore := m.tasks
 	searchReg := m.search
@@ -1606,16 +1746,27 @@ func (m *Module) triageTaskCmd(t contracts.Task, newStatus, msg string) tea.Cmd 
 		if tasksStore == nil {
 			return taskOpDoneMsg{}
 		}
-		t.Status = newStatus
-		if err := tasksStore.UpdateTask(t); err != nil {
+		cur := t
+		if cur.ID > 0 {
+			if fresh, err := tasksStore.GetTask(cur.ID); err == nil {
+				cur = fresh
+			}
+		}
+		if newStatus == contracts.TaskStatusFocus && cur.Status != contracts.TaskStatusFocus {
+			if focusCount, err := countActiveFocuses(tasksStore); err == nil && focusCount >= maxDailyFocuses {
+				return taskOpDoneMsg{err: fmt.Errorf("limite maximo de %d focos atingido", maxDailyFocuses)}
+			}
+		}
+		cur.Status = newStatus
+		if err := tasksStore.UpdateTask(cur); err != nil {
 			return taskOpDoneMsg{err: err}
 		}
 		if newStatus == contracts.TaskStatusArchived {
 			if searchReg != nil {
-				_ = searchReg.Delete(fmt.Sprintf("task:%d", t.ID))
+				_ = searchReg.Delete(fmt.Sprintf("task:%d", cur.ID))
 			}
 		} else {
-			upsertTaskSearch(searchReg, t)
+			upsertTaskSearch(searchReg, cur)
 		}
 		return taskOpDoneMsg{status: msg}
 	}
@@ -1696,17 +1847,8 @@ func (m *Module) breakdownTaskCmd(task contracts.Task, reactivate bool) tea.Cmd 
 
 		if reactivate && tasksStore != nil {
 			targetStatus := contracts.TaskStatusTodo
-			focusList, err := tasksStore.ListTasks(contracts.TaskFilter{Status: contracts.TaskStatusFocus})
-			if err == nil {
-				focusCount := 0
-				for _, ft := range focusList {
-					if ft.ParentTaskID == nil && ft.Status == contracts.TaskStatusFocus {
-						focusCount++
-					}
-				}
-				if focusCount < maxDailyFocuses {
-					targetStatus = contracts.TaskStatusFocus
-				}
+			if focusCount, err := countActiveFocuses(tasksStore); err == nil && focusCount < maxDailyFocuses {
+				targetStatus = contracts.TaskStatusFocus
 			}
 			task.Status = targetStatus
 			task.PostponeCount = 0
@@ -1796,8 +1938,8 @@ func localMicroSteps(taskTitle string) []string {
 	if clean == "" {
 		clean = "tarefa selecionada"
 	}
-	if len(clean) > 36 {
-		clean = strings.TrimSpace(clean[:33]) + "..."
+	if runes := []rune(clean); len(runes) > 36 {
+		clean = strings.TrimSpace(string(runes[:33])) + "..."
 	}
 	return []string{
 		fmt.Sprintf("Definir meta de 2 min para: %s", clean),

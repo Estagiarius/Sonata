@@ -50,14 +50,15 @@ type RepoStatus struct {
 }
 
 // scanGitRepos percorre roots até maxDepth níveis de profundidade em busca de
-// diretórios contendo .git, deduplicando symlinks e retornando os repositórios
-// inspecionados em ordem alfabética (RF-DEV-05, RNF-05).
+// diretórios contendo .git, seguindo symlinks com guarda contra ciclos e
+// retornando os repositórios inspecionados em ordem determinística (RF-DEV-05, RNF-05).
 func scanGitRepos(roots []string, maxDepth int) ([]RepoStatus, error) {
 	if maxDepth < 0 {
 		maxDepth = 0
 	}
 
-	seen := make(map[string]bool)
+	seenRepos := make(map[string]bool)
+	visitedDirs := make(map[string]bool)
 	var repoPaths []string
 
 	var walkDir func(dir string, depth int)
@@ -70,11 +71,15 @@ func scanGitRepos(roots []string, maxDepth int) ([]RepoStatus, error) {
 		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 			canon = resolved
 		}
+		if visitedDirs[canon] {
+			return
+		}
+		visitedDirs[canon] = true
 
 		gitMarker := filepath.Join(abs, ".git")
 		if _, err := os.Stat(gitMarker); err == nil {
-			if !seen[canon] {
-				seen[canon] = true
+			if !seenRepos[canon] {
+				seenRepos[canon] = true
 				repoPaths = append(repoPaths, abs)
 			}
 			// Evita descer para dentro de repositórios já descobertos (subtrees/vendor/build).
@@ -90,11 +95,17 @@ func scanGitRepos(roots []string, maxDepth int) ([]RepoStatus, error) {
 			return
 		}
 		for _, ent := range entries {
-			if !ent.IsDir() {
-				continue
-			}
 			name := ent.Name()
 			if shouldSkipScanDir(name) {
+				continue
+			}
+			isDir := ent.IsDir()
+			if !isDir && ent.Type()&os.ModeSymlink != 0 {
+				if info, err := os.Stat(filepath.Join(abs, name)); err == nil && info.IsDir() {
+					isDir = true
+				}
+			}
+			if !isDir {
 				continue
 			}
 			walkDir(filepath.Join(abs, name), depth+1)
@@ -119,8 +130,13 @@ func scanGitRepos(roots []string, maxDepth int) ([]RepoStatus, error) {
 	}
 
 	sort.Slice(out, func(i, j int) bool {
+		li := strings.ToLower(out[i].Name)
+		lj := strings.ToLower(out[j].Name)
+		if li != lj {
+			return li < lj
+		}
 		if out[i].Name != out[j].Name {
-			return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+			return out[i].Name < out[j].Name
 		}
 		return out[i].Path < out[j].Path
 	})
@@ -139,11 +155,12 @@ func shouldSkipScanDir(name string) bool {
 }
 
 // inspectGitRepo executa `git status --porcelain=v1 --branch` com timeout de 3s
-// e prompts desabilitados para extrair o estado do repositório dir (RF-DEV-05, RNF-06).
+// e prompts desabilitados para extrair o estado do repositório dir preservando
+// o caminho bruto UTF-8 (RF-DEV-05, RNF-06).
 func inspectGitRepo(dir string) RepoStatus {
 	st := RepoStatus{
-		Name: sanitizeRNF02(filepath.Base(dir)),
-		Path: sanitizeRNF02(dir),
+		Name: filepath.Base(dir),
+		Path: dir,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -421,7 +438,7 @@ func (m *Module) renderReposListBody(innerW, innerH int) string {
 			branchPart += "*"
 		}
 
-		lineText := fmt.Sprintf("%s%-14s [%s] %-4s %s", prefix, components.Truncate(r.Name, 14), components.Truncate(branchPart, 14), stateMark, syncTag)
+		lineText := fmt.Sprintf("%s%-14s [%s] %-4s %s", prefix, components.Truncate(sanitizeRNF02(r.Name), 14), components.Truncate(sanitizeRNF02(branchPart), 14), stateMark, syncTag)
 		lineText = components.Truncate(lineText, innerW)
 
 		switch {
@@ -452,13 +469,13 @@ func (m *Module) renderRepoDetailBody(innerW, innerH int) string {
 
 	var lines []string
 	lines = append(lines,
-		m.styles.TitleFocused.Render(components.Truncate("Repo: "+r.Name, innerW)),
-		m.styles.TextSecondary.Render(components.Truncate("Dir:  "+r.Path, innerW)),
+		m.styles.TitleFocused.Render(components.Truncate("Repo: "+sanitizeRNF02(r.Name), innerW)),
+		m.styles.TextSecondary.Render(components.Truncate("Dir:  "+sanitizeRNF02(r.Path), innerW)),
 	)
 
-	branchStr := r.Branch
+	branchStr := sanitizeRNF02(r.Branch)
 	if r.Upstream != "" {
-		branchStr += " -> " + r.Upstream
+		branchStr += " -> " + sanitizeRNF02(r.Upstream)
 	}
 	if r.Gone {
 		branchStr += " [gone]"
@@ -472,7 +489,7 @@ func (m *Module) renderRepoDetailBody(innerW, innerH int) string {
 	lines = append(lines, m.styles.BorderMuted.Render(strings.Repeat("┄", innerW)))
 
 	if r.Err != "" {
-		lines = append(lines, m.styles.StateErr.Render(components.Truncate("Erro: "+r.Err, innerW)))
+		lines = append(lines, m.styles.StateErr.Render(components.Truncate("Erro: "+sanitizeRNF02(r.Err), innerW)))
 	} else if len(r.DirtyFiles) == 0 {
 		lines = append(lines, m.styles.StateOK.Render("[OK] Working tree limpo"))
 	} else {
@@ -480,12 +497,20 @@ func (m *Module) renderRepoDetailBody(innerW, innerH int) string {
 		if avail < 1 {
 			avail = 1
 		}
-		for i, df := range r.DirtyFiles {
-			if i >= avail {
-				lines = append(lines, m.styles.TextMuted.Render(fmt.Sprintf("... +%d arquivos", len(r.DirtyFiles)-i)))
-				break
+		totalDirty := len(r.DirtyFiles)
+		if r.DirtyCount > totalDirty {
+			totalDirty = r.DirtyCount
+		}
+		if totalDirty > avail {
+			shown := avail - 1
+			for i := 0; i < shown && i < len(r.DirtyFiles); i++ {
+				lines = append(lines, m.styles.StateWarn.Render(components.Truncate(r.DirtyFiles[i], innerW)))
 			}
-			lines = append(lines, m.styles.StateWarn.Render(components.Truncate(df, innerW)))
+			lines = append(lines, m.styles.TextMuted.Render(fmt.Sprintf("... +%d arquivos", totalDirty-shown)))
+		} else {
+			for _, df := range r.DirtyFiles {
+				lines = append(lines, m.styles.StateWarn.Render(components.Truncate(df, innerW)))
+			}
 		}
 	}
 

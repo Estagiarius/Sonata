@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,6 +40,8 @@ type workspaceOptions struct {
 	vaultPath string
 	// ollamaURL define a URL base do serviço local Ollama (RF-DOC-06, RNF-06).
 	ollamaURL string
+	// terminalOut injeta um io.Writer serializado para OSC 52 e BEL (opcional em testes, RNF-07).
+	terminalOut io.Writer
 }
 
 // workspaceBundle agrupa o modelo raiz App e os componentes concretos montados
@@ -68,7 +72,13 @@ type workspaceBundle struct {
 // main é o ponto de entrada do binário: interpreta as flags de CLI, executa o
 // workspace via run e finaliza o processo com o código de saída apropriado.
 func main() {
-	opts := parseFlags(os.Args[1:])
+	opts, err := parseFlags(os.Args[1:])
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
 	code, err := run(opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tui-workspace error: %v\n", err)
@@ -80,8 +90,9 @@ func main() {
 }
 
 // parseFlags interpreta os argumentos de linha de comando usando FlagSet com
-// ContinueOnError para suportar chamadas tanto da CLI quanto de testes.
-func parseFlags(args []string) workspaceOptions {
+// ContinueOnError para suportar chamadas tanto da CLI quanto de testes,
+// retornando flag.ErrHelp para -h/--help ou erro de parsing para flags inválidas.
+func parseFlags(args []string) (workspaceOptions, error) {
 	fs := flag.NewFlagSet("tui-workspace", flag.ContinueOnError)
 	var opts workspaceOptions
 	fs.BoolVar(&opts.dryRunUI, "dry-run-ui", false, "Render all 7 modules non-interactively, validate RNF-02, and exit")
@@ -89,8 +100,10 @@ func parseFlags(args []string) workspaceOptions {
 	fs.StringVar(&opts.configDir, "config-dir", "", "Directory for theme.toml (default $XDG_CONFIG_HOME/tui-workspace)")
 	fs.StringVar(&opts.vaultPath, "vault-path", vault.DefaultMountPoint, "External clinical vault mountpoint")
 	fs.StringVar(&opts.ollamaURL, "ollama-url", ollama.DefaultBaseURL, "Local Ollama base URL")
-	_ = fs.Parse(args)
-	return opts
+	if err := fs.Parse(args); err != nil {
+		return opts, err
+	}
+	return opts, nil
 }
 
 // resolveDataDir determina o diretório de dados persistentes seguindo a
@@ -158,7 +171,6 @@ func buildWorkspace(opts workspaceOptions, mountsFile string, autoLock time.Dura
 	styles := ui.NewStyles(theme)
 
 	bus := core.NewEventBus()
-	wireGlobalAutomations(bus)
 
 	// Abre o banco principal não clínico e popula dados iniciais apenas se estiver vazio.
 	coreDBPath := filepath.Join(dataDir, "core.db")
@@ -233,12 +245,13 @@ func buildWorkspace(opts workspaceOptions, mountsFile string, autoLock time.Dura
 	})
 
 	codeMod := coding.New(coding.Config{
-		Styles:    styles,
-		Bus:       bus,
-		Coding:    store,
-		Search:    store,
-		Links:     store,
-		RepoRoots: []string{startDir},
+		Styles:      styles,
+		Bus:         bus,
+		Coding:      store,
+		Search:      store,
+		Links:       store,
+		RepoRoots:   []string{startDir},
+		TerminalOut: opts.terminalOut,
 	})
 
 	tdahMod := tdah.New(tdah.Config{
@@ -249,6 +262,7 @@ func buildWorkspace(opts workspaceOptions, mountsFile string, autoLock time.Dura
 		Search:       store,
 		FocusMinutes: 25,
 		BreakMinutes: 5,
+		TerminalOut:  opts.terminalOut,
 	})
 
 	// Registra os 7 módulos na ordem canônica dos atalhos Alt+1..Alt+7 (RF-CORE-01).
@@ -274,6 +288,7 @@ func buildWorkspace(opts workspaceOptions, mountsFile string, autoLock time.Dura
 		InitialWidth:  100,
 		InitialHeight: 30,
 	})
+	wireGlobalAutomations(bus)
 
 	return &workspaceBundle{
 		app:      app,
@@ -349,11 +364,29 @@ func run(opts workspaceOptions) (int, error) {
 		}
 	}
 
+	var teaOpts []tea.ProgramOption
+	teaOpts = append(teaOpts, tea.WithAltScreen())
+	if !opts.dryRunUI {
+		if opts.terminalOut == nil {
+			syncOut := ui.NewSyncTTYOutput(os.Stdout)
+			opts.terminalOut = syncOut
+			teaOpts = append(teaOpts, tea.WithOutput(syncOut))
+		} else {
+			teaOpts = append(teaOpts, tea.WithOutput(opts.terminalOut))
+		}
+	}
+
 	bundle, err := buildWorkspace(opts, vault.DefaultMountsFile, vault.DefaultAutoLockDuration)
 	if err != nil {
 		return 1, err
 	}
 	defer func() {
+		if bundle.app != nil {
+			bundle.app.Close()
+		}
+		if bundle.calendar != nil {
+			bundle.calendar.Close()
+		}
 		bundle.vault.Lock()
 		_ = bundle.store.Close()
 	}()
@@ -362,7 +395,7 @@ func run(opts workspaceOptions) (int, error) {
 		return runDryRunUI(bundle)
 	}
 
-	prog := tea.NewProgram(bundle.app, tea.WithAltScreen())
+	prog := tea.NewProgram(bundle.app, teaOpts...)
 	if _, err := prog.Run(); err != nil {
 		return 1, fmt.Errorf("run tea program: %w", err)
 	}

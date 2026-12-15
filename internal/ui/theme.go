@@ -186,7 +186,7 @@ func defaultThemeInMemory() *Theme {
 					BorderFocus:   "12",
 					TextPrimary:   "15",
 					TextSecondary: "7",
-					TextMuted:     "8",
+					TextMuted:     "7",
 					CtxPsi:        "10",
 					CtxDoc:        "12",
 					CtxDev:        "11",

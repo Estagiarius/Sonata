@@ -171,6 +171,52 @@ func (m *Module) selectNodeByID(id int64) {
 	}
 }
 
+// expandAncestors garante que o nó id e todos os seus ancestrais estejam expandidos em collapsedNodes (RF-DOC-01).
+func (m *Module) expandAncestors(id int64) {
+	if id == 0 {
+		return
+	}
+	byID := make(map[int64]contracts.AcademicNode, len(m.academicNodes))
+	for _, n := range m.academicNodes {
+		byID[n.ID] = n
+	}
+	cur, ok := byID[id]
+	for i := 0; ok && i < 16; i++ {
+		delete(m.collapsedNodes, cur.ID)
+		if cur.ParentID == nil {
+			break
+		}
+		delete(m.collapsedNodes, *cur.ParentID)
+		cur, ok = byID[*cur.ParentID]
+	}
+}
+
+// subjectForClass percorre ancestrais de classID procurando o nó SUBJECT proprietário (RF-DOC-01).
+func (m *Module) subjectForClass(classID int64) int64 {
+	if classID == 0 {
+		return 0
+	}
+	byID := make(map[int64]contracts.AcademicNode, len(m.academicNodes))
+	for _, n := range m.academicNodes {
+		byID[n.ID] = n
+	}
+	cur, ok := byID[classID]
+	for i := 0; ok && cur.ParentID != nil && i < 16; i++ {
+		parent, exists := byID[*cur.ParentID]
+		if !exists {
+			break
+		}
+		if strings.EqualFold(strings.TrimSpace(parent.Level), "SUBJECT") {
+			return parent.ID
+		}
+		cur = parent
+	}
+	if ok && cur.ParentID != nil {
+		return *cur.ParentID
+	}
+	return 0
+}
+
 // resolveEffectiveContext determina o par efetivo (classID, subjectID) a partir
 // do nó selecionado na árvore, descendo até a primeira turma/disciplina descendente
 // quando um nível superior (Instituição/Curso) estiver focado (RF-DOC-01).
@@ -262,6 +308,7 @@ func (m *Module) triggerClassDataLoad(force bool) tea.Cmd {
 		m.gradeCol = 0
 		m.planCursor = 0
 		m.planScroll = 0
+		m.resetDiaryState()
 	}
 	if sid != m.activeSubjectID {
 		m.materialCursor = 0
@@ -383,8 +430,39 @@ func (m *Module) handleSidebarKey(msg tea.KeyMsg) tea.Cmd {
 		}
 	case "a":
 		m.openAddNodeModal()
+	case "I":
+		m.openAddInstModal()
 	}
 	return nil
+}
+
+// inferredNodeTarget calcula o nível alvo e o pai padrão (INST -> COURSE -> SUBJECT -> CLASS)
+// a partir do nó atualmente selecionado na árvore acadêmica (RF-DOC-01).
+func (m *Module) inferredNodeTarget() (string, *int64) {
+	cur, ok := m.selectedTreeNode()
+	if !ok {
+		return "INST", nil
+	}
+	switch strings.ToUpper(strings.TrimSpace(cur.Level)) {
+	case "INST":
+		pid := cur.ID
+		return "COURSE", &pid
+	case "COURSE":
+		pid := cur.ID
+		return "SUBJECT", &pid
+	case "SUBJECT":
+		pid := cur.ID
+		return "CLASS", &pid
+	case "CLASS":
+		if cur.ParentID != nil {
+			pid := *cur.ParentID
+			return "CLASS", &pid
+		}
+		return "CLASS", nil
+	default:
+		pid := cur.ID
+		return "CLASS", &pid
+	}
 }
 
 // openAddNodeModal infere o próximo nível hierárquico (INST -> COURSE -> SUBJECT -> CLASS)
@@ -396,37 +474,19 @@ func (m *Module) openAddNodeModal() {
 	m.nodeSemesterInput.Reset()
 	m.nodeNameInput.Focus()
 	m.nodeSemesterInput.Blur()
-	m.nodeParentID = nil
+	m.nodeTargetLevel, m.nodeParentID = m.inferredNodeTarget()
+}
 
-	cur, ok := m.selectedTreeNode()
-	if !ok {
-		m.nodeTargetLevel = "INST"
-		return
-	}
-	switch strings.ToUpper(strings.TrimSpace(cur.Level)) {
-	case "INST":
-		pid := cur.ID
-		m.nodeParentID = &pid
-		m.nodeTargetLevel = "COURSE"
-	case "COURSE":
-		pid := cur.ID
-		m.nodeParentID = &pid
-		m.nodeTargetLevel = "SUBJECT"
-	case "SUBJECT":
-		pid := cur.ID
-		m.nodeParentID = &pid
-		m.nodeTargetLevel = "CLASS"
-	case "CLASS":
-		if cur.ParentID != nil {
-			pid := *cur.ParentID
-			m.nodeParentID = &pid
-		}
-		m.nodeTargetLevel = "CLASS"
-	default:
-		pid := cur.ID
-		m.nodeParentID = &pid
-		m.nodeTargetLevel = "CLASS"
-	}
+// openAddInstModal abre o modal de criação diretamente configurado para um novo nó raiz INST (RF-DOC-01).
+func (m *Module) openAddInstModal() {
+	m.modal = modalAddNode
+	m.modalField = 0
+	m.nodeNameInput.Reset()
+	m.nodeSemesterInput.Reset()
+	m.nodeNameInput.Focus()
+	m.nodeSemesterInput.Blur()
+	m.nodeParentID = nil
+	m.nodeTargetLevel = "INST"
 }
 
 // handleAddNodeModalKey gerencia preenchimento e submissão do modal de criação de nó acadêmico (RF-DOC-01, RNF-03).
@@ -445,6 +505,21 @@ func (m *Module) handleAddNodeModalKey(msg tea.KeyMsg) tea.Cmd {
 				m.nodeNameInput.Blur()
 				m.nodeSemesterInput.Focus()
 			}
+		} else if m.nodeTargetLevel == "INST" {
+			lvl, pid := m.inferredNodeTarget()
+			if lvl != "INST" {
+				m.nodeTargetLevel = lvl
+				m.nodeParentID = pid
+				m.modalField = 0
+				m.nodeNameInput.Focus()
+				m.nodeSemesterInput.Blur()
+			}
+		} else {
+			m.nodeTargetLevel = "INST"
+			m.nodeParentID = nil
+			m.modalField = 0
+			m.nodeNameInput.Focus()
+			m.nodeSemesterInput.Blur()
 		}
 		return nil
 	case tea.KeyCtrlS, tea.KeyEnter:
@@ -504,7 +579,7 @@ func (m *Module) renderAddNodeModalBody(contentWidth int) string {
 		lines = append(lines, m.nodeSemesterInput.View(m.styles, contentWidth, "Semestre (ex: 2026/2)..."))
 		lines = append(lines, "", m.styles.TextMuted.Render(components.Truncate("[Tab] Campo  [Enter] Salvar  [Esc] Cancelar", contentWidth)))
 	} else {
-		lines = append(lines, "", m.styles.TextMuted.Render(components.Truncate("[Enter] Salvar  [Esc] Cancelar", contentWidth)))
+		lines = append(lines, "", m.styles.TextMuted.Render(components.Truncate("[Tab] INST/Filho  [Enter] Salvar  [Esc] Cancelar", contentWidth)))
 	}
 	return strings.Join(lines, "\n")
 }

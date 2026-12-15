@@ -271,6 +271,13 @@ type bookmarkRemovedMsg struct {
 	err  string
 }
 
+// bookmarkJumpMsg entrega o resultado assíncrono do stat para navegação até um favorito (RF-ARQ-04, RNF-05).
+type bookmarkJumpMsg struct {
+	targetPath string
+	isDir      bool
+	err        string
+}
+
 // Module implementa contracts.WorkspaceModule e contracts.InputCaptureChecker para
 // gerenciamento de arquivos dual-pane, inspeção de discos/montagens, favoritos e
 // pré-visualização assíncrona (RF-ARQ-01 a RF-ARQ-05, RF-PSI-06).

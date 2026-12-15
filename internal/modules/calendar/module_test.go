@@ -2,10 +2,12 @@ package calendar_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -580,9 +582,47 @@ func TestCognitiveOverloadAlertAndTransitionsExcluded(t *testing.T) {
 	}
 }
 
+// pumpCalendarCmd executa tea.Cmds em goroutines enviando mensagens recebidas para msgCh até canal/fechamento.
+func pumpCalendarCmd(msgCh chan<- tea.Msg, cmd tea.Cmd) {
+	if cmd == nil {
+		return
+	}
+	go func() {
+		msg := cmd()
+		if msg == nil {
+			return
+		}
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			for _, sub := range batch {
+				pumpCalendarCmd(msgCh, sub)
+			}
+			return
+		}
+		msgCh <- msg
+	}()
+}
+
+// drainCalendarUntil processa mensagens assíncronas até que cond(mod) retorne verdadeiro ou timeout expire.
+func drainCalendarUntil(t *testing.T, mod *calendar.Module, msgCh chan tea.Msg, timeout time.Duration, cond func(*calendar.Module) bool) *calendar.Module {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for !cond(mod) {
+		select {
+		case msg := <-msgCh:
+			updated, next := mod.Update(msg)
+			mod = updated.(*calendar.Module)
+			pumpCalendarCmd(msgCh, next)
+		case <-deadline.C:
+			t.Fatalf("timeout waiting for calendar condition; view:\n%s", ui.StripANSI(mod.View(100, 30)))
+		}
+	}
+	return mod
+}
+
 // TestCrossLinksDOCLessonCompletionAndEvtTaskScheduled testa a consulta de vínculos
 // em LinkGraph, a publicação de EvtLessonCompleted via tecla 'x' apenas em blocos [DOC]
-// e o recarregamento reativo ao receber EvtTaskScheduled pelo EventBus (RF-CAL-01, RNF-04).
+// e o recarregamento reativo ao receber EvtTaskScheduled pelo EventBus sem depender de WindowSizeMsg (RF-CAL-01, RNF-04).
 func TestCrossLinksDOCLessonCompletionAndEvtTaskScheduled(t *testing.T) {
 	bus := newMockEventBus()
 	links := newMockLinkGraph()
@@ -616,13 +656,15 @@ func TestCrossLinksDOCLessonCompletionAndEvtTaskScheduled(t *testing.T) {
 		Calendar: store,
 		Links:    links,
 	})
-	mod = execCmds(t, mod, mod.Init()).(*calendar.Module)
+	t.Cleanup(mod.Close)
+
+	msgCh := make(chan tea.Msg, 32)
+	pumpCalendarCmd(msgCh, mod.Init())
 
 	// Verify Cross-Links loaded from Links.GetLinks("event", "1")
-	plain := ui.StripANSI(mod.View(100, 30))
-	if !strings.Contains(plain, "-> Plano Aula #12") {
-		t.Fatalf("expected cross-link in details panel, got:\n%s", plain)
-	}
+	mod = drainCalendarUntil(t, mod, msgCh, 2*time.Second, func(m *calendar.Module) bool {
+		return strings.Contains(ui.StripANSI(m.View(100, 30)), "-> Plano Aula #12")
+	})
 
 	// Press 'x' on DOC event -> must publish contracts.EvtLessonCompleted
 	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
@@ -643,7 +685,7 @@ func TestCrossLinksDOCLessonCompletionAndEvtTaskScheduled(t *testing.T) {
 		t.Fatalf("expected 'x' on PSI event NOT to publish EvtLessonCompleted, got %d", len(bus.Published()))
 	}
 
-	// Simulate EvtTaskScheduled from another module (e.g. Quick Capture @hoje)
+	// Simulate EvtTaskScheduled from another module (e.g. Quick Capture @hoje) without WindowSizeMsg
 	_, err := store.CreateEvent(contracts.CalendarEvent{
 		Title:     "Revisar PR #14",
 		Context:   contracts.CtxDEV,
@@ -665,17 +707,9 @@ func TestCrossLinksDOCLessonCompletionAndEvtTaskScheduled(t *testing.T) {
 		},
 	})
 
-	// Next Update tick/resize or OnFocus reloads events via tea.Cmd
-	updated, cmd := mod.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	if cmd == nil {
-		t.Fatalf("expected reload tea.Cmd after EvtTaskScheduled")
-	}
-	mod = execCmds(t, updated, cmd).(*calendar.Module)
-
-	plainAfterBus := ui.StripANSI(mod.View(100, 30))
-	if !strings.Contains(plainAfterBus, "Revisar PR #14") {
-		t.Fatalf("expected scheduled task event after EvtTaskScheduled reload:\n%s", plainAfterBus)
-	}
+	mod = drainCalendarUntil(t, mod, msgCh, 2*time.Second, func(m *calendar.Module) bool {
+		return strings.Contains(ui.StripANSI(m.View(100, 30)), "Revisar PR #14")
+	})
 }
 
 // TestICSRoundtripExportAndImportCmd testa ExportICS/ParseICS em ida e volta com caracteres
@@ -947,5 +981,470 @@ func TestArrowNavigationFormValidationConflictsAndNilStore(t *testing.T) {
 	assertRNF02(t, conflictView)
 	if !strings.Contains(ui.StripANSI(conflictView), "Conflito") {
 		t.Fatalf("expected conflict indicator for overlapping events:\n%s", ui.StripANSI(conflictView))
+	}
+}
+
+// blockingCalendarStore encapsula mockCalendarStore permitindo bloquear a primeira chamada a ListEventsBetween
+// para simular respostas assíncronas fora de ordem em loadSeq (RNF-05).
+type blockingCalendarStore struct {
+	*mockCalendarStore
+	calls     atomic.Int32
+	gateOnce  sync.Once
+	gate      chan struct{}
+	entered   chan struct{}
+	staleEvts []contracts.CalendarEvent
+}
+
+// ListEventsBetween bloqueia apenas na primeira invocação até gate ser fechado, retornando staleEvts.
+func (b *blockingCalendarStore) ListEventsBetween(start, end time.Time) ([]contracts.CalendarEvent, error) {
+	if b.calls.Add(1) == 1 {
+		close(b.entered)
+		<-b.gate
+		return append([]contracts.CalendarEvent(nil), b.staleEvts...), nil
+	}
+	return b.mockCalendarStore.ListEventsBetween(start, end)
+}
+
+// TestTimezoneNormalizationAndMonthlySidebar valida conversão .In(loc) de timestamps em outro fuso
+// nas visões diária, semanal, barra lateral mensal, pré-preenchimento do modal e EvtLessonCompleted (RF-CAL-01).
+func TestTimezoneNormalizationAndMonthlySidebar(t *testing.T) {
+	_, localOff := time.Now().Zone()
+	otherLoc := time.FixedZone("ALT5", localOff+5*3600)
+
+	localStart := todayAt(14, 0)
+	localEnd := todayAt(15, 30)
+	remoteStart := localStart.In(otherLoc)
+	remoteEnd := localEnd.In(otherLoc)
+	wantLocalHHMM := localStart.Format("15:04")
+	badRemoteHHMM := remoteStart.Format("15:04")
+	if wantLocalHHMM == badRemoteHHMM {
+		t.Fatalf("expected distinct test timezone formatting")
+	}
+
+	bus := newMockEventBus()
+	links := newMockLinkGraph()
+	links.AddMockLink("event", "1", contracts.SearchItem{
+		ID:         "lesson:42",
+		Module:     contracts.ModTeaching,
+		EntityType: "lesson",
+		Title:      "Aula Fuso",
+	})
+	store := newMockCalendarStore(contracts.CalendarEvent{
+		ID:        1,
+		Title:     "Aula Fuso",
+		Context:   contracts.CtxDOC,
+		StartTime: remoteStart,
+		EndTime:   remoteEnd,
+	})
+
+	mod := calendar.New(calendar.Config{
+		Styles:   newTestStyles(t, false),
+		Bus:      bus,
+		Calendar: store,
+		Links:    links,
+	})
+	t.Cleanup(mod.Close)
+
+	msgCh := make(chan tea.Msg, 32)
+	pumpCalendarCmd(msgCh, mod.Init())
+	mod = drainCalendarUntil(t, mod, msgCh, 2*time.Second, func(m *calendar.Module) bool {
+		return strings.Contains(ui.StripANSI(m.View(100, 30)), "Aula Fuso")
+	})
+
+	// Visão diária: timeline e painel lateral em hora local.
+	dailyPlain := ui.StripANSI(mod.View(100, 30))
+	if !strings.Contains(dailyPlain, wantLocalHHMM) || strings.Contains(dailyPlain, badRemoteHHMM+" ") {
+		t.Fatalf("expected local time %s (not %s) in daily view:\n%s", wantLocalHHMM, badRemoteHHMM, dailyPlain)
+	}
+
+	// Visão semanal.
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	weekPlain := ui.StripANSI(mod.View(100, 30))
+	if !strings.Contains(weekPlain, wantLocalHHMM) || strings.Contains(weekPlain, badRemoteHHMM+" ") {
+		t.Fatalf("expected local time %s in weekly view:\n%s", wantLocalHHMM, weekPlain)
+	}
+
+	// Visão mensal (renderMonthDaySidebar).
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+	monthPlain := ui.StripANSI(mod.View(100, 30))
+	if !strings.Contains(monthPlain, wantLocalHHMM) || strings.Contains(monthPlain, badRemoteHHMM+" ") {
+		t.Fatalf("expected local time %s in monthly sidebar:\n%s", wantLocalHHMM, monthPlain)
+	}
+
+	// Volta ao diário, abre modal 'n' (pré-preenchido com hora local) e depois marca 'x'.
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	modalPlain := ui.StripANSI(mod.View(100, 30))
+	if !strings.Contains(modalPlain, wantLocalHHMM) {
+		t.Fatalf("expected new event modal start time prefilled with %s:\n%s", wantLocalHHMM, modalPlain)
+	}
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEsc})
+
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	pub := bus.Published()
+	if len(pub) != 1 || pub[0].Topic != contracts.EvtLessonCompleted {
+		t.Fatalf("expected 1 EvtLessonCompleted, got %+v", pub)
+	}
+	lp := pub[0].Payload.(contracts.LessonCompletedPayload)
+	if lp.Date.Location() != time.Local || !lp.Date.Equal(localStart) {
+		t.Fatalf("expected EvtLessonCompleted.Date normalized to time.Local %v, got %v (loc=%v)", localStart, lp.Date, lp.Date.Location())
+	}
+}
+
+// TestConcurrentICSExportAndEmptyStoreRoundtrip valida persistência de ICSUID na exportação,
+// segurança concorrente com -race em store==nil e deduplicação em memória ao reimportar (RF-CAL-05, RNF-05).
+func TestConcurrentICSExportAndEmptyStoreRoundtrip(t *testing.T) {
+	exportDir := t.TempDir()
+	store := newMockCalendarStore(contracts.CalendarEvent{
+		ID:        1,
+		Title:     "Sem UID Inicial",
+		Context:   contracts.CtxDEV,
+		StartTime: todayAt(10, 0),
+		EndTime:   todayAt(11, 0),
+		ICSUID:    "",
+	})
+	mod := calendar.New(calendar.Config{
+		Styles:       newTestStyles(t, false),
+		Calendar:     store,
+		ICSExportDir: exportDir,
+	})
+	mod = execCmds(t, mod, mod.Init()).(*calendar.Module)
+
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	persisted := store.All()
+	if len(persisted) != 1 || persisted[0].ICSUID == "" {
+		t.Fatalf("expected export to persist non-empty ICSUID back into store, got %+v", persisted)
+	}
+	files, err := os.ReadDir(exportDir)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected 1 exported .ics file, got %v err=%v", files, err)
+	}
+	icsPath := filepath.Join(exportDir, files[0].Name())
+
+	// Reimportar na própria store não pode duplicar o evento cujo UID foi persistido.
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	mod = typeString(t, mod, icsPath)
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+	if len(store.All()) != 1 {
+		t.Fatalf("expected 1 event after re-importing exported event with persisted UID, got %d", len(store.All()))
+	}
+
+	// Store nil: exportar concorrentemente enquanto cria outro evento e depois reimportar 2x sem duplicar.
+	nilDir := t.TempDir()
+	modNil := calendar.New(calendar.Config{
+		Styles:       newTestStyles(t, false),
+		ICSExportDir: nilDir,
+	})
+	modNil = execCmds(t, modNil, modNil.Init()).(*calendar.Module)
+	modNil = sendKey(t, modNil, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	modNil = typeString(t, modNil, "Evento Memoria")
+	modNil = sendKey(t, modNil, tea.KeyMsg{Type: tea.KeyEnter})
+
+	updated, exportCmd := modNil.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	modNil = updated.(*calendar.Module)
+	if exportCmd == nil {
+		t.Fatalf("expected export Cmd")
+	}
+	doneCh := make(chan tea.Msg, 1)
+	go func() {
+		doneCh <- exportCmd()
+	}()
+	// Muta m.events em paralelo na goroutine principal para exercer cópia segura de fallbackEvents sob -race.
+	modNil = sendKey(t, modNil, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	modNil = typeString(t, modNil, "Evento Paralelo")
+	modNil = sendKey(t, modNil, tea.KeyMsg{Type: tea.KeyEnter})
+	expMsg := <-doneCh
+	updated, _ = modNil.Update(expMsg)
+	modNil = updated.(*calendar.Module)
+
+	nilFiles, err := os.ReadDir(nilDir)
+	if err != nil || len(nilFiles) != 1 {
+		t.Fatalf("expected 1 nil-store exported file, got %v err=%v", nilFiles, err)
+	}
+	nilICSPath := filepath.Join(nilDir, nilFiles[0].Name())
+
+	// Importa o arquivo gerado em outro módulo com store==nil duas vezes e garante deduplicação em memória.
+	modImpNil := calendar.New(calendar.Config{
+		Styles:       newTestStyles(t, false),
+		ICSExportDir: nilDir,
+	})
+	modImpNil = execCmds(t, modImpNil, modImpNil.Init()).(*calendar.Module)
+	for i := 0; i < 2; i++ {
+		modImpNil = sendKey(t, modImpNil, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+		if i == 0 {
+			modImpNil = sendKey(t, modImpNil, tea.KeyMsg{Type: tea.KeyCtrlU})
+			modImpNil = typeString(t, modImpNil, nilICSPath)
+		}
+		modImpNil = sendKey(t, modImpNil, tea.KeyMsg{Type: tea.KeyEnter})
+	}
+	impPlain := ui.StripANSI(modImpNil.View(100, 30))
+	if !strings.Contains(impPlain, "0 novo(s), 1 atualizados") {
+		t.Fatalf("expected in-memory UID deduplication status (0 novo(s), 1 atualizados), got:\n%s", impPlain)
+	}
+}
+
+// TestParseICSRFC5545EdgeCasesAndMonthBoundary valida TZID entre aspas, ':' em parâmetros ALTREP,
+// VALUE=DATE sem DTEND (24h), prefixo '+' em DURATION e fronteira mensal end==monthStart (RF-CAL-05).
+func TestParseICSRFC5545EdgeCasesAndMonthBoundary(t *testing.T) {
+	rawICS := strings.Join([]string{
+		"BEGIN:VCALENDAR",
+		"VERSION:2.0",
+		"BEGIN:VEVENT",
+		"UID:tzid-quoted@tui",
+		`DTSTART;TZID="America/Sao_Paulo":20261214T090000`,
+		`ATTENDEE;ALTREP="https://example.com:8443/cal":mailto:doc@tui.local`,
+		`DTEND;TZID="America/Sao_Paulo":20261214T103000`,
+		"SUMMARY:Aula TZID",
+		"END:VEVENT",
+		"BEGIN:VEVENT",
+		"UID:plus-dur-param@tui",
+		`DTSTART;X-META="https://example.com:8443/x":20261214T120000Z`,
+		"DURATION:+PT45M",
+		"SUMMARY:Duracao Mais",
+		"END:VEVENT",
+		"BEGIN:VEVENT",
+		"UID:value-date@tui",
+		"DTSTART;VALUE=DATE:20261215",
+		"SUMMARY:Dia Inteiro",
+		"END:VEVENT",
+		"END:VCALENDAR",
+	}, "\r\n") + "\r\n"
+
+	parsed, err := calendar.ParseICS(rawICS)
+	if err != nil {
+		t.Fatalf("ParseICS edge cases failed: %v", err)
+	}
+	if len(parsed) != 3 {
+		t.Fatalf("expected 3 parsed events, got %d: %+v", len(parsed), parsed)
+	}
+	if parsed[0].EndTime.Sub(parsed[0].StartTime) != 90*time.Minute {
+		t.Fatalf("expected 90m for TZID event, got %v", parsed[0].EndTime.Sub(parsed[0].StartTime))
+	}
+	if parsed[1].EndTime.Sub(parsed[1].StartTime) != 45*time.Minute {
+		t.Fatalf("expected 45m for +PT45M event, got %v", parsed[1].EndTime.Sub(parsed[1].StartTime))
+	}
+	if parsed[2].EndTime.Sub(parsed[2].StartTime) != 24*time.Hour {
+		t.Fatalf("expected 24h for VALUE=DATE without DTEND, got %v", parsed[2].EndTime.Sub(parsed[2].StartTime))
+	}
+
+	// Fronteira mensal em store==nil: evento terminado exatamente em monthStart NAO entra no novo mês.
+	now := time.Now()
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	boundaryICS := strings.Join([]string{
+		"BEGIN:VCALENDAR",
+		"VERSION:2.0",
+		"BEGIN:VEVENT",
+		"UID:prev-only@tui",
+		"DTSTART:" + monthStart.Add(-time.Hour).UTC().Format("20060102T150405Z"),
+		"DTEND:" + monthStart.UTC().Format("20060102T150405Z"),
+		"SUMMARY:BoundaryBeforeOnly",
+		"END:VEVENT",
+		"BEGIN:VEVENT",
+		"UID:cross-month@tui",
+		"DTSTART:" + monthStart.Add(-30*time.Minute).UTC().Format("20060102T150405Z"),
+		"DTEND:" + monthStart.Add(30*time.Minute).UTC().Format("20060102T150405Z"),
+		"SUMMARY:BoundaryCross",
+		"END:VEVENT",
+		"END:VCALENDAR",
+	}, "\r\n") + "\r\n"
+
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "boundary.ics")
+	if err := os.WriteFile(inPath, []byte(boundaryICS), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	mod := calendar.New(calendar.Config{
+		Styles:       newTestStyles(t, false),
+		ICSExportDir: dir,
+	})
+	mod = execCmds(t, mod, mod.Init()).(*calendar.Module)
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyCtrlU})
+	mod = typeString(t, mod, inPath)
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyEnter})
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+
+	outPath := filepath.Join(dir, fmt.Sprintf("agenda-%s.ics", now.Format("2006-01")))
+	outData, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("ReadFile exported %s: %v", outPath, err)
+	}
+	outStr := string(outData)
+	if strings.Contains(outStr, "BoundaryBeforeOnly") {
+		t.Fatalf("did NOT expect event ending at monthStart in month export:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, "BoundaryCross") {
+		t.Fatalf("expected overlapping boundary event in month export:\n%s", outStr)
+	}
+}
+
+// TestTransitionBufferOverlapAndMidnightDedup valida detecção de transição entre eventos
+// não-consecutivos quando há sobreposição e deduplicação de margem após meia-noite (RF-CAL-03).
+func TestTransitionBufferOverlapAndMidnightDedup(t *testing.T) {
+	store := newMockCalendarStore(
+		contracts.CalendarEvent{
+			ID:        1,
+			Title:     "Sessao Longa PSI",
+			Context:   contracts.CtxPSI,
+			StartTime: todayAt(9, 0),
+			EndTime:   todayAt(11, 0),
+		},
+		contracts.CalendarEvent{
+			ID:        2,
+			Title:     "Checkin Rapido DEV",
+			Context:   contracts.CtxDEV,
+			StartTime: todayAt(9, 30),
+			EndTime:   todayAt(10, 0),
+		},
+		contracts.CalendarEvent{
+			ID:        3,
+			Title:     "Aula Seguinte DOC",
+			Context:   contracts.CtxDOC,
+			StartTime: todayAt(11, 0),
+			EndTime:   todayAt(12, 0),
+		},
+		contracts.CalendarEvent{
+			ID:        4,
+			Title:     "Bloco Noturno",
+			Context:   contracts.CtxDEV,
+			StartTime: todayAt(23, 0),
+			EndTime:   todayAt(23, 0).Add(time.Hour),
+		},
+	)
+
+	mod := calendar.New(calendar.Config{
+		Styles:            newTestStyles(t, false),
+		Calendar:          store,
+		TransitionMinutes: 15,
+	})
+	mod = execCmds(t, mod, mod.Init()).(*calendar.Module)
+
+	// Mesmo com Checkin Rapido (09:30-10:00) sobreposto a Sessao Longa (09:00-11:00),
+	// a mudança PSI -> DOC às 11:00 deve acusar necessidade de transição ao selecionar o 1o evento.
+	plain := ui.StripANSI(mod.View(100, 30))
+	if !strings.Contains(plain, "[!] Transicao -> [DOC]") {
+		t.Fatalf("expected transition prompt despite overlapped shorter event:\n%s", plain)
+	}
+
+	// Navega até Bloco Noturno (23:00-00:00) e pressiona 't' duas vezes:
+	// o buffer 00:00-00:15 fica no dia seguinte, e a 2a tentativa deve deduplicar contra todo m.events.
+	for i := 0; i < 8; i++ {
+		if strings.Contains(ui.StripANSI(mod.View(100, 30)), "23:00 - 00:00") {
+			break
+		}
+		mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	}
+	if !strings.Contains(ui.StripANSI(mod.View(100, 30)), "23:00 - 00:00") {
+		t.Fatalf("failed to focus Bloco Noturno:\n%s", ui.StripANSI(mod.View(100, 30)))
+	}
+
+	beforeCount := len(store.All())
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	afterFirst := len(store.All())
+	if afterFirst != beforeCount+1 {
+		t.Fatalf("expected midnight transition buffer inserted (count %d -> %d)", beforeCount, afterFirst)
+	}
+
+	// Volta ao dia anterior ('h') e foca novamente Bloco Noturno para validar dedup em m.events.
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	for i := 0; i < 8; i++ {
+		if strings.Contains(ui.StripANSI(mod.View(100, 30)), "23:00 - 00:00") {
+			break
+		}
+		mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	}
+	if !strings.Contains(ui.StripANSI(mod.View(100, 30)), "23:00 - 00:00") {
+		t.Fatalf("failed to re-focus Bloco Noturno:\n%s", ui.StripANSI(mod.View(100, 30)))
+	}
+
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	if len(store.All()) != afterFirst {
+		t.Fatalf("expected midnight transition buffer deduplication on 2nd 't', got %d events", len(store.All()))
+	}
+	if !strings.Contains(ui.StripANSI(mod.View(100, 30)), "Margem de transicao ja existe") {
+		t.Fatalf("expected duplicate midnight transition status:\n%s", ui.StripANSI(mod.View(100, 30)))
+	}
+}
+
+// TestStaleLoadSeqIgnoredAndNavigateSelectEvent verifica descarte de respostas antigas por loadSeq
+// e seleção direta de evento em outro dia via contracts.NavigateModulePayload (RF-CAL-01, RNF-05).
+func TestStaleLoadSeqIgnoredAndNavigateSelectEvent(t *testing.T) {
+	baseStore := newMockCalendarStore(
+		contracts.CalendarEvent{
+			ID:        1,
+			Title:     "Fresh Load Event",
+			Context:   contracts.CtxDEV,
+			StartTime: todayAt(10, 0),
+			EndTime:   todayAt(11, 0),
+		},
+		contracts.CalendarEvent{
+			ID:        77,
+			Title:     "Evento Futuro Alvo",
+			Context:   contracts.CtxPSI,
+			StartTime: todayAt(15, 0).AddDate(0, 0, 2),
+			EndTime:   todayAt(16, 0).AddDate(0, 0, 2),
+		},
+	)
+	blocking := &blockingCalendarStore{
+		mockCalendarStore: baseStore,
+		gate:              make(chan struct{}),
+		entered:           make(chan struct{}),
+		staleEvts: []contracts.CalendarEvent{
+			{
+				ID:        999,
+				Title:     "Stale Load Event",
+				Context:   contracts.CtxDEV,
+				StartTime: todayAt(8, 0),
+				EndTime:   todayAt(9, 0),
+			},
+		},
+	}
+
+	mod := calendar.New(calendar.Config{
+		Styles:   newTestStyles(t, false),
+		Calendar: blocking,
+	})
+
+	// Dispara carga #1 (lenta) e aguarda entrar em ListEventsBetween.
+	initCmd := mod.Init()
+	staleMsgCh := make(chan tea.Msg, 1)
+	go func() {
+		staleMsgCh <- initCmd()
+	}()
+	<-blocking.entered
+
+	// Dispara carga #2 (rápida) via OnFocus antes de liberar #1.
+	mod = execCmds(t, mod, mod.OnFocus()).(*calendar.Module)
+	if !strings.Contains(ui.StripANSI(mod.View(100, 30)), "Fresh Load Event") {
+		t.Fatalf("expected Fresh Load Event from newer loadSeq")
+	}
+
+	// Libera carga #1 antiga e entrega a resposta obsoleta ao Update.
+	blocking.gateOnce.Do(func() { close(blocking.gate) })
+	staleMsg := <-staleMsgCh
+	updated, _ := mod.Update(staleMsg)
+	mod = updated.(*calendar.Module)
+
+	plainAfterStale := ui.StripANSI(mod.View(100, 30))
+	if strings.Contains(plainAfterStale, "Stale Load Event") || !strings.Contains(plainAfterStale, "Fresh Load Event") {
+		t.Fatalf("expected stale loadSeq response to be ignored, got:\n%s", plainAfterStale)
+	}
+
+	// Alterna para semanal e envia NavigateModulePayload select_event para ID 77 (+2 dias).
+	mod = sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	navUpdated, navCmd := mod.Update(contracts.NavigateModulePayload{
+		Target:    contracts.ModCalendar,
+		SubAction: "select_event",
+		EntityID:  "77",
+	})
+	mod = navUpdated.(*calendar.Module)
+	if navCmd != nil {
+		mod = execCmds(t, mod, navCmd).(*calendar.Module)
+	}
+	navPlain := ui.StripANSI(mod.View(100, 30))
+	if !strings.Contains(navPlain, "Evento Futuro Alvo") || !strings.Contains(navPlain, "DETALHES & TIME-BLOCKING") || !strings.Contains(mod.SubTabsHeader(), "[d]Diario*") {
+		t.Fatalf("expected select_event to jump to event #77 in daily mode (tabs=%q):\n%s", mod.SubTabsHeader(), navPlain)
 	}
 }

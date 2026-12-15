@@ -135,9 +135,19 @@ type lessonMarkedCompletedMsg struct {
 
 // gradeSavedMsg entrega as notas atualizadas da turma após persistência assíncrona (RF-DOC-04).
 type gradeSavedMsg struct {
+	classID     int64
+	grades      []contracts.StudentGrade
+	fullRefresh bool
+	err         error
+}
+
+// lessonResolvedMsg transporta a resolução assíncrona de um evento EvtLessonCompleted
+// recebido sem ClassID explícito (RF-CORE-04, RF-DOC-03).
+type lessonResolvedMsg struct {
+	payload contracts.LessonCompletedPayload
 	classID int64
-	grades  []contracts.StudentGrade
-	err     error
+	found   bool
+	warning string
 }
 
 // materialSavedMsg confirma a criação/indexação de um material didático (RF-DOC-05).
@@ -174,12 +184,14 @@ type ragSearchResultMsg struct {
 }
 
 // lineInput implementa um campo de entrada textual de linha única seguro para
-// RNF-02, com transliteração automática de acentos e cursor visual reverso.
+// RNF-02, com transliteração automática de acentos (ou preservação UTF-8 em
+// caminhos de arquivo) e cursor visual reverso.
 type lineInput struct {
-	prompt  string
-	runes   []rune
-	pos     int
-	focused bool
+	prompt       string
+	runes        []rune
+	pos          int
+	focused      bool
+	preserveUTF8 bool
 }
 
 // newLineInput cria um lineInput com o prefixo de prompt informado.
@@ -208,9 +220,23 @@ func (li *lineInput) Value() string {
 	return string(li.runes)
 }
 
-// SetValue preenche o campo após normalizar quebras de linha/tabulações e sanitizar para RNF-02.
+// SetValue preenche o campo após normalizar quebras de linha/tabulações e sanitizar para RNF-02 (ou manter UTF-8 em caminhos).
 func (li *lineInput) SetValue(s string) {
-	clean := sanitizeRNF02(strings.ReplaceAll(strings.ReplaceAll(s, "\n", " "), "\t", " "))
+	flat := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", " "), "\n", " "), "\t", " ")
+	flat = strings.ReplaceAll(flat, "\r", " ")
+	if li.preserveUTF8 {
+		cleaned := make([]rune, 0, len(flat))
+		for _, r := range flat {
+			if r < 0x20 || r == 0x7f || !unicode.IsPrint(r) {
+				continue
+			}
+			cleaned = append(cleaned, r)
+		}
+		li.runes = cleaned
+		li.pos = len(li.runes)
+		return
+	}
+	clean := sanitizeRNF02(flat)
 	li.runes = []rune(clean)
 	li.pos = len(li.runes)
 }
@@ -268,8 +294,8 @@ func (li *lineInput) Update(msg tea.KeyMsg) {
 	}
 }
 
-// insertRunes filtra caracteres de controle, translitera acentos para ASCII (RNF-02)
-// e insere o conteúdo na posição do cursor.
+// insertRunes filtra caracteres de controle, translitera acentos para ASCII (ou
+// preserva UTF-8 imprimível quando preserveUTF8 é true) e insere no cursor.
 func (li *lineInput) insertRunes(in []rune) {
 	cleaned := make([]rune, 0, len(in))
 	for _, r := range in {
@@ -278,6 +304,12 @@ func (li *lineInput) insertRunes(in []rune) {
 			continue
 		}
 		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if li.preserveUTF8 {
+			if unicode.IsPrint(r) {
+				cleaned = append(cleaned, r)
+			}
 			continue
 		}
 		if r > 0x7E {

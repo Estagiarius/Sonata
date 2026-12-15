@@ -68,8 +68,19 @@ type branchDetectedMsg struct {
 	err    error
 }
 
+// manualLookupTarget identifica qual painel originou a consulta tldr/man para rotear a resposta corretamente.
+type manualLookupTarget int
+
+const (
+	// lookupTargetManuals encaminha resultados para a sub-aba [2] Manuais.
+	lookupTargetManuals manualLookupTarget = iota
+	// lookupTargetQuick encaminha resultados para o painel TLDR/MAN do Board.
+	lookupTargetQuick
+)
+
 // manualLookupMsg contém os textos extraídos de tldr e man (ou erro gracioso) para uma consulta (RF-DEV-03, RNF-06).
 type manualLookupMsg struct {
+	target        manualLookupTarget
 	query         string
 	tldrAvailable bool
 	tldrText      string
@@ -251,8 +262,8 @@ func detectBranchCmd(dir string) tea.Cmd {
 	}
 }
 
-// prepareEditorCmd valida $EDITOR no PATH e resolve o alvo (arquivo/diretório e
-// linha) antes de emitir launchEditorMsg ou feedback gracioso (RF-DEV-02, RNF-06).
+// prepareEditorCmd valida $EDITOR no PATH (suportando argumentos com aspas) e resolve o alvo
+// (arquivo/diretório e linha) antes de emitir launchEditorMsg ou feedback gracioso (RF-DEV-02, RNF-06).
 func prepareEditorCmd(projectDir, filePath string, line int) tea.Cmd {
 	return func() tea.Msg {
 		editorEnv := strings.TrimSpace(os.Getenv("EDITOR"))
@@ -262,8 +273,8 @@ func prepareEditorCmd(projectDir, filePath string, line int) tea.Cmd {
 				message: "[!] Variavel $EDITOR nao configurada (modo headless)",
 			}
 		}
-		fields := strings.Fields(editorEnv)
-		if len(fields) == 0 {
+		fields, err := splitShellCommand(editorEnv)
+		if err != nil || len(fields) == 0 {
 			return editorFeedbackMsg{
 				ok:      false,
 				message: "[!] Variavel $EDITOR invalida",
@@ -284,6 +295,70 @@ func prepareEditorCmd(projectDir, filePath string, line int) tea.Cmd {
 			line:   line,
 		}
 	}
+}
+
+// splitShellCommand interpreta argumentos de linha de comando suportando aspas
+// simples, aspas duplas e escape por barra invertida (RF-DEV-02).
+func splitShellCommand(raw string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	for _, r := range raw {
+		switch {
+		case escaped:
+			cur.WriteRune(r)
+			escaped = false
+			inToken = true
+		case inSingle:
+			if r == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteRune(r)
+			}
+			inToken = true
+		case inDouble:
+			if r == '\\' {
+				escaped = true
+			} else if r == '"' {
+				inDouble = false
+			} else {
+				cur.WriteRune(r)
+			}
+			inToken = true
+		default:
+			switch r {
+			case '\\':
+				escaped = true
+				inToken = true
+			case '\'':
+				inSingle = true
+				inToken = true
+			case '"':
+				inDouble = true
+				inToken = true
+			case ' ', '\t', '\n', '\r':
+				if inToken {
+					args = append(args, cur.String())
+					cur.Reset()
+					inToken = false
+				}
+			default:
+				cur.WriteRune(r)
+				inToken = true
+			}
+		}
+	}
+	if escaped || inSingle || inDouble {
+		return nil, errors.New("aspas ou escape nao fechados no comando")
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
 }
 
 // resolveEditorTarget combina projectDir e filePath (expandindo ~) para obter
@@ -316,8 +391,8 @@ func resolveEditorTarget(projectDir, filePath string) string {
 	return "."
 }
 
-// buildEditorExecCmd monta o *exec.Cmd para tea.ExecProcess incluindo a flag
-// +<linha> quando o editor suporta posicionamento direto no arquivo (RF-DEV-02).
+// buildEditorExecCmd monta o *exec.Cmd para tea.ExecProcess com os.Stdin/Stdout/Stderr
+// reais conectados e incluindo +<linha> quando o editor suporta (RF-DEV-02).
 func buildEditorExecCmd(msg launchEditorMsg) *exec.Cmd {
 	args := append([]string(nil), msg.args[1:]...)
 	base := strings.ToLower(filepath.Base(msg.args[0]))
@@ -329,7 +404,11 @@ func buildEditorExecCmd(msg launchEditorMsg) *exec.Cmd {
 	if msg.target != "" {
 		args = append(args, msg.target)
 	}
-	return exec.Command(msg.args[0], args...)
+	cmd := exec.Command(msg.args[0], args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd
 }
 
 // isLineFlagEditor informa se o binário de editor aceita a sintaxe +N para ir à linha N.
@@ -345,18 +424,19 @@ func isLineFlagEditor(base string) bool {
 // lookupSystemManualCmd consulta assincronamente páginas `tldr` e `man` do
 // sistema com timeout de 3s, limpeza de overstrikes/ANSI e degradação graciosa
 // quando os utilitários não estiverem instalados (RF-DEV-03, RNF-05, RNF-06).
-func lookupSystemManualCmd(query string) tea.Cmd {
+func lookupSystemManualCmd(query string, target manualLookupTarget) tea.Cmd {
 	q := strings.TrimSpace(query)
 	return func() tea.Msg {
 		topic := sanitizeManualTopic(q)
 		if topic == "" {
 			return manualLookupMsg{
+				target: target,
 				query:  q,
 				errMsg: "Informe um comando valido para consultar man/tldr.",
 			}
 		}
 
-		res := manualLookupMsg{query: q}
+		res := manualLookupMsg{target: target, query: q}
 
 		if tldrPath, err := exec.LookPath("tldr"); err == nil {
 			res.tldrAvailable = true
@@ -376,7 +456,7 @@ func lookupSystemManualCmd(query string) tea.Cmd {
 		if manPath, err := exec.LookPath("man"); err == nil {
 			res.manAvailable = true
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			cmd := exec.CommandContext(ctx, manPath, topic)
+			cmd := exec.CommandContext(ctx, manPath, "--", topic)
 			cmd.Env = append(os.Environ(), "MANPAGER=cat", "PAGER=cat", "MANWIDTH=76", "LC_ALL=C.UTF-8", "GROFF_NO_SGR=1")
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
@@ -405,25 +485,29 @@ func lookupSystemManualCmd(query string) tea.Cmd {
 	}
 }
 
-// sanitizeManualTopic extrai o primeiro token seguro de comando (impedindo flags
-// iniciadas por '-' ou caracteres arbitrários) antes de invocar man/tldr (RF-DEV-03).
+// sanitizeManualTopic extrai o primeiro token seguro de comando, sanitiza caracteres
+// permitidos e garante início alfanumérico ASCII antes de invocar man/tldr (RF-DEV-03).
 func sanitizeManualTopic(raw string) string {
 	fields := strings.Fields(strings.TrimSpace(raw))
 	if len(fields) == 0 {
 		return ""
 	}
-	tok := fields[0]
-	if strings.HasPrefix(tok, "-") {
-		return ""
-	}
 	var b strings.Builder
-	for _, r := range tok {
+	for _, r := range fields[0] {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
 			r == '_' || r == '-' || r == '.' || r == ':' {
 			b.WriteRune(r)
 		}
 	}
-	return b.String()
+	cleaned := b.String()
+	if cleaned == "" {
+		return ""
+	}
+	first := cleaned[0]
+	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')) {
+		return ""
+	}
+	return cleaned
 }
 
 // cleanManualOutput remove overstrikes groff, sequências ANSI e normaliza quebras
@@ -437,8 +521,11 @@ func cleanManualOutput(raw string) string {
 	return strings.TrimRight(s, "\n")
 }
 
+// osc52MaxEncodedBytes limita o payload Base64 de fallback OSC 52 conforme a maioria dos terminais (74 KiB).
+const osc52MaxEncodedBytes = 74 * 1024
+
 // copyClipboardCmd copia text em background tentando `wl-copy`, depois `xclip` e,
-// por fim, emitindo sequência OSC 52 para terminais remotos via SSH (RF-DEV-04, RNF-05).
+// por fim, emitindo sequência OSC 52 (com passthrough tmux e limite 74 KiB) para SSH (RF-DEV-04, RNF-05, RNF-07).
 func copyClipboardCmd(text string, out io.Writer) tea.Cmd {
 	payload := text
 	return func() tea.Msg {
@@ -453,12 +540,21 @@ func copyClipboardCmd(text string, out io.Writer) tea.Cmd {
 			return clipboardCopiedMsg{method: "xclip"}
 		}
 
-		// Fallback SSH: emite sequência OSC 52 (\x1b]52;c;<base64>\x07) para o terminal.
+		// Fallback SSH: limita Base64 a 74 KiB e adapta DCS passthrough quando dentro de tmux.
 		encoded := base64.StdEncoding.EncodeToString([]byte(payload))
+		if len(encoded) > osc52MaxEncodedBytes {
+			return clipboardCopiedMsg{
+				method: "osc52",
+				err:    errors.New("conteudo excede limite de 74 KiB do OSC 52"),
+			}
+		}
 		osc52 := "\x1b]52;c;" + encoded + "\x07"
+		if strings.TrimSpace(os.Getenv("TMUX")) != "" {
+			osc52 = "\x1bPtmux;\x1b" + strings.ReplaceAll(osc52, "\x1b", "\x1b\x1b") + "\x1b\\"
+		}
 		dest := out
 		if dest == nil {
-			dest = os.Stdout
+			dest = io.Discard
 		}
 		_, err := io.WriteString(dest, osc52)
 		if err != nil {

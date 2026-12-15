@@ -29,6 +29,7 @@ type lsblkOutput struct {
 // lsblkRawDevice representa um dispositivo de bloco ou partição filha no JSON de `lsblk` (RF-ARQ-03).
 type lsblkRawDevice struct {
 	Name       string           `json:"name"`
+	Path       string           `json:"path"`
 	Mountpoint *string          `json:"mountpoint"`
 	Size       json.RawMessage  `json:"size"`
 	FSSize     json.RawMessage  `json:"fssize"`
@@ -39,7 +40,7 @@ type lsblkRawDevice struct {
 
 // defaultLsblkRunner executa `lsblk -J` respeitando o contexto para detecção de dispositivos sem travar a UI (RF-ARQ-03, RNF-05).
 func defaultLsblkRunner(ctx context.Context) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "lsblk", "-J", "-o", "NAME,MOUNTPOINT,SIZE,FSSIZE,FSUSED,FSUSE%")
+	cmd := exec.CommandContext(ctx, "lsblk", "-J", "-o", "NAME,PATH,MOUNTPOINT,SIZE,FSSIZE,FSUSED,FSUSE%")
 	return cmd.Output()
 }
 
@@ -186,12 +187,17 @@ func parseLsblkJSON(raw []byte, vaultMount string) ([]diskEntry, error) {
 			}
 
 			name := strings.TrimSpace(sanitizeSingleLine(d.Name))
-			if name == "" {
-				continue
-			}
-			devPath := name
-			if !strings.HasPrefix(devPath, "/") {
-				devPath = "/dev/" + name
+			devPath := strings.TrimSpace(sanitizeSingleLine(d.Path))
+			if devPath == "" {
+				if name == "" {
+					continue
+				}
+				devPath = name
+				if !strings.HasPrefix(devPath, "/") {
+					devPath = "/dev/" + name
+				}
+			} else if name == "" {
+				name = filepath.Base(devPath)
 			}
 
 			cleanMP := ""
@@ -202,9 +208,7 @@ func parseLsblkJSON(raw []byte, vaultMount string) ([]diskEntry, error) {
 			sizeStr := parseLsblkSizeField(d.Size)
 			fsSizeStr := parseLsblkSizeField(d.FSSize)
 			fsUsedStr := parseLsblkSizeField(d.FSUsed)
-			pctStr := parseLsblkSizeField(d.FSUsePct)
-
-			pct := parsePercent(pctStr)
+			pct := parseLsblkPercentField(d.FSUsePct)
 			mounted := cleanMP != ""
 			isVault := mounted && isMountVault(cleanMP, vaultMount)
 
@@ -256,6 +260,29 @@ func parseLsblkSizeField(raw json.RawMessage) string {
 		return humanBytes(uint64(f))
 	}
 	return ""
+}
+
+// parseLsblkPercentField interpreta o campo fsuse% do lsblk tanto como string ("48%") quanto como número JSON (48).
+func parseLsblkPercentField(raw json.RawMessage) float64 {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return parsePercent(s)
+	}
+	var f float64
+	if err := json.Unmarshal(raw, &f); err == nil {
+		if f < 0 {
+			return 0
+		}
+		if f > 100 {
+			return 100
+		}
+		return f
+	}
+	return 0
 }
 
 // parsePercent converte texto percentual (ex.: "48%") em float64 limitado a [0, 100].
@@ -497,27 +524,127 @@ func isMountVault(mountpoint, vaultMount string) bool {
 	return filepath.Clean(mountpoint) == filepath.Clean(vaultMount)
 }
 
-// isInsideVault verifica se path equivale ou reside dentro de vaultMountPoint, resolvendo symlinks
-// no disco para impedir vazamento indireto. Arquivos dentro do Cofre Clínico NUNCA podem ser
-// indexados no SearchRegistry global (RF-PSI-01, RF-PSI-06).
+// isInsideVault verifica se path equivale ou reside dentro de vaultMountPoint, normalizando
+// caminhos absolutos e percorrendo toda a cadeia de symlinks (inclusive em diretórios pais
+// ou alvos com cofre desmontado, falhando de modo fechado em loops ou erros de leitura) (RF-PSI-01, RF-PSI-06).
 func isInsideVault(path, vaultMountPoint string) bool {
 	if strings.TrimSpace(path) == "" || strings.TrimSpace(vaultMountPoint) == "" {
 		return false
 	}
-	cleanVault := filepath.Clean(vaultMountPoint)
-	cleanPath := filepath.Clean(path)
-	if checkPrefixPath(cleanPath, cleanVault) {
-		return true
+	absVault, err := filepath.Abs(vaultMountPoint)
+	if err != nil {
+		absVault = filepath.Clean(vaultMountPoint)
 	}
-	// Resolve symlinks quando os caminhos existem no disco para bloquear atalhos apontando ao cofre.
-	if resVault, errV := filepath.EvalSymlinks(cleanVault); errV == nil {
-		if resPath, errP := filepath.EvalSymlinks(cleanPath); errP == nil {
-			if checkPrefixPath(resPath, resVault) {
+	absVault = filepath.Clean(absVault)
+
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = filepath.Clean(path)
+	}
+	absPath = filepath.Clean(absPath)
+
+	vaultVariants := []string{absVault}
+	if rv, rErr := resolveExistingForVault(absVault); rErr == nil && rv != "" && rv != absVault {
+		vaultVariants = append(vaultVariants, rv)
+	}
+
+	cur := absPath
+	seen := make(map[string]bool)
+	for hop := 0; hop < 40; hop++ {
+		for _, v := range vaultVariants {
+			if checkPrefixPath(cur, v) {
 				return true
 			}
 		}
+		if seen[cur] {
+			return true
+		}
+		seen[cur] = true
+
+		next, followed, lErr := resolveFirstSymlinkStep(cur)
+		if lErr != nil {
+			return true
+		}
+		if !followed {
+			return false
+		}
+		cur = filepath.Clean(next)
 	}
-	return false
+	return true
+}
+
+// resolveExistingForVault normaliza os prefixos existentes de vaultPath através de symlinks
+// mesmo quando o diretório final de montagem não existe (cofre desmontado).
+func resolveExistingForVault(vaultPath string) (string, error) {
+	cur := filepath.Clean(vaultPath)
+	seen := make(map[string]bool)
+	for hop := 0; hop < 40; hop++ {
+		if seen[cur] {
+			return "", errors.New("symlink loop")
+		}
+		seen[cur] = true
+		next, followed, err := resolveFirstSymlinkStep(cur)
+		if err != nil {
+			return "", err
+		}
+		if !followed {
+			return cur, nil
+		}
+		cur = filepath.Clean(next)
+	}
+	return "", errors.New("too many symlinks")
+}
+
+// resolveFirstSymlinkStep localiza o primeiro componente symlink ao longo de p,
+// resolvendo seu alvo mesmo se os segmentos seguintes apontarem a destino inexistente.
+func resolveFirstSymlinkStep(p string) (string, bool, error) {
+	clean := filepath.Clean(p)
+	if clean == string(filepath.Separator) || clean == "." {
+		return clean, false, nil
+	}
+	trimmed := strings.TrimPrefix(clean, string(filepath.Separator))
+	if trimmed == "" {
+		return clean, false, nil
+	}
+	parts := strings.Split(trimmed, string(filepath.Separator))
+	acc := ""
+	if filepath.IsAbs(clean) {
+		acc = string(filepath.Separator)
+	}
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		if acc == string(filepath.Separator) {
+			acc = string(filepath.Separator) + part
+		} else if acc == "" {
+			acc = part
+		} else {
+			acc = acc + string(filepath.Separator) + part
+		}
+		info, err := os.Lstat(acc)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return clean, false, nil
+			}
+			return "", false, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, rErr := os.Readlink(acc)
+			if rErr != nil {
+				return "", false, rErr
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(acc), target)
+			}
+			if i+1 < len(parts) {
+				rest := filepath.Join(parts[i+1:]...)
+				return filepath.Clean(filepath.Join(target, rest)), true, nil
+			}
+			return filepath.Clean(target), true, nil
+		}
+	}
+	return clean, false, nil
 }
 
 // checkPrefixPath verifica com segurança de fronteira de diretório se cleanPath está contido em cleanVault.

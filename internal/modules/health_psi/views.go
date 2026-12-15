@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"tui-workspace/internal/contracts"
 	"tui-workspace/internal/ui/components"
@@ -181,7 +182,7 @@ func (m *Module) renderUnlockedView(width, height int) string {
 	patientCodePreview := m.patientCodeInput.RenderWithCursor(26, true, "PCT-025")
 	patientStatus := patientStatuses[m.patientStatusIdx]
 	editorText := m.evolutionEditor.RenderWithCursor()
-	editorCursorLine := m.evolutionEditor.CursorLine()
+	editorMarked := m.evolutionEditor.RenderWithSentinel()
 	editingID := m.editingSessionID
 	recentHealth := append([]contracts.HealthPersonalLog(nil), m.recentHealthLogs...)
 	var todayHealth *contracts.HealthPersonalLog
@@ -200,60 +201,61 @@ func (m *Module) renderUnlockedView(width, height int) string {
 
 	leftW, rightW := computeSplitWidths(width)
 
-	// Narrow terminal fallback (< 44 cols): render only focused pane.
+	var base string
+	// Narrow terminal fallback (< 44 cols): render only focused pane, preserving modal overlay below.
 	if leftW == 0 {
 		if paneFocus == focusPatients && mode != clinicalModeEditEvolution {
 			healthH := minInt(6, maxInt(4, height/2))
 			patH := height - healthH
-			leftCol := lipgloss.JoinVertical(
+			base = lipgloss.JoinVertical(
 				lipgloss.Left,
 				m.renderPatientsCard(patients, selectedPatIdx, width, patH, true),
 				m.renderTodayHealthCard(recentHealth, todayHealth, width, healthH),
 			)
-			return leftCol
+		} else {
+			base = m.renderEvolutionCard(patients, selectedPatIdx, sessions, selectedSessIdx, zenScroll, mode, editorText, editorMarked, editingID, statusMsg, errMsg, width, height, true)
 		}
-		return m.renderEvolutionCard(patients, selectedPatIdx, sessions, selectedSessIdx, zenScroll, mode, editorText, editorCursorLine, editingID, statusMsg, errMsg, width, height, true)
-	}
-
-	healthCardH := 6
-	if height >= 18 {
-		healthCardH = 7
-	} else if height < 12 {
-		healthCardH = maxInt(3, height/2)
-	}
-	patientsCardH := height - healthCardH
-	if patientsCardH < 3 {
-		patientsCardH = 3
-		healthCardH = maxInt(0, height-patientsCardH)
-	}
-
-	patientsCard := m.renderPatientsCard(patients, selectedPatIdx, leftW, patientsCardH, paneFocus == focusPatients && mode == clinicalModeBrowse)
-	var leftCol string
-	if healthCardH > 0 {
-		healthCard := m.renderTodayHealthCard(recentHealth, todayHealth, leftW, healthCardH)
-		leftCol = lipgloss.JoinVertical(lipgloss.Left, patientsCard, healthCard)
 	} else {
-		leftCol = patientsCard
+		healthCardH := 6
+		if height >= 18 {
+			healthCardH = 7
+		} else if height < 12 {
+			healthCardH = maxInt(3, height/2)
+		}
+		patientsCardH := height - healthCardH
+		if patientsCardH < 3 {
+			patientsCardH = 3
+			healthCardH = maxInt(0, height-patientsCardH)
+		}
+
+		patientsCard := m.renderPatientsCard(patients, selectedPatIdx, leftW, patientsCardH, paneFocus == focusPatients && mode == clinicalModeBrowse)
+		var leftCol string
+		if healthCardH > 0 {
+			healthCard := m.renderTodayHealthCard(recentHealth, todayHealth, leftW, healthCardH)
+			leftCol = lipgloss.JoinVertical(lipgloss.Left, patientsCard, healthCard)
+		} else {
+			leftCol = patientsCard
+		}
+
+		rightCard := m.renderEvolutionCard(
+			patients,
+			selectedPatIdx,
+			sessions,
+			selectedSessIdx,
+			zenScroll,
+			mode,
+			editorText,
+			editorMarked,
+			editingID,
+			statusMsg,
+			errMsg,
+			rightW,
+			height,
+			paneFocus == focusEvolution || mode == clinicalModeEditEvolution,
+		)
+
+		base = lipgloss.JoinHorizontal(lipgloss.Top, leftCol, " ", rightCard)
 	}
-
-	rightCard := m.renderEvolutionCard(
-		patients,
-		selectedPatIdx,
-		sessions,
-		selectedSessIdx,
-		zenScroll,
-		mode,
-		editorText,
-		editorCursorLine,
-		editingID,
-		statusMsg,
-		errMsg,
-		rightW,
-		height,
-		paneFocus == focusEvolution || mode == clinicalModeEditEvolution,
-	)
-
-	base := lipgloss.JoinHorizontal(lipgloss.Top, leftCol, " ", rightCard)
 
 	if mode == clinicalModeNewPatient {
 		modalW := minInt(54, maxInt(28, width-6))
@@ -394,7 +396,7 @@ func (m *Module) renderEvolutionCard(
 	zenScroll int,
 	mode clinicalMode,
 	editorText string,
-	editorCursorLine int,
+	editorMarked string,
 	editingID int64,
 	statusMsg string,
 	errMsg string,
@@ -429,16 +431,25 @@ func (m *Module) renderEvolutionCard(
 		if sessLabel == "" {
 			sessLabel = "Editando Evolucao Clinica"
 		}
-		zenContent = strings.Join([]string{
-			sessLabel,
-			divider,
-			editorText,
-			"",
-			divider,
-			"[Ctrl+S] Salvar Evolucao   [Esc] Cancelar",
-		}, "\n")
+		var bodyParts []string
+		bodyParts = append(bodyParts, sessLabel, divider, editorText)
+		if errMsg != "" {
+			bodyParts = append(bodyParts, "", "[!] "+sanitizeRNF02(errMsg))
+		}
+		bodyParts = append(bodyParts, "", divider, "[Ctrl+S] Salvar Evolucao   [Esc] Cancelar")
+		zenContent = strings.Join(bodyParts, "\n")
+
+		markedDoc := strings.Join([]string{sessLabel, divider, editorMarked}, "\n")
+		wrappedLines := strings.Split(ansi.Wrap(markedDoc, colWidth, ""), "\n")
+		cursorRow := 2
+		for idx, wl := range wrappedLines {
+			if strings.Contains(wl, "\x1b[7m_\x1b[0m") {
+				cursorRow = idx
+				break
+			}
+		}
 		effectiveScroll = 0
-		if cursorRow := 2 + editorCursorLine; innerH > 5 && cursorRow >= innerH-3 {
+		if innerH > 5 && cursorRow >= innerH-3 {
 			effectiveScroll = cursorRow - (innerH - 4)
 		}
 	} else if activePatient == nil {

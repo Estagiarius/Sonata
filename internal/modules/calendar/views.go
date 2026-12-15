@@ -145,7 +145,8 @@ func (m *Module) formatTimelineRow(row timelineRow, selected bool, innerW int) s
 	if selected {
 		prefix = "> "
 	}
-	timeStr := row.startTime.Format("15:04")
+	loc := m.localLoc()
+	timeStr := row.startTime.In(loc).Format("15:04")
 
 	if row.isSlot {
 		head := prefix + timeStr + " "
@@ -228,6 +229,7 @@ func (m *Module) renderDetailsContent(rows []timelineRow, cursor int, metrics da
 	if innerW < 4 || innerH <= 0 {
 		return ""
 	}
+	loc := m.localLoc()
 
 	var lines []string
 	var selRow *timelineRow
@@ -245,7 +247,7 @@ func (m *Module) renderDetailsContent(rows []timelineRow, cursor int, metrics da
 		}
 		lines = append(lines, m.styles.TextPrimary.Bold(true).Render(components.Truncate(sanitizeRNF02(ev.Title), innerW)))
 		dur := formatDurationCompact(ev.EndTime.Sub(ev.StartTime))
-		timeRange := fmt.Sprintf("%s - %s (%s)", ev.StartTime.Format("15:04"), ev.EndTime.Format("15:04"), dur)
+		timeRange := fmt.Sprintf("%s - %s (%s)", ev.StartTime.In(loc).Format("15:04"), ev.EndTime.In(loc).Format("15:04"), dur)
 		lines = append(lines, m.styles.TextSecondary.Render(components.Truncate(timeRange, innerW)))
 
 		ctxDesc := contextDescription(normCtx, ev.IsTransitionBuffer)
@@ -268,7 +270,7 @@ func (m *Module) renderDetailsContent(rows []timelineRow, cursor int, metrics da
 	} else if selRow != nil && selRow.isSlot {
 		dur := formatDurationCompact(selRow.endTime.Sub(selRow.startTime))
 		lines = append(lines, m.styles.TextMuted.Render("Horario livre"))
-		lines = append(lines, m.styles.TextSecondary.Render(components.Truncate(fmt.Sprintf("%s - %s (%s)", selRow.startTime.Format("15:04"), selRow.endTime.Format("15:04"), dur), innerW)))
+		lines = append(lines, m.styles.TextSecondary.Render(components.Truncate(fmt.Sprintf("%s - %s (%s)", selRow.startTime.In(loc).Format("15:04"), selRow.endTime.In(loc).Format("15:04"), dur), innerW)))
 		lines = append(lines, m.styles.TextMuted.Render(components.Truncate("[n] Agendar neste horario", innerW)))
 	} else {
 		lines = append(lines, m.styles.TextMuted.Render("(Nenhum evento)"))
@@ -460,9 +462,9 @@ func (m *Module) viewWeekly(width, height int) string {
 
 			var line1 string
 			if cw >= 11 {
-				line1 = prefix + ev.StartTime.Format("15:04") + " " + badge
+				line1 = prefix + ev.StartTime.In(m.localLoc()).Format("15:04") + " " + badge
 			} else {
-				line1 = prefix + ev.StartTime.Format("15:04") + badge
+				line1 = prefix + ev.StartTime.In(m.localLoc()).Format("15:04") + badge
 			}
 			line1 = padASCII(components.Truncate(line1, cw), cw)
 
@@ -521,7 +523,7 @@ func (m *Module) viewWeekly(width, height int) string {
 		if len(selEvs) > 0 {
 			evIdx := m.clampDayEventCursor(selEvs)
 			ev := selEvs[evIdx]
-			evDetail = fmt.Sprintf("%s %s %s", ev.StartTime.Format("15:04"), m.styles.ContextBadge(normalizeContextCode(ev.Context, ev.IsTransitionBuffer)), sanitizeRNF02(ev.Title))
+			evDetail = fmt.Sprintf("%s %s %s", ev.StartTime.In(m.localLoc()).Format("15:04"), m.styles.ContextBadge(normalizeContextCode(ev.Context, ev.IsTransitionBuffer)), sanitizeRNF02(ev.Title))
 		}
 		if status := m.renderInlineStatusPlain(); status != "" {
 			evDetail = status
@@ -680,7 +682,7 @@ func (m *Module) renderMonthDaySidebar(innerW, innerH int) string {
 			if ev.IsTransitionBuffer {
 				badge = "[---]"
 			}
-			text := fmt.Sprintf("%s%s %s %s", prefix, ev.StartTime.Format("15:04"), badge, sanitizeRNF02(ev.Title))
+			text := fmt.Sprintf("%s%s %s %s", prefix, ev.StartTime.In(m.localLoc()).Format("15:04"), badge, sanitizeRNF02(ev.Title))
 			text = components.Truncate(text, innerW)
 			if i == selIdx {
 				lines = append(lines, m.styles.SelectedRow.Render(padASCII(text, innerW)))

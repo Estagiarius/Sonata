@@ -1001,3 +1001,100 @@ func TestScrollingAndPomodoroFallbackAndRootStatfs(t *testing.T) {
 	}
 	t.Logf("80x24:\n%s\n100x30:\n%s", plain80Inbox, plain100)
 }
+
+// TestTimezoneClippingStaleVaultAndPomodoroOrder valida os bugs corrigidos:
+// horários exibidos no fuso local em vez de UTC, recorte de eventos multi-dia
+// em totalWorkloadHours, carga stale incapaz de reverter EvtVaultLocked e
+// preservação do Pomodoro mais recente drenado antes de busEventMsg.
+func TestTimezoneClippingStaleVaultAndPomodoroOrder(t *testing.T) {
+	loc := time.FixedZone("BRT", -3*3600)
+	nowLocal := time.Date(2026, 12, 14, 10, 0, 0, 0, loc)
+
+	bus := newMockBus()
+	vault := &mockVault{status: contracts.VaultUnlocked}
+	cal := &mockCalendarStore{
+		events: []contracts.CalendarEvent{
+			{
+				ID:      1,
+				Title:   "Evento UTC",
+				Context: contracts.CtxPSI,
+				// 12:00 UTC equivale a 09:00 BRT (-03:00).
+				StartTime: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+				EndTime:   time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC),
+			},
+			{
+				ID:      2,
+				Title:   "Viagem multi-dia",
+				Context: contracts.CtxPESSOAL,
+				// Atravessa 3 dias (72h no total), mas apenas 2h pertencem a 2026-12-14 (22:00..00:00 BRT).
+				StartTime: time.Date(2026, 12, 14, 22, 0, 0, 0, loc),
+				EndTime:   time.Date(2026, 12, 17, 22, 0, 0, 0, loc),
+			},
+		},
+	}
+
+	m := New(Config{
+		Styles:   newTestStyles(t, false),
+		Bus:      bus,
+		Calendar: cal,
+		Vault:    vault,
+	})
+	m.nowFn = func() time.Time { return nowLocal }
+
+	// Dispara carga #1 com cofre destrancado.
+	cmd1 := m.nextLoadDataCmd()
+	staleMsg := cmd1()
+
+	// Antes de carga #1 ser processada no Update, chega EvtVaultLocked pelo EventBus.
+	vault.SetStatus(contracts.VaultLocked)
+	bus.Publish(contracts.DomainEvent{
+		Topic:  contracts.EvtVaultLocked,
+		Source: contracts.ModHealthPsi,
+	})
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	if m.vaultStatus != contracts.VaultLocked {
+		t.Fatalf("expected VaultLocked immediately after EvtVaultLocked, got %v", m.vaultStatus)
+	}
+
+	// Entrega a resposta stale da carga #1: NÃO pode reverter m.vaultStatus para VaultUnlocked.
+	m.Update(staleMsg)
+	if m.vaultStatus != contracts.VaultLocked {
+		t.Fatalf("stale dashboardDataMsg reverted vaultStatus to %v, want VaultLocked", m.vaultStatus)
+	}
+
+	// Executa carga atualizada normal e checa horário BRT (09:00) e recorte multi-dia (2h + 2h = 4.0h).
+	execNonBlockingCmd(t, m, m.OnFocus())
+	plain := ui.StripANSI(m.View(100, 30))
+	if !strings.Contains(plain, "09:00 [PSI] Evento UTC") {
+		t.Fatalf("expected event time converted to local BRT (09:00), got:\n%s", plain)
+	}
+	if !strings.Contains(plain, "Carga: 4.0h / 8.0h [OK]") {
+		t.Fatalf("expected clipped workload 4.0h (not 74h), got:\n%s", plain)
+	}
+
+	// Verifica que um Pomodoro mais recente enfileirado via bus vence snapshot antigo de busEventMsg.
+	bus.Publish(contracts.DomainEvent{
+		Topic:  contracts.EvtPomodoroUpdated,
+		Source: contracts.ModTDAH,
+		Payload: contracts.PomodoroStatusPayload{
+			Running:       false,
+			ActiveTitle:   "Novo estado pausado",
+			RemainingSecs: 900,
+			TotalSecs:     1500,
+			Phase:         "FOCUS",
+		},
+	})
+	m.Update(busEventMsg{
+		hasPomodoro: true,
+		pomodoro: contracts.PomodoroStatusPayload{
+			Running:       true,
+			ActiveTitle:   "Snapshot antigo ativo",
+			RemainingSecs: 1400,
+			TotalSecs:     1500,
+			Phase:         "FOCUS",
+		},
+	})
+	if m.pomodoro.Running || m.pomodoro.ActiveTitle != "Novo estado pausado" {
+		t.Fatalf("stale busEventMsg overwrote newer drained Pomodoro: %+v", m.pomodoro)
+	}
+}

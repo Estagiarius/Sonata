@@ -40,7 +40,7 @@ func ExportICS(events []contracts.CalendarEvent) string {
 		"CALSCALE:GREGORIAN",
 	)
 
-	for idx, ev := range sorted {
+	for _, ev := range sorted {
 		start := ev.StartTime
 		if start.IsZero() {
 			start = time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -52,7 +52,7 @@ func ExportICS(events []contracts.CalendarEvent) string {
 
 		uid := strings.TrimSpace(ev.ICSUID)
 		if uid == "" {
-			uid = fmt.Sprintf("tui-ws-%d-%d-%s@local", ev.ID, idx+1, start.UTC().Format("20060102T150405Z"))
+			uid = fallbackEventICSUID(ev, start)
 		}
 
 		summary := strings.TrimSpace(ev.Title)
@@ -95,7 +95,8 @@ func ExportICS(events []contracts.CalendarEvent) string {
 
 // ParseICS decodifica um payload iCalendar RFC 5545 em registros contracts.CalendarEvent.
 // Desdobra linhas continuadas, ignora subcomponentes aninhados (como VALARM), resolve
-// DTSTART/DTEND/DURATION/TZID e preserva contexto e margem de transição (RF-CAL-05).
+// DTSTART/DTEND/DURATION/TZID (inclusive parâmetros com aspas e VALUE=DATE) e preserva
+// contexto e margem de transição (RF-CAL-05).
 func ParseICS(data string) ([]contracts.CalendarEvent, error) {
 	if strings.TrimSpace(data) == "" {
 		return nil, errors.New("empty ics input")
@@ -111,6 +112,7 @@ func ParseICS(data string) ([]contracts.CalendarEvent, error) {
 		cur         contracts.CalendarEvent
 		hasStart    bool
 		hasEnd      bool
+		startIsDate bool
 		durVal      time.Duration
 		hasDur      bool
 		events      []contracts.CalendarEvent
@@ -150,6 +152,7 @@ func ParseICS(data string) ([]contracts.CalendarEvent, error) {
 			cur = contracts.CalendarEvent{}
 			hasStart = false
 			hasEnd = false
+			startIsDate = false
 			durVal = 0
 			hasDur = false
 			continue
@@ -165,6 +168,9 @@ func ParseICS(data string) ([]contracts.CalendarEvent, error) {
 			if !hasEnd {
 				if hasDur && durVal > 0 {
 					cur.EndTime = cur.StartTime.Add(durVal)
+				} else if startIsDate {
+					// Eventos VALUE=DATE sem DTEND/DURATION duram exatamente 1 dia (RFC 5545 §3.6.1).
+					cur.EndTime = cur.StartTime.AddDate(0, 0, 1)
 				} else {
 					cur.EndTime = cur.StartTime.Add(time.Hour)
 				}
@@ -201,20 +207,21 @@ func ParseICS(data string) ([]contracts.CalendarEvent, error) {
 			continue
 		}
 
-		colonIdx := strings.IndexByte(rawLine, ':')
-		if colonIdx < 0 {
+		propPart, valPart, ok := splitICSContentLine(rawLine)
+		if !ok {
 			continue
 		}
-		propPart := rawLine[:colonIdx]
-		valPart := rawLine[colonIdx+1:]
 
-		propTokens := strings.Split(propPart, ";")
+		propTokens := splitICSQuoted(propPart, ';')
 		propName := strings.ToUpper(strings.TrimSpace(propTokens[0]))
 		params := make(map[string]string)
 		for _, tok := range propTokens[1:] {
 			if eq := strings.IndexByte(tok, '='); eq > 0 {
 				k := strings.ToUpper(strings.TrimSpace(tok[:eq]))
 				v := strings.TrimSpace(tok[eq+1:])
+				if len(v) >= 2 && strings.HasPrefix(v, "\"") && strings.HasSuffix(v, "\"") {
+					v = v[1 : len(v)-1]
+				}
 				params[k] = v
 			}
 		}
@@ -225,11 +232,12 @@ func ParseICS(data string) ([]contracts.CalendarEvent, error) {
 		case "SUMMARY":
 			cur.Title = unescapeICSText(valPart)
 		case "DTSTART":
-			ts, _, err := parseICSDateTime(valPart, params)
+			ts, dateOnly, err := parseICSDateTime(valPart, params)
 			if err != nil {
 				return nil, fmt.Errorf("line %d: invalid DTSTART %q: %w", lineNum+1, valPart, err)
 			}
 			cur.StartTime = ts
+			startIsDate = dateOnly || strings.EqualFold(params["VALUE"], "DATE")
 			hasStart = true
 		case "DTEND":
 			ts, _, err := parseICSDateTime(valPart, params)
@@ -389,9 +397,10 @@ func parseICSDateTime(raw string, params map[string]string) (time.Time, bool, er
 	return time.Time{}, false, fmt.Errorf("unsupported datetime format %q", v)
 }
 
-// parseICSDuration converte strings de duração ISO 8601 / RFC 5545 (ex.: PT45M, P1DT2H) em time.Duration (RF-CAL-05).
+// parseICSDuration converte strings de duração ISO 8601 / RFC 5545 (ex.: PT45M, +PT45M, P1DT2H) em time.Duration (RF-CAL-05).
 func parseICSDuration(raw string) (time.Duration, error) {
 	v := strings.ToUpper(strings.TrimSpace(raw))
+	v = strings.TrimPrefix(v, "+")
 	if !strings.HasPrefix(v, "P") {
 		return 0, errors.New("invalid duration")
 	}
@@ -447,9 +456,11 @@ func parseICSDuration(raw string) (time.Duration, error) {
 	return total, nil
 }
 
-// exportICSCmd gera um tea.Cmd assíncrono que coleta os eventos do mês, serializa via ExportICS
+// exportICSCmd gera um tea.Cmd assíncrono que coleta os eventos do mês, garante ICSUID
+// persistido para evitar duplicações em reimportações, serializa via ExportICS
 // e grava o arquivo agenda-YYYY-MM.ics em exportDir sem travar a UI (RF-CAL-05, RNF-05).
 func exportICSCmd(store contracts.CalendarStore, fallbackEvents []contracts.CalendarEvent, exportDir string, date time.Time) tea.Cmd {
+	fallbackCopy := append([]contracts.CalendarEvent(nil), fallbackEvents...)
 	return func() tea.Msg {
 		monthStart := time.Date(date.Year(), date.Month(), 1, 0, 0, 0, 0, date.Location())
 		monthEnd := monthStart.AddDate(0, 1, 0)
@@ -460,10 +471,25 @@ func exportICSCmd(store contracts.CalendarStore, fallbackEvents []contracts.Cale
 			if err != nil {
 				return calendarErrMsg{err: fmt.Errorf("listar eventos para exportar: %w", err)}
 			}
+			for i := range listed {
+				if strings.TrimSpace(listed[i].ICSUID) == "" {
+					listed[i].ICSUID = fallbackEventICSUID(listed[i], listed[i].StartTime)
+					_ = store.UpdateEvent(listed[i])
+				}
+			}
 			events = listed
 		} else {
-			for _, ev := range fallbackEvents {
-				if !ev.EndTime.Before(monthStart) && ev.StartTime.Before(monthEnd) {
+			for _, ev := range fallbackCopy {
+				end := ev.EndTime
+				if end.IsZero() {
+					end = ev.StartTime
+				}
+				instantInMonth := end.Equal(ev.StartTime) && !ev.StartTime.Before(monthStart) && ev.StartTime.Before(monthEnd)
+				overlapsMonth := end.After(monthStart) && ev.StartTime.Before(monthEnd)
+				if instantInMonth || overlapsMonth {
+					if strings.TrimSpace(ev.ICSUID) == "" {
+						ev.ICSUID = fallbackEventICSUID(ev, ev.StartTime)
+					}
 					events = append(events, ev)
 				}
 			}
@@ -551,4 +577,65 @@ func importICSCmd(store contracts.CalendarStore, path string) tea.Cmd {
 			updated:  updatedCount,
 		}
 	}
+}
+
+// fallbackEventICSUID gera um UID iCalendar estável independente da posição na lista,
+// permitindo idempotência em reimportações mesmo após novos eventos no mês (RF-CAL-05).
+func fallbackEventICSUID(ev contracts.CalendarEvent, start time.Time) string {
+	if start.IsZero() {
+		start = ev.StartTime
+	}
+	if start.IsZero() {
+		start = time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)
+	}
+	var h uint32 = 2166136261
+	for _, s := range []string{ev.Title, ev.Context, start.UTC().Format(time.RFC3339Nano), ev.EndTime.UTC().Format(time.RFC3339Nano)} {
+		for i := 0; i < len(s); i++ {
+			h ^= uint32(s[i])
+			h *= 16777619
+		}
+		h ^= 0xff
+		h *= 16777619
+	}
+	if ev.ID > 0 {
+		return fmt.Sprintf("tui-ws-%d-%08x-%s@local", ev.ID, h, start.UTC().Format("20060102T150405Z"))
+	}
+	return fmt.Sprintf("tui-ws-mem-%08x-%s@local", h, start.UTC().Format("20060102T150405Z"))
+}
+
+// splitICSContentLine divide uma linha RFC 5545 em nome+parâmetros e valor usando o
+// primeiro ':' fora de aspas duplas (evitando quebrar URLs ou TZIDs entre aspas).
+func splitICSContentLine(rawLine string) (string, string, bool) {
+	inQuotes := false
+	for i := 0; i < len(rawLine); i++ {
+		switch rawLine[i] {
+		case '"':
+			inQuotes = !inQuotes
+		case ':':
+			if !inQuotes {
+				return rawLine[:i], rawLine[i+1:], true
+			}
+		}
+	}
+	return "", "", false
+}
+
+// splitICSQuoted separa uma string pelo delimitador sep ignorando ocorrências dentro de aspas duplas.
+func splitICSQuoted(s string, sep byte) []string {
+	var parts []string
+	inQuotes := false
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			inQuotes = !inQuotes
+		case sep:
+			if !inQuotes {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
 }

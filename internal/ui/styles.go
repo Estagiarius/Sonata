@@ -171,10 +171,12 @@ func (s *Styles) ContextBadge(ctx string) string {
 	}
 }
 
-// StripANSI remove sequências de escape ANSI (CSI, OSC, DCS/SOS/PM/APC e sequências ESC
-// padrão) de s. É necessária para medir a largura visual real da interface e validar o
-// texto visível sem interferência de códigos de cor, como em ValidateRNF02 e nos
-// testes de dimensões exatas dos widgets (RNF-02 e RNF-04).
+// StripANSI remove apenas sequências de escape ANSI bem-formadas e devidamente
+// terminadas (CSI com parâmetros/intermediários 0x20..0x3F e byte final 0x40..0x7E,
+// OSC terminado por BEL ou ST, DCS/SOS/PM/APC terminados por ST e ESC de 2 ou mais
+// bytes com intermediários 0x20..0x2F e byte final 0x30..0x7E). Sequências truncadas,
+// não terminadas, quebras de linha após ESC ou lead bytes UTF-8 permanecem intactos
+// na string resultante para medição fiel e rejeição por ValidateRNF02 (RNF-02 e RNF-04).
 func StripANSI(s string) string {
 	if !strings.ContainsRune(s, '\x1b') {
 		return s
@@ -192,59 +194,85 @@ func StripANSI(s string) string {
 		}
 
 		if i+1 >= len(s) {
+			b.WriteByte(s[i])
 			i++
 			break
 		}
 
 		switch s[i+1] {
-		case '[': // CSI: ESC [ ... byte final (0x40..0x7E)
-			i += 2
-			for i < len(s) {
-				c := s[i]
-				if c >= 0x40 && c <= 0x7E {
-					i++
-					break
-				}
-				if c < 0x20 || c > 0x7E {
-					break
-				}
-				i++
+		case '[': // CSI: ESC [ (0x20..0x3F)* (0x40..0x7E)
+			j := i + 2
+			for j < len(s) && s[j] >= 0x20 && s[j] <= 0x3F {
+				j++
 			}
-		case ']': // OSC: ESC ] ... terminado por BEL (\x07) ou ST (ESC \)
-			i += 2
-			for i < len(s) {
-				if s[i] == '\x07' {
-					i++
-					break
-				}
-				if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '\\' {
-					i += 2
-					break
-				}
-				i++
+			if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7E {
+				i = j + 1
+				continue
 			}
-		case 'P', 'X', '^', '_': // DCS, SOS, PM, APC terminados por ST ou BEL
-			i += 2
-			for i < len(s) {
-				if s[i] == '\x07' {
-					i++
+			b.WriteByte(s[i])
+			i++
+
+		case ']': // OSC: ESC ] ... terminado exclusivamente por BEL (\x07) ou ST (ESC \)
+			j := i + 2
+			terminated := false
+			for j < len(s) {
+				if s[j] == '\x07' {
+					i = j + 1
+					terminated = true
 					break
 				}
-				if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '\\' {
-					i += 2
+				if s[j] == '\x1b' {
+					if j+1 < len(s) && s[j+1] == '\\' {
+						i = j + 2
+						terminated = true
+					}
 					break
 				}
-				i++
+				if s[j] == '\n' || s[j] == '\r' || s[j] == 0x18 || s[j] == 0x1a {
+					break
+				}
+				j++
 			}
+			if terminated {
+				continue
+			}
+			b.WriteByte(s[i])
+			i++
+
+		case 'P', 'X', '^', '_': // DCS, SOS, PM, APC terminados exclusivamente por ST (ESC \)
+			j := i + 2
+			terminated := false
+			for j < len(s) {
+				if s[j] == '\x1b' {
+					if j+1 < len(s) && s[j+1] == '\\' {
+						i = j + 2
+						terminated = true
+					}
+					break
+				}
+				if s[j] == 0x18 || s[j] == 0x1a {
+					break
+				}
+				j++
+			}
+			if terminated {
+				continue
+			}
+			b.WriteByte(s[i])
+			i++
+
 		default:
-			// Sequência ESC padrão: zero ou mais bytes intermediários (0x20..0x2F) seguidos do byte final (0x30..0x7E).
-			i += 2
-			for i-1 < len(s) && s[i-1] >= 0x20 && s[i-1] <= 0x2F {
-				if i >= len(s) {
-					break
-				}
-				i++
+			// Sequência ESC padrão: zero ou mais bytes intermediários (0x20..0x2F) seguidos de byte final (0x30..0x7E).
+			j := i + 1
+			for j < len(s) && s[j] >= 0x20 && s[j] <= 0x2F {
+				j++
 			}
+			if j < len(s) && s[j] >= 0x30 && s[j] <= 0x7E {
+				i = j + 1
+				continue
+			}
+			b.WriteByte(s[i])
+			i++
 		}
 	}
 
@@ -252,12 +280,12 @@ func StripANSI(s string) string {
 }
 
 // ValidateRNF02 garante a conformidade estrita com o RNF-02 (Zero Dependência de Fontes
-// Especiais): após remover sequências ANSI via StripANSI, inspeciona toda a string s
-// verificando que cada caractere pertence exclusivamente ao conjunto ASCII imprimível
-// (0x20..0x7E), '\n', '\t', Box-Drawing (U+2500..U+257F) ou Block Elements
-// (U+2580..U+259F). Ao encontrar UTF-8 inválido ou qualquer glifo proibido (emojis,
-// Nerd Fonts, spinners Braille, setas/círculos fora da faixa ou acentos na UI),
-// retorna erro apontando a posição exata em bytes/runes e o codepoint encontrado.
+// Especiais): após remover apenas sequências ANSI bem-formadas via StripANSI, inspeciona
+// toda a string s verificando que cada caractere pertence exclusivamente ao conjunto ASCII
+// imprimível (0x20..0x7E), '\n', '\t', Box-Drawing (U+2500..U+257F) ou Block Elements
+// (U+2580..U+259F). Sequências ANSI truncadas/não terminadas, UTF-8 inválido ou qualquer
+// glifo proibido (emojis, Nerd Fonts, spinners Braille, setas/círculos fora da faixa ou
+// acentos na UI) retornam erro apontando a posição exata em bytes/runes e o codepoint encontrado.
 func ValidateRNF02(s string) error {
 	clean := StripANSI(s)
 	runeIdx := 0

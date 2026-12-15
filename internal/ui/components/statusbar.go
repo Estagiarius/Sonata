@@ -165,25 +165,28 @@ func RenderHeader(
 		return leftPart + hdrBase.Render(strings.Repeat(" ", gap)) + rightPart
 	}
 
-	// Fallback responsivo quando o terminal é muito estreito: abrevia a marca e preserva o selo entre colchetes.
+	// Fallback responsivo quando o terminal é muito estreito: usa shortBrand ou omite a marca para priorizar o selo entre colchetes.
 	if width > rightW+4 {
 		availLeft := width - rightW - 1
-		brand := fullBrand
+		brand := ""
 		if lipgloss.Width(shortBrand)+lipgloss.Width(badge) <= availLeft {
 			brand = shortBrand
-		} else if lipgloss.Width(shortBrand)+6 <= availLeft {
+		} else if availLeft >= 12 {
 			brand = shortBrand
 		}
 
 		availBadge := availLeft - lipgloss.Width(brand)
 		compactBadge := badge
-		if lipgloss.Width(compactBadge) > availBadge && availBadge >= 5 {
+		if lipgloss.Width(compactBadge) > availBadge && availBadge >= 3 {
 			innerMax := availBadge - 2 // colchetes [ ... ]
 			inner := strings.TrimSuffix(strings.TrimPrefix(badge, "["), "]")
 			compactBadge = "[" + Truncate(inner, innerMax) + "]"
 		}
 
-		compactLeft := hdrSecondary.Render(brand) + hdrFocus.Render(compactBadge)
+		compactLeft := hdrFocus.Render(compactBadge)
+		if brand != "" {
+			compactLeft = hdrSecondary.Render(brand) + compactLeft
+		}
 		if lipgloss.Width(compactLeft) > availLeft {
 			compactLeft = Truncate(compactLeft, availLeft)
 		}
