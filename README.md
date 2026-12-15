@@ -12,6 +12,7 @@ Aplicação de terminal (*TUI*) *local-first* e 100% orientada a teclado para in
 | [docs/MODULOS-E-FLUXOS.md](docs/MODULOS-E-FLUXOS.md) | Humanos & Agentes de IA | Todas as 7 abas (`Alt+1..Alt+7`), overlays globais, máquinas de estado, atalhos reais e fluxos inter-módulos |
 | [docs/SEGURANCA-E-DADOS.md](docs/SEGURANCA-E-DADOS.md) | Humanos & Agentes de IA | Dicionário de dados (`core.db` e `clinica.db`), criptografia Pure-Go AES-256-GCM + Argon2id, `MountGuard` e barreiras `RF-PSI-06` |
 | [docs/MAPA-DO-CODIGO.md](docs/MAPA-DO-CODIGO.md) | Humanos & Agentes de IA | Inventário completo dos 16 pacotes Go (incluindo `doc.go`) e matriz de rastreabilidade `RF/RNF -> pacote -> símbolo -> teste` |
+| [docs/MANUAL-CONFIGURACAO.md](docs/MANUAL-CONFIGURACAO.md) | Usuários & Operadores | Manual completo de compilação, flags CLI, diretórios XDG, `theme.toml`, TTY/`tmux`, Cofre Clínico LUKS, Ollama, backup e solução de problemas |
 | [docs/especificacao-requisitos-tui-workspace-v2.md](docs/especificacao-requisitos-tui-workspace-v2.md) | Humanos & Agentes de IA | Especificação original de requisitos funcionais (`RF-*`), não funcionais (`RNF-*`), paleta e contratos |
 | [docs/wireframes-ascii-tui-workspace.md](docs/wireframes-ascii-tui-workspace.md) | Humanos & Agentes de UI | Wireframes ASCII de referência em `100x30` e degradação para `80x24` |
 

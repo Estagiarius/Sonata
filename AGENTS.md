@@ -26,7 +26,7 @@ Todos os agentes (Orquestrador e Subagentes) devem obedecer estritamente às seg
    * Todo pacote possui `doc.go` com comentario de pacote em pt-BR (visivel via `go doc <pacote>`).
    * Todo simbolo (exportado ou nao), tipo, funcao e constante recebe comentario `//` em pt-BR (com acentos permitidos) iniciando pelo nome do simbolo e citando os `RF-*`/`RNF-*` atendidos.
    * Strings literais de UI seguem `RNF-02` estritamente: apenas ASCII imprimivel (`0x20..0x7E`), `\n`, `\t`, Box-Drawing e Block Elements; sem acentos na UI, sem emojis e sem Nerd Fonts.
-   * Guias vivos (`docs/ARQUITETURA.md`, `docs/MODULOS-E-FLUXOS.md`, `docs/SEGURANCA-E-DADOS.md`, `docs/MAPA-DO-CODIGO.md`), `README.md`, `AGENTS.md` e `doc.go` sao atualizados na MESMA mudanca que altera o comportamento.
+   * Guias vivos (`docs/ARQUITETURA.md`, `docs/MODULOS-E-FLUXOS.md`, `docs/SEGURANCA-E-DADOS.md`, `docs/MAPA-DO-CODIGO.md`, `docs/MANUAL-CONFIGURACAO.md`), `README.md`, `AGENTS.md` e `doc.go` sao atualizados na MESMA mudanca que altera o comportamento.
    * Detalhes: `.agents/rules/documentacao-ptbr.md`.
 
 ---
