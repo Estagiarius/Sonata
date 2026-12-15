@@ -9,9 +9,12 @@ import (
 	"tui-workspace/internal/ui"
 )
 
+// spinnerFrames define a sequência de animação exclusivamente em ASCII ("|", "/", "-", "\")
+// usada no lugar de caracteres Braille para atender estritamente o RNF-02 em TTYs Linux.
 var spinnerFrames = []string{"|", "/", "-", "\\"}
 
-// SpinnerFrame returns an RNF-02 compliant ASCII spinner frame for the given tick.
+// SpinnerFrame devolve o quadro ASCII de carregamento correspondente ao tick informado,
+// normalizando ticks negativos e mantendo compatibilidade total com RNF-02 e RNF-06.
 func SpinnerFrame(tick int) string {
 	idx := tick % len(spinnerFrames)
 	if idx < 0 {
@@ -20,8 +23,9 @@ func SpinnerFrame(tick int) string {
 	return spinnerFrames[idx]
 }
 
-// Truncate truncates s to at most maxWidth visual cells, preserving ANSI escape codes
-// and appending "..." when maxWidth > 3 and truncation occurs.
+// Truncate limita s a no máximo maxWidth células visuais sem quebrar sequências ANSI
+// de cor (RNF-04), anexando "..." quando maxWidth > 3 e adicionando reset "\x1b[0m"
+// caso uma sequência de estilo tenha sido interrompida (RNF-02).
 func Truncate(s string, maxWidth int) string {
 	if maxWidth <= 0 {
 		return ""
@@ -43,6 +47,9 @@ func Truncate(s string, maxWidth int) string {
 	return out
 }
 
+// ensureStyles garante um *ui.Styles não nulo para qualquer widget: quando styles é nil,
+// inicializa estilos padrão em memória a partir de configs.DefaultThemeTOML via
+// ui.NewStyles(nil) (RNF-06).
 func ensureStyles(styles *ui.Styles) *ui.Styles {
 	if styles == nil {
 		return ui.NewStyles(nil)
@@ -50,6 +57,9 @@ func ensureStyles(styles *ui.Styles) *ui.Styles {
 	return styles
 }
 
+// padRightCells ajusta s para ocupar exatamente targetWidth células visuais,
+// truncando de forma segura para ANSI quando excede o limite ou preenchendo com
+// espaços à direita quando é menor (RNF-04).
 func padRightCells(s string, targetWidth int) string {
 	if targetWidth <= 0 {
 		return ""
@@ -68,6 +78,9 @@ func padRightCells(s string, targetWidth int) string {
 	return s
 }
 
+// normalizeLines padroniza quebras de linha (CRLF/CR para LF) e converte tabulações
+// em 4 espaços antes de dividir s por "\n", evitando variação de largura entre
+// terminais e garantindo medição determinística (RNF-02 e RNF-04).
 func normalizeLines(s string) []string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "")

@@ -8,6 +8,11 @@ import (
 	"tui-workspace/internal/ui"
 )
 
+// resolveAccentBorderStyle resolve o estilo de borda em negrito correspondente a um
+// token semântico de contexto (ctx_psi, ctx_doc, ctx_dev, ctx_tdah, ctx_files e
+// respectivos códigos/nomes de módulo) ou de estado (state_ok, state_warn, state_err,
+// state_ai), conforme Seção 4.2 e RF-CAL-02. Retorna false para tokens não mapeados,
+// permitindo fallback para styles.BorderFocus.
 func resolveAccentBorderStyle(styles *ui.Styles, accentToken string) (lipgloss.Style, bool) {
 	switch strings.ToLower(strings.TrimSpace(accentToken)) {
 	case "ctx_psi", "ctx.psi", "psi", "health_psi":
@@ -33,9 +38,15 @@ func resolveAccentBorderStyle(styles *ui.Styles, accentToken string) (lipgloss.S
 	}
 }
 
-// RenderCard renders a Box-Drawing container with exact width columns and height lines.
-// Inactive cards use rounded borders (╭─╮╰─╯); focused cards use double borders (╔═╗╚═╝).
-// Interior lines use horizontal padding of 1 cell (" " on left and right).
+// RenderCard renderiza um contêiner retangular em Box-Drawing (RNF-02, Seção 4.3)
+// com exatamente width colunas visuais e height linhas, garantindo integridade de
+// layout em qualquer redimensionamento (RNF-04).
+//
+// Cartões inativos usam borda arredondada (╭─╮╰─╯) com BorderMuted/TitleMuted;
+// cartões focados usam borda dupla (╔═╗╚═╝) com BorderFocus/TitleFocused (ou a
+// cor de destaque de accentToken, quando válido), reforçando o foco sem depender só
+// de cor. As linhas internas aplicam respiro horizontal mínimo de 1 célula (" " à
+// esquerda e à direita, Seção 4.1) e preservam reset ANSI quando truncadas.
 func RenderCard(styles *ui.Styles, title string, content string, width, height int, focused bool, accentToken string) string {
 	styles = ensureStyles(styles)
 	if width <= 0 || height <= 0 {
@@ -96,7 +107,7 @@ func RenderCard(styles *ui.Styles, title string, content string, width, height i
 	rightEdge := borderStyle.Render(vert)
 
 	if width < 4 {
-		// Degenerate narrow width (< 4): fill interior with spaces without 0 1 padding overflow.
+		// Largura estreita degenerada (< 4): preenche o interior com espaços sem estourar o padding 0 1.
 		inner := strings.Repeat(" ", width-2)
 		for i := 0; i < innerHeight; i++ {
 			rows = append(rows, leftEdge+inner+rightEdge)
@@ -105,7 +116,7 @@ func RenderCard(styles *ui.Styles, title string, content string, width, height i
 		return strings.Join(rows, "\n")
 	}
 
-	innerWidth := width - 4 // left border (1) + left pad (1) + right pad (1) + right border (1)
+	innerWidth := width - 4 // borda esquerda (1) + padding esquerdo (1) + padding direito (1) + borda direita (1)
 	emptyLine := strings.Repeat(" ", innerWidth)
 
 	for i := 0; i < innerHeight; i++ {
@@ -135,15 +146,19 @@ func RenderCard(styles *ui.Styles, title string, content string, width, height i
 	return strings.Join(rows, "\n")
 }
 
+// renderCardTopBorder monta a linha superior do cartão com título embutido no formato
+// "<topLeft><horiz> [ <título> ] <preenchimento><topRight>" (Seção 4.3).
+// Remove ANSI, quebras de linha e tabulações do título, trunca quando necessário para
+// respeitar width (RNF-04) e retorna borda lisa quando title é vazio ou width < 10.
 func renderCardTopBorder(title string, width int, topLeft, topRight, horiz string, borderStyle, titleStyle lipgloss.Style) string {
 	cleanTitle := strings.TrimSpace(ui.StripANSI(strings.ReplaceAll(strings.ReplaceAll(title, "\n", " "), "\t", " ")))
 	if cleanTitle == "" || width < 10 {
 		return borderStyle.Render(topLeft + strings.Repeat(horiz, width-2) + topRight)
 	}
 
-	// Layout: <topLeft><horiz> [ <title> ] <fill...><topRight>
-	// Overhead: topLeft(1) + horiz(1) + " "(1) + "[ "(2) + " ]"(2) + minFill(1) + topRight(1) = 9
-	// When remaining >= 2, we insert a leading space before horiz fill: " ───...╮".
+	// Leiaute: <topLeft><horiz> [ <title> ] <preenchimento...><topRight>
+	// Sobrecarga fixa: topLeft(1) + horiz(1) + " "(1) + "[ "(2) + " ]"(2) + preenchimentoMin(1) + topRight(1) = 9
+	// Quando o espaço restante >= 2, insere um espaço antes do preenchimento horizontal: " ───...╮".
 	maxTitleWidth := width - 9
 	if width >= 10 && lipgloss.Width(cleanTitle) > maxTitleWidth {
 		cleanTitle = Truncate(cleanTitle, maxTitleWidth)
@@ -154,7 +169,7 @@ func renderCardTopBorder(title string, width int, topLeft, topRight, horiz strin
 
 	titleLabel := "[ " + cleanTitle + " ]"
 	leftPrefix := topLeft + horiz + " "
-	used := lipgloss.Width(leftPrefix) + lipgloss.Width(titleLabel) + 1 // +1 for topRight
+	used := lipgloss.Width(leftPrefix) + lipgloss.Width(titleLabel) + 1 // +1 do canto topRight
 	rem := width - used
 
 	var rightFill string
@@ -163,7 +178,7 @@ func renderCardTopBorder(title string, width int, topLeft, topRight, horiz strin
 	} else if rem == 1 {
 		rightFill = horiz + topRight
 	} else {
-		// Safety fallback if rem <= 0
+		// Fallback de segurança caso rem <= 0
 		return borderStyle.Render(topLeft + strings.Repeat(horiz, width-2) + topRight)
 	}
 

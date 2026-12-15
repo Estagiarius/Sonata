@@ -18,51 +18,80 @@ import (
 )
 
 var (
+	// Garantias em tempo de compilação de que Module implementa os contratos exigidos.
 	_ contracts.WorkspaceModule     = (*Module)(nil)
 	_ contracts.InputCaptureChecker = (*Module)(nil)
 )
 
+// patientStatuses lista os estados válidos de acompanhamento cadastral dos pacientes (RF-PSI-04).
 var patientStatuses = []string{"Ativo", "Pausa", "Alta"}
 
+// clinicalPaneFocus identifica qual painel está focado no Estado B (cofre destrancado).
 type clinicalPaneFocus int
 
+// Painéis navegáveis por Tab no Estado B clínico.
 const (
+	// focusPatients foca a lista de pacientes por código/iniciais à esquerda.
 	focusPatients clinicalPaneFocus = iota
+	// focusEvolution foca o leitor/editor de evolução clínica em Modo Zen à direita.
 	focusEvolution
 )
 
+// clinicalMode indica o modo operacional atual dentro do Estado B clínico.
 type clinicalMode int
 
+// Modos operacionais disponíveis com o cofre destrancado.
 const (
+	// clinicalModeBrowse navega por pacientes e evoluções em modo leitura.
 	clinicalModeBrowse clinicalMode = iota
+	// clinicalModeNewPatient exibe o modal para cadastrar um novo código de paciente.
 	clinicalModeNewPatient
+	// clinicalModeEditEvolution ativa a edição multi-linha em Markdown da sessão selecionada.
 	clinicalModeEditEvolution
 )
 
+// healthField identifica os campos navegáveis do formulário Minha Saúde Pessoal (RF-PSI-05).
 type healthField int
 
+// Ordem de navegação por Tab/Setas no formulário de saúde pessoal.
 const (
+	// healthFieldSleepHours seleciona o campo numérico de horas de sono.
 	healthFieldSleepHours healthField = iota
+	// healthFieldSleepQuality seleciona a escala 1-5 de qualidade do sono.
 	healthFieldSleepQuality
+	// healthFieldEnergyLevel seleciona a escala 1-5 de energia diária (usada pelo módulo TDAH).
 	healthFieldEnergyLevel
+	// healthFieldMoodScore seleciona a escala 1-5 de humor percebido.
 	healthFieldMoodScore
+	// healthFieldMedication seleciona a alternância de adesão à medicação.
 	healthFieldMedication
+	// healthFieldNotes seleciona o campo livre de sintomas e observações.
 	healthFieldNotes
+	// healthFieldSave seleciona o botão de confirmação e envio ao PersonalHealthStore.
 	healthFieldSave
+	// healthFieldCount marca o total de campos do formulário para navegação circular.
 	healthFieldCount
 )
 
-// Config configures the Saúde & Psicologia module.
-// Strictly excludes SearchRegistry and AIService (RF-PSI-06).
+// Config agrupa as dependências injetadas no módulo Saúde & Psicologia (Alt+4).
+// Barreira de privacidade clínica (RF-PSI-06): omite deliberadamente
+// SearchRegistry e AIService para impedir por construção que dados clínicos do
+// cofre sejam indexados na busca global (Ctrl+K) ou enviados ao Ollama local.
 type Config struct {
+	// Styles define a paleta e os estilos compartilhados da TUI (fallback para ui.NewStyles(nil) se nil).
 	Styles *ui.Styles
-	Bus    contracts.EventBus
-	Vault  contracts.ClinicalVault
+	// Bus permite assinar EvtVaultLocked e publicar eventos de bloqueio ou saúde pessoal (RF-CORE-04).
+	Bus contracts.EventBus
+	// Vault provê acesso fail-closed ao Cofre Clínico isolado em /mnt/cofre_clinico (RF-PSI-01 a RF-PSI-04).
+	Vault contracts.ClinicalVault
+	// Health persiste o rastreador de saúde pessoal separadamente em core.db (RF-PSI-05).
 	Health contracts.PersonalHealthStore
 }
 
-// Module implements contracts.WorkspaceModule and contracts.InputCaptureChecker
-// for clinical records (isolated encrypted vault) and personal health tracking.
+// Module implementa contracts.WorkspaceModule e contracts.InputCaptureChecker
+// para o módulo Saúde & Psicologia (RF-PSI-01 a RF-PSI-06). Mantém separação
+// estrita entre o estado do cofre clínico (zerado em RAM ao trancar, expirar
+// auto-lock de 5 minutos ou desmontar o disco) e o submódulo de saúde pessoal.
 type Module struct {
 	styles *ui.Styles
 	bus    contracts.EventBus
@@ -72,14 +101,14 @@ type Module struct {
 
 	mu sync.Mutex
 
-	// Estado A: Vault unlock / lock state
+	// Estado A: estado de desbloqueio e bloqueio do cofre clínico (fail-closed).
 	passwordInput   secretInput
 	passwordFocused bool
 	unlocking       bool
 	unlockErr       string
 	lockedByEvent   bool
 
-	// Estado B: Clinical state (strictly wiped on lock or EvtVaultLocked)
+	// Estado B: cache clínico mantido apenas em RAM com cofre aberto e zerado ao trancar (RF-PSI-03).
 	patients           []contracts.Patient
 	selectedPatientIdx int
 	sessions           []contracts.ClinicalSession
@@ -95,7 +124,7 @@ type Module struct {
 	patientStatusIdx   int
 	evolutionEditor    markdownEditor
 
-	// Personal Health submodule (stored outside clinical vault in core.db)
+	// Submódulo Minha Saúde Pessoal (persistido fora do cofre clínico, em core.db, RF-PSI-05).
 	personalView         bool
 	personalFromUnlocked bool
 	recentHealthLogs     []contracts.HealthPersonalLog
@@ -113,6 +142,8 @@ type Module struct {
 	healthErrMsg         string
 }
 
+// vaultUnlockResultMsg transporta o resultado assíncrono do desbloqueio do cofre
+// via Argon2id e a carga inicial de pacientes/sessões (RF-PSI-02, RNF-05).
 type vaultUnlockResultMsg struct {
 	err          error
 	patients     []contracts.Patient
@@ -121,24 +152,29 @@ type vaultUnlockResultMsg struct {
 	todayHealth  *contracts.HealthPersonalLog
 }
 
+// clinicalDataLoadedMsg entrega a lista de pacientes e sessões do primeiro paciente
+// carregadas assincronamente quando o cofre já está aberto (RNF-05).
 type clinicalDataLoadedMsg struct {
 	patients []contracts.Patient
 	sessions []contracts.ClinicalSession
 	err      error
 }
 
+// sessionsLoadedMsg entrega as sessões clínicas do paciente selecionado (RF-PSI-04, RNF-05).
 type sessionsLoadedMsg struct {
 	patientID int64
 	sessions  []contracts.ClinicalSession
 	err       error
 }
 
+// patientCreatedMsg confirma a criação assíncrona de um novo código de paciente no cofre (RF-PSI-04).
 type patientCreatedMsg struct {
 	patient  contracts.Patient
 	patients []contracts.Patient
 	err      error
 }
 
+// sessionSavedMsg confirma a criação ou atualização assíncrona de uma sessão/evolução clínica (RF-PSI-04).
 type sessionSavedMsg struct {
 	saved    contracts.ClinicalSession
 	sessions []contracts.ClinicalSession
@@ -146,19 +182,23 @@ type sessionSavedMsg struct {
 	err      error
 }
 
+// healthLoadedMsg entrega o histórico recente (7 dias) e o registro de hoje da saúde pessoal (RF-PSI-05).
 type healthLoadedMsg struct {
 	recent []contracts.HealthPersonalLog
 	today  *contracts.HealthPersonalLog
 	err    error
 }
 
+// healthSavedMsg confirma o salvamento do registro de saúde pessoal após emissão de EvtHealthEnergyLogged (RF-PSI-05).
 type healthSavedMsg struct {
 	saved  contracts.HealthPersonalLog
 	recent []contracts.HealthPersonalLog
 	err    error
 }
 
-// New constructs a new Saúde & Psicologia module instance.
+// New constrói uma instância do módulo Saúde & Psicologia com estilos padrão se nil
+// e assina contracts.EvtVaultLocked no EventBus para limpeza imediata da memória
+// clínica em caso de auto-lock externo ou comando global de bloqueio (RF-PSI-03, RF-CORE-04).
 func New(cfg Config) *Module {
 	styles := cfg.Styles
 	if styles == nil {
@@ -186,18 +226,23 @@ func New(cfg Config) *Module {
 	return m
 }
 
+// ID retorna o identificador único do módulo Saúde & Psicologia (contracts.ModHealthPsi).
 func (m *Module) ID() contracts.ModuleID {
 	return contracts.ModHealthPsi
 }
 
+// Title retorna o título exibido na barra superior em ASCII compatível com RNF-02.
 func (m *Module) Title() string {
 	return "SAUDE & PSICOLOGIA"
 }
 
+// ContextColorToken retorna o token semântico de cor deste domínio ("ctx_psi").
 func (m *Module) ContextColorToken() string {
 	return "ctx_psi"
 }
 
+// Init sincroniza o estado do cofre em modo fail-closed e dispara a carga assíncrona
+// de saúde pessoal (e dos dados clínicos apenas se VaultUnlocked) conforme RNF-05.
 func (m *Module) Init() tea.Cmd {
 	_, open := m.syncVaultState()
 	cmds := []tea.Cmd{m.loadPersonalHealthCmd()}
@@ -207,6 +252,8 @@ func (m *Module) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+// OnFocus revalida o estado do cofre ao entrar na aba e recarrega saúde pessoal
+// (e prontuários apenas se o cofre continuar destrancado) mantendo RF-CORE-01 e RF-PSI-01.
 func (m *Module) OnFocus() tea.Cmd {
 	_, open := m.syncVaultState()
 	cmds := []tea.Cmd{m.loadPersonalHealthCmd()}
@@ -216,6 +263,8 @@ func (m *Module) OnFocus() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+// OnBlur zera e desfoca o buffer de senha mestre ao sair da aba para nunca
+// deixar caracteres digitados expostos em memória durante troca de contexto (RF-PSI-03).
 func (m *Module) OnBlur() tea.Cmd {
 	m.mu.Lock()
 	m.passwordInput.ZeroAndClear()
@@ -224,6 +273,9 @@ func (m *Module) OnBlur() tea.Cmd {
 	return nil
 }
 
+// IsCapturingText informa ao roteador global quando atalhos de tecla simples (como '?')
+// devem ser encaminhados ao campo de senha, cadastro de código, editor Markdown ou
+// formulário de saúde pessoal (RNF-03).
 func (m *Module) IsCapturingText() bool {
 	_, open := m.syncVaultState()
 	m.mu.Lock()
@@ -238,6 +290,8 @@ func (m *Module) IsCapturingText() bool {
 	return m.mode == clinicalModeNewPatient || m.mode == clinicalModeEditEvolution
 }
 
+// ContextualHints retorna de 4 a 5 atalhos principais adequados ao estado atual
+// (Minha Saúde Pessoal, disco ausente, senha mestre ou modo clínico aberto) para o rodapé (RNF-03).
 func (m *Module) ContextualHints() []contracts.KeyHint {
 	status, open := m.syncVaultState()
 	m.mu.Lock()
@@ -303,6 +357,9 @@ func (m *Module) ContextualHints() []contracts.KeyHint {
 	}
 }
 
+// Update sincroniza o estado fail-closed do cofre antes de processar mensagens TEA,
+// encaminha atalho Ctrl+L para bloqueio imediato, renova TouchActivity a cada tecla
+// no Estado B (auto-lock de 5 minutos, RF-PSI-03) e trata retornos assíncronos.
 func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	status, open := m.syncVaultState()
 
@@ -344,6 +401,8 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	return m, nil
 }
 
+// handleKeyMsg roteia eventos de teclado para Minha Saúde Pessoal, Estado A (cofre
+// bloqueado/desmontado) ou Estado B (cofre destrancado).
 func (m *Module) handleKeyMsg(msg tea.KeyMsg, status contracts.VaultStatus, open bool) tea.Cmd {
 	m.mu.Lock()
 	inPersonal := m.personalView
@@ -360,6 +419,8 @@ func (m *Module) handleKeyMsg(msg tea.KeyMsg, status contracts.VaultStatus, open
 	return m.handleUnlockedKey(msg)
 }
 
+// handleLockedKey gerencia teclas no Estado A: entrada segura de senha mestre quando
+// VaultLocked, limpeza imediata ao cancelar/enviar e abertura isolada de saúde pessoal via s/h (RF-PSI-01, RF-PSI-02).
 func (m *Module) handleLockedKey(msg tea.KeyMsg, status contracts.VaultStatus) tea.Cmd {
 	m.mu.Lock()
 	if m.passwordFocused && status == contracts.VaultLocked {
@@ -425,6 +486,8 @@ func (m *Module) handleLockedKey(msg tea.KeyMsg, status contracts.VaultStatus) t
 	return nil
 }
 
+// handleUnlockedKey delega teclas no Estado B conforme o modo ativo (cadastro de paciente,
+// edição de evolução em Markdown ou navegação de prontuários).
 func (m *Module) handleUnlockedKey(msg tea.KeyMsg) tea.Cmd {
 	m.mu.Lock()
 	mode := m.mode
@@ -440,6 +503,8 @@ func (m *Module) handleUnlockedKey(msg tea.KeyMsg) tea.Cmd {
 	}
 }
 
+// handleNewPatientKey processa a criação modal de novo código identificador de paciente
+// (sem nome civil completo, RF-PSI-04), zerando o buffer ao cancelar ou confirmar.
 func (m *Module) handleNewPatientKey(msg tea.KeyMsg) tea.Cmd {
 	m.mu.Lock()
 	switch {
@@ -479,6 +544,8 @@ func (m *Module) handleNewPatientKey(msg tea.KeyMsg) tea.Cmd {
 	}
 }
 
+// handleEditEvolutionKey controla a edição Markdown multi-linha da sessão clínica,
+// salvando no cofre via Ctrl+S/F2 ou zerando o buffer em memória ao cancelar (RF-PSI-03, RF-PSI-04).
 func (m *Module) handleEditEvolutionKey(msg tea.KeyMsg) tea.Cmd {
 	m.mu.Lock()
 	switch {
@@ -529,6 +596,9 @@ func (m *Module) handleEditEvolutionKey(msg tea.KeyMsg) tea.Cmd {
 	}
 }
 
+// handleBrowseKey controla navegação por pacientes e sessões no Estado B, criação
+// de paciente (a) e sessão (n), alternância de comparecimento (v), edição (e),
+// rolagem em Modo Zen e abertura do submódulo pessoal (h/s) (RF-PSI-04, RF-PSI-05).
 func (m *Module) handleBrowseKey(msg tea.KeyMsg) tea.Cmd {
 	m.mu.Lock()
 	key := msg.String()
@@ -690,6 +760,9 @@ func (m *Module) handleBrowseKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// handlePersonalHealthKey controla o formulário 100% por teclado do rastreador
+// Minha Saúde Pessoal (sono, qualidade, energia, humor, medicação e notas) com
+// envio via Ctrl+S/Enter e retorno ao painel principal via Esc (RF-PSI-05, RNF-03).
 func (m *Module) handlePersonalHealthKey(msg tea.KeyMsg) tea.Cmd {
 	m.mu.Lock()
 	key := msg.String()
@@ -784,6 +857,7 @@ func (m *Module) handlePersonalHealthKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// handleScaleKeyLocked ajusta campos de escala 1 a 5 (qualidade do sono, energia e humor) via setas, +/-, h/l ou dígitos 1..5.
 func (m *Module) handleScaleKeyLocked(target *int, msg tea.KeyMsg) {
 	key := msg.String()
 	switch {
@@ -803,6 +877,7 @@ func (m *Module) handleScaleKeyLocked(target *int, msg tea.KeyMsg) {
 	}
 }
 
+// adjustSleepHoursLocked incrementa ou decrementa o campo de horas de sono dentro do intervalo [0, 24].
 func (m *Module) adjustSleepHoursLocked(delta float64) {
 	raw := strings.ReplaceAll(strings.TrimSpace(m.sleepHoursInput.Value()), ",", ".")
 	val, err := strconv.ParseFloat(raw, 64)
@@ -820,6 +895,8 @@ func (m *Module) adjustSleepHoursLocked(delta float64) {
 	m.healthFormDirty = true
 }
 
+// submitPersonalHealthLocked valida o formulário de saúde pessoal (com m.mu mantido),
+// libera o mutex e retorna savePersonalHealthCmd para persistência fora do cofre clínico (RF-PSI-05).
 func (m *Module) submitPersonalHealthLocked() tea.Cmd {
 	rawSleep := strings.ReplaceAll(strings.TrimSpace(m.sleepHoursInput.Value()), ",", ".")
 	sleepHours, err := strconv.ParseFloat(rawSleep, 64)
@@ -844,6 +921,7 @@ func (m *Module) submitPersonalHealthLocked() tea.Cmd {
 	return m.savePersonalHealthCmd(entry)
 }
 
+// openPersonalViewLocked abre o submódulo Minha Saúde Pessoal preservando edições não salvas (RF-PSI-05).
 func (m *Module) openPersonalViewLocked(fromUnlocked bool) {
 	m.personalView = true
 	m.personalFromUnlocked = fromUnlocked
@@ -855,6 +933,7 @@ func (m *Module) openPersonalViewLocked(fromUnlocked bool) {
 	}
 }
 
+// populateHealthFormFromLogLocked preenche o formulário pessoal com o registro de hoje ou valores padrão.
 func (m *Module) populateHealthFormFromLogLocked(log *contracts.HealthPersonalLog) {
 	if log == nil {
 		m.sleepHoursInput.SetValue("7.0")
@@ -873,8 +952,10 @@ func (m *Module) populateHealthFormFromLogLocked(log *contracts.HealthPersonalLo
 	m.healthNotesInput.SetValue(log.Notes)
 }
 
-// --- Vault & Privacy State Management ---
+// --- Gerenciamento do Cofre Clínico e Estado de Privacidade ---
 
+// checkVaultStatus consulta o estado atual do cofre em modo fail-closed:
+// quando m.vault é nil, retorna VaultDiskMissing impedindo qualquer acesso clínico (RF-PSI-01).
 func (m *Module) checkVaultStatus() contracts.VaultStatus {
 	if m.vault == nil {
 		return contracts.VaultDiskMissing
@@ -882,6 +963,9 @@ func (m *Module) checkVaultStatus() contracts.VaultStatus {
 	return m.vault.Status()
 }
 
+// syncVaultState reconcilia a interface com o estado real do cofre (incluindo auto-lock
+// de 5 minutos em Vault.Status() ou desmontagem de /mnt/cofre_clinico), zerando
+// imediatamente os dados clínicos em RAM sempre que o cofre não estiver VaultUnlocked (RF-PSI-01, RF-PSI-03).
 func (m *Module) syncVaultState() (contracts.VaultStatus, bool) {
 	status := m.checkVaultStatus()
 	m.mu.Lock()
@@ -899,6 +983,8 @@ func (m *Module) syncVaultState() (contracts.VaultStatus, bool) {
 	return status, true
 }
 
+// handleVaultLockedEvent reage ao evento contracts.EvtVaultLocked zerando toda a
+// memória clínica e retornando imediatamente à tela de bloqueio (RF-PSI-03, RF-CORE-04).
 func (m *Module) handleVaultLockedEvent() {
 	m.mu.Lock()
 	m.wipeClinicalStateLocked()
@@ -910,6 +996,8 @@ func (m *Module) handleVaultLockedEvent() {
 	m.mu.Unlock()
 }
 
+// lockVaultNow executa o bloqueio manual imediato (Ctrl+L): zera buffers em RAM,
+// fecha o cofre via Vault.Lock() e publica contracts.EvtVaultLocked no EventBus (RF-PSI-03).
 func (m *Module) lockVaultNow() {
 	m.mu.Lock()
 	m.wipeClinicalStateLocked()
@@ -930,12 +1018,14 @@ func (m *Module) lockVaultNow() {
 	}
 }
 
+// wipeClinicalState zera toda a memória clínica e o estado de senha sob proteção de mutex (RF-PSI-03).
 func (m *Module) wipeClinicalState() {
 	m.mu.Lock()
 	m.wipeClinicalStateLocked()
 	m.mu.Unlock()
 }
 
+// wipeClinicalStateLocked limpa dados clínicos e zera buffers/flags de senha (exige m.mu mantido).
 func (m *Module) wipeClinicalStateLocked() {
 	m.wipeClinicalDataLocked()
 	m.passwordInput.ZeroAndClear()
@@ -943,6 +1033,8 @@ func (m *Module) wipeClinicalStateLocked() {
 	m.unlocking = false
 }
 
+// wipeClinicalDataLocked sobrescreve slices de pacientes e sessões, zera inputs/editores
+// sensíveis e redefine o estado do Estado B para valores vazios (RF-PSI-03).
 func (m *Module) wipeClinicalDataLocked() {
 	for i := range m.patients {
 		m.patients[i] = contracts.Patient{}
@@ -963,6 +1055,7 @@ func (m *Module) wipeClinicalDataLocked() {
 	m.clinicalErrMsg = ""
 }
 
+// clearSessionsOnlyLocked sobrescreve o histórico de sessões carregado em RAM ao trocar de paciente ou trancar (RF-PSI-03).
 func (m *Module) clearSessionsOnlyLocked() {
 	for i := range m.sessions {
 		m.sessions[i] = contracts.ClinicalSession{}
@@ -972,8 +1065,10 @@ func (m *Module) clearSessionsOnlyLocked() {
 	m.zenScrollOffset = 0
 }
 
-// --- Async Commands & Handlers ---
+// --- Comandos Assíncronos e Handlers TEA ---
 
+// unlockVaultCmd executa o desbloqueio assíncrono via Argon2id e carrega os
+// pacientes/sessões iniciais e saúde pessoal, zerando passBytes no defer (RF-PSI-02, RF-PSI-03, RNF-05).
 func (m *Module) unlockVaultCmd(passBytes []byte) tea.Cmd {
 	vault := m.vault
 	health := m.health
@@ -1020,6 +1115,8 @@ func (m *Module) unlockVaultCmd(passBytes []byte) tea.Cmd {
 	}
 }
 
+// handleUnlockResult processa o resultado do desbloqueio, revalidando fail-closed
+// se o cofre continua VaultUnlocked antes de popular pacientes e sessões em RAM (RF-PSI-01, RF-PSI-03).
 func (m *Module) handleUnlockResult(msg vaultUnlockResultMsg) tea.Cmd {
 	if msg.err != nil {
 		for i := range msg.patients {
@@ -1037,7 +1134,7 @@ func (m *Module) handleUnlockResult(msg vaultUnlockResultMsg) tea.Cmd {
 		return nil
 	}
 
-	// Verify vault is still unlocked before populating clinical memory.
+	// Revalida se o cofre permanece destrancado antes de preencher a memória clínica.
 	if m.checkVaultStatus() != contracts.VaultUnlocked {
 		for i := range msg.patients {
 			msg.patients[i] = contracts.Patient{}
@@ -1075,6 +1172,8 @@ func (m *Module) handleUnlockResult(msg vaultUnlockResultMsg) tea.Cmd {
 	return nil
 }
 
+// loadClinicalDataCmd consulta pacientes e sessões iniciais em background apenas
+// quando o cofre está estritamente VaultUnlocked (RF-PSI-01, RNF-05).
 func (m *Module) loadClinicalDataCmd() tea.Cmd {
 	vault := m.vault
 	return func() tea.Msg {
@@ -1096,6 +1195,8 @@ func (m *Module) loadClinicalDataCmd() tea.Cmd {
 	}
 }
 
+// handleClinicalDataLoaded atualiza a lista de pacientes somente se o cofre seguir
+// aberto, zerando a mensagem em caso de bloqueio/auto-lock ocorrido durante a carga (RF-PSI-03).
 func (m *Module) handleClinicalDataLoaded(msg clinicalDataLoadedMsg) tea.Cmd {
 	status, open := m.syncVaultState()
 	_ = status
@@ -1154,6 +1255,7 @@ func (m *Module) handleClinicalDataLoaded(msg clinicalDataLoadedMsg) tea.Cmd {
 	return m.loadSessionsCmd(targetPID)
 }
 
+// loadSessionsCmd carrega assincronamente as sessões clínicas de patientID quando VaultUnlocked (RF-PSI-04, RNF-05).
 func (m *Module) loadSessionsCmd(patientID int64) tea.Cmd {
 	vault := m.vault
 	return func() tea.Msg {
@@ -1169,6 +1271,8 @@ func (m *Module) loadSessionsCmd(patientID int64) tea.Cmd {
 	}
 }
 
+// handleSessionsLoaded aplica as sessões carregadas apenas se o cofre permanecer
+// aberto e o paciente correspondente ainda estiver selecionado (RF-PSI-03, RF-PSI-04).
 func (m *Module) handleSessionsLoaded(msg sessionsLoadedMsg) tea.Cmd {
 	_, open := m.syncVaultState()
 	if !open {
@@ -1200,6 +1304,7 @@ func (m *Module) handleSessionsLoaded(msg sessionsLoadedMsg) tea.Cmd {
 	return nil
 }
 
+// createPatientCmd cadastra assincronamente um novo paciente por código identificador no cofre (RF-PSI-04, RNF-05).
 func (m *Module) createPatientCmd(codeAlias, status string) tea.Cmd {
 	vault := m.vault
 	return func() tea.Msg {
@@ -1221,6 +1326,8 @@ func (m *Module) createPatientCmd(codeAlias, status string) tea.Cmd {
 	}
 }
 
+// handlePatientCreated atualiza a lista em memória após criação do paciente,
+// seleciona o novo código e dispara a carga de suas sessões (RF-PSI-04).
 func (m *Module) handlePatientCreated(msg patientCreatedMsg) tea.Cmd {
 	_, open := m.syncVaultState()
 	if !open {
@@ -1256,6 +1363,8 @@ func (m *Module) handlePatientCreated(msg patientCreatedMsg) tea.Cmd {
 	return m.loadSessionsCmd(pid)
 }
 
+// saveSessionCmd persiste ou atualiza assincronamente uma sessão clínica no cofre
+// criptografado apenas quando VaultUnlocked, recarregando o histórico do paciente (RF-PSI-04, RNF-05).
 func (m *Module) saveSessionCmd(sess contracts.ClinicalSession, isNew bool) tea.Cmd {
 	vault := m.vault
 	return func() tea.Msg {
@@ -1278,6 +1387,8 @@ func (m *Module) saveSessionCmd(sess contracts.ClinicalSession, isNew bool) tea.
 	}
 }
 
+// handleSessionSaved atualiza a sessão selecionada e o status após persistência,
+// descartando e zerando a carga se o cofre tiver sido trancado no intervalo (RF-PSI-03, RF-PSI-04).
 func (m *Module) handleSessionSaved(msg sessionSavedMsg) tea.Cmd {
 	_, open := m.syncVaultState()
 	if !open {
@@ -1319,6 +1430,8 @@ func (m *Module) handleSessionSaved(msg sessionSavedMsg) tea.Cmd {
 	return nil
 }
 
+// loadPersonalHealthCmd busca em background os últimos 7 dias e o registro de hoje
+// do PersonalHealthStore em core.db, operando mesmo com o cofre clínico desmontado (RF-PSI-05, RNF-05).
 func (m *Module) loadPersonalHealthCmd() tea.Cmd {
 	health := m.health
 	todayStr := m.nowFn().Format("2006-01-02")
@@ -1338,6 +1451,8 @@ func (m *Module) loadPersonalHealthCmd() tea.Cmd {
 	}
 }
 
+// handleHealthLoaded atualiza o cache dos últimos 7 dias e preenche o formulário
+// pessoal caso o usuário ainda não tenha iniciado edições locais (RF-PSI-05).
 func (m *Module) handleHealthLoaded(msg healthLoadedMsg) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1368,6 +1483,8 @@ func (m *Module) handleHealthLoaded(msg healthLoadedMsg) {
 	}
 }
 
+// savePersonalHealthCmd grava assincronamente o registro pessoal no PersonalHealthStore
+// e publica contracts.EvtHealthEnergyLogged no EventBus para ajustar a carga TDAH (RF-PSI-05, RF-CORE-04, RNF-05).
 func (m *Module) savePersonalHealthCmd(entry contracts.HealthPersonalLog) tea.Cmd {
 	health := m.health
 	bus := m.bus
@@ -1405,6 +1522,7 @@ func (m *Module) savePersonalHealthCmd(entry contracts.HealthPersonalLog) tea.Cm
 	}
 }
 
+// handleHealthSaved atualiza o registro do dia, o histórico semanal e a mensagem de confirmação do formulário pessoal (RF-PSI-05).
 func (m *Module) handleHealthSaved(msg healthSavedMsg) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1429,6 +1547,7 @@ func (m *Module) handleHealthSaved(msg healthSavedMsg) {
 	m.populateHealthFormFromLogLocked(m.todayHealthLog)
 }
 
+// upsertLocalRecentLog atualiza ou insere um registro diário mantendo ordenação por data e limite de 7 dias.
 func upsertLocalRecentLog(logs []contracts.HealthPersonalLog, entry contracts.HealthPersonalLog) []contracts.HealthPersonalLog {
 	out := append([]contracts.HealthPersonalLog(nil), logs...)
 	for i := range out {
@@ -1447,6 +1566,7 @@ func upsertLocalRecentLog(logs []contracts.HealthPersonalLog, entry contracts.He
 	return out
 }
 
+// sortedHealthLogsAsc devolve cópia ordenada cronologicamente limitada aos 7 registros mais recentes.
 func sortedHealthLogsAsc(logs []contracts.HealthPersonalLog) []contracts.HealthPersonalLog {
 	out := append([]contracts.HealthPersonalLog(nil), logs...)
 	sort.Slice(out, func(i, j int) bool {
@@ -1458,6 +1578,7 @@ func sortedHealthLogsAsc(logs []contracts.HealthPersonalLog) []contracts.HealthP
 	return out
 }
 
+// clampInt restringe v ao intervalo fechado [minVal, maxVal].
 func clampInt(v, minVal, maxVal int) int {
 	if v < minVal {
 		return minVal
@@ -1468,6 +1589,8 @@ func clampInt(v, minVal, maxVal int) int {
 	return v
 }
 
+// renderSleepSparklineAndStats gera o sparkline semanal de sono e extrai horas,
+// energia e status de medicação do dia para o cartão compacto de saúde (RF-PSI-05).
 func (m *Module) renderSleepSparklineAndStats(logs []contracts.HealthPersonalLog, today *contracts.HealthPersonalLog) (hoursText string, spark string, energy int, medTaken bool) {
 	ordered := sortedHealthLogsAsc(logs)
 	if len(ordered) > 0 {
@@ -1502,6 +1625,8 @@ func (m *Module) renderSleepSparklineAndStats(logs []contracts.HealthPersonalLog
 	return hoursText, spark, energy, medTaken
 }
 
+// fitExactHeight normaliza a saída final da View para possuir exatamente height
+// linhas e no máximo width colunas por linha sem corromper o layout (RNF-04).
 func fitExactHeight(s string, width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""

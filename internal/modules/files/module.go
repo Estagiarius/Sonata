@@ -14,7 +14,8 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
-// New constructs a Files & Disks WorkspaceModule configured with cfg.
+// New constrói um módulo Arquivos & Discos configurado com cfg, aplicando tema, ponto
+// de montagem padrão do cofre clínico e diretório inicial seguros (RF-ARQ-01 a RF-ARQ-05, RNF-06).
 func New(cfg Config) *Module {
 	if cfg.Styles == nil {
 		cfg.Styles = ui.NewStyles(nil)
@@ -63,27 +64,27 @@ func New(cfg Config) *Module {
 	return m
 }
 
-// ID returns contracts.ModFiles.
+// ID retorna o identificador único do módulo Arquivos (contracts.ModFiles).
 func (m *Module) ID() contracts.ModuleID {
 	return contracts.ModFiles
 }
 
-// Title returns the module title in RNF-02 ASCII.
+// Title retorna o título do módulo exibido no cabeçalho em ASCII compatível com RNF-02.
 func (m *Module) Title() string {
 	return "ARQUIVOS & DISCOS"
 }
 
-// ContextColorToken returns the semantic color token for the files module.
+// ContextColorToken retorna o token de cor semântica do módulo ("ctx_files").
 func (m *Module) ContextColorToken() string {
 	return "ctx_files"
 }
 
-// IsCapturingText reports whether a text input is currently capturing single-key shortcuts.
+// IsCapturingText informa ao roteador global se há entrada textual capturando atalhos simples (RNF-03).
 func (m *Module) IsCapturingText() bool {
 	return false
 }
 
-// Init schedules initial async loading of disks, left/right directory listings, and bookmarks.
+// Init agenda o carregamento assíncrono inicial de discos, painéis esquerdo/direito e favoritos (RNF-05).
 func (m *Module) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		m.loadDisksCmd(),
@@ -96,7 +97,7 @@ func (m *Module) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// OnFocus refreshes disk status and reloads current directories while preserving cursor positions.
+// OnFocus atualiza discos, painéis e favoritos preservando os itens sob os cursores atuais (RF-CORE-01, RNF-05).
 func (m *Module) OnFocus() tea.Cmd {
 	leftFocus := ""
 	if cur, ok := m.left.currentEntry(); ok {
@@ -118,12 +119,12 @@ func (m *Module) OnFocus() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// OnBlur preserves module state across tab switches.
+// OnBlur preserva diretórios, cursores e seleção ao alternar entre módulos (RF-CORE-01).
 func (m *Module) OnBlur() tea.Cmd {
 	return nil
 }
 
-// ContextualHints returns the 4-5 primary keyboard shortcuts for the current view state.
+// ContextualHints retorna de 2 a 5 atalhos principais para o rodapé dinâmico conforme modal, foco ou preview (RNF-02, RNF-03).
 func (m *Module) ContextualHints() []contracts.KeyHint {
 	switch m.modal {
 	case modalConfirmDelete:
@@ -174,7 +175,9 @@ func (m *Module) ContextualHints() []contracts.KeyHint {
 	}
 }
 
-// Update handles Bubble Tea messages and asynchronous background results.
+// Update processa mensagens Bubble Tea (SIGWINCH, listagens assíncronas, discos, preview,
+// progresso/término de operações em background, udisksctl, favoritos e teclado), descartando
+// respostas fora de sequência por reqSeq/disksReqSeq/jobID (RNF-04, RNF-05).
 func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -209,7 +212,7 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 		p.err = msg.err
 		p.entries = msg.entries
 
-		// Prune stale selections no longer present in directory.
+		// Remove seleções obsoletas que não existem mais no diretório recarregado.
 		if len(p.selected) > 0 {
 			present := make(map[string]bool, len(p.entries))
 			for _, e := range p.entries {
@@ -371,6 +374,7 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	return m, nil
 }
 
+// opPastLabel converte opKind no substantivo amigável exibido na barra de status após concluir o job.
 func opPastLabel(k opKind) string {
 	switch k {
 	case opCopy:
@@ -384,6 +388,8 @@ func opPastLabel(k opKind) string {
 	}
 }
 
+// handleKey processa atalhos de teclado 100% sem mouse para troca de painéis, discos,
+// preview, favoritos e operações de arquivos (RF-ARQ-01 a RF-ARQ-05, RNF-03).
 func (m *Module) handleKey(msg tea.KeyMsg) (contracts.WorkspaceModule, tea.Cmd) {
 	key := msg.String()
 
@@ -559,6 +565,7 @@ func (m *Module) handleKey(msg tea.KeyMsg) (contracts.WorkspaceModule, tea.Cmd) 
 	return m, nil
 }
 
+// handleModalKey trata eventos de teclado nos modais de confirmação de remoção, discos e favoritos (RNF-03).
 func (m *Module) handleModalKey(msg tea.KeyMsg, key string) (contracts.WorkspaceModule, tea.Cmd) {
 	_ = msg
 	switch m.modal {
@@ -623,6 +630,7 @@ func (m *Module) handleModalKey(msg tea.KeyMsg, key string) (contracts.Workspace
 	return m, nil
 }
 
+// paneByZone devolve o ponteiro para paneState correspondente à zona de foco (esquerdo ou direito).
 func (m *Module) paneByZone(z focusZone) *paneState {
 	switch z {
 	case focusLeft:
@@ -634,6 +642,7 @@ func (m *Module) paneByZone(z focusZone) *paneState {
 	}
 }
 
+// activeFilePane devolve o painel navegador atualmente ativo para comandos de arquivo, ou nil se em discos/preview.
 func (m *Module) activeFilePane() *paneState {
 	if m.focus == focusRight && m.rightMode == rightModeDir {
 		return &m.right
@@ -644,6 +653,7 @@ func (m *Module) activeFilePane() *paneState {
 	return nil
 }
 
+// reloadPaneCmd incrementa reqSeq do painel e dispara loadDirCmd assíncrono via tea.Cmd (RNF-05).
 func (m *Module) reloadPaneCmd(zone focusZone, pendingFocus string) tea.Cmd {
 	p := m.paneByZone(zone)
 	if p == nil {
@@ -654,6 +664,7 @@ func (m *Module) reloadPaneCmd(zone focusZone, pendingFocus string) tea.Cmd {
 	return loadDirCmd(zone, p.dir, p.reqSeq, pendingFocus)
 }
 
+// activateCurrentEntry entra no diretório selecionado ou abre o arquivo em preview assíncrono no painel direito (RF-ARQ-01, RF-ARQ-02).
 func (m *Module) activateCurrentEntry(p *paneState) tea.Cmd {
 	cur, ok := p.currentEntry()
 	if !ok {
@@ -675,6 +686,7 @@ func (m *Module) activateCurrentEntry(p *paneState) tea.Cmd {
 	return m.loadPreviewCmd(cur.Path)
 }
 
+// goParentDir sobe ao diretório pai mantendo o foco no nome do subdiretório anterior após recarregar (RF-ARQ-01).
 func (m *Module) goParentDir(p *paneState) tea.Cmd {
 	cleanCur := filepath.Clean(p.dir)
 	parent := filepath.Dir(cleanCur)
@@ -689,6 +701,7 @@ func (m *Module) goParentDir(p *paneState) tea.Cmd {
 	return m.reloadPaneCmd(m.focus, prevName)
 }
 
+// triggerPreviewFromContext dispara o preview assíncrono para a entrada selecionada ao ativar o modo preview (RF-ARQ-02).
 func (m *Module) triggerPreviewFromContext() tea.Cmd {
 	if cur, ok := m.left.currentEntry(); ok && !cur.IsParent {
 		return m.loadPreviewCmd(cur.Path)
@@ -699,6 +712,7 @@ func (m *Module) triggerPreviewFromContext() tea.Cmd {
 	return nil
 }
 
+// previewSelectedInLeft atualiza automaticamente o preview ao mover o cursor no painel esquerdo (RF-ARQ-02).
 func (m *Module) previewSelectedInLeft() tea.Cmd {
 	cur, ok := m.left.currentEntry()
 	if !ok {
@@ -715,6 +729,7 @@ func (m *Module) previewSelectedInLeft() tea.Cmd {
 	return m.loadPreviewCmd(target)
 }
 
+// activeBookmarkTarget escolhe o arquivo/diretório sob o cursor ou o diretório atual como alvo de favorito (RF-ARQ-04).
 func (m *Module) activeBookmarkTarget() string {
 	p := m.activeFilePane()
 	if p == nil {
@@ -726,6 +741,7 @@ func (m *Module) activeBookmarkTarget() string {
 	return p.dir
 }
 
+// mountSelectedDiskCmd inicia assincronamente via udisksctl a montagem ou desmontagem do disco selecionado (RF-ARQ-03, RNF-05).
 func (m *Module) mountSelectedDiskCmd() tea.Cmd {
 	if len(m.disks) == 0 || m.diskCursor < 0 || m.diskCursor >= len(m.disks) {
 		m.setStatus("Nenhum dispositivo selecionado", true)
@@ -736,6 +752,7 @@ func (m *Module) mountSelectedDiskCmd() tea.Cmd {
 	return m.udisksMountCmd(!d.Mounted, d.Device)
 }
 
+// startTransferOp valida origem/destino e inicia uma fila em background (opCopy ou opMove) entre painéis (RF-ARQ-01, RF-ARQ-05).
 func (m *Module) startTransferOp(kind opKind) tea.Cmd {
 	if m.bgOp.active {
 		m.setStatus("Aguarde operacao em background concluir", true)
@@ -793,6 +810,7 @@ func (m *Module) startTransferOp(kind opKind) tea.Cmd {
 	return runFileOpStepCmd(job, m.cfg.Search, m.cfg.VaultMountPoint)
 }
 
+// startDeleteOp inicia a fila assíncrona de remoção confirmada via tea.Cmd (RF-ARQ-01, RF-ARQ-05).
 func (m *Module) startDeleteOp(srcPane focusZone, targets []fileOpTarget) tea.Cmd {
 	if m.bgOp.active {
 		m.setStatus("Aguarde operacao em background concluir", true)
@@ -826,13 +844,15 @@ func (m *Module) startDeleteOp(srcPane focusZone, targets []fileOpTarget) tea.Cm
 	return runFileOpStepCmd(job, m.cfg.Search, m.cfg.VaultMountPoint)
 }
 
+// setStatus atualiza a mensagem de status da barra inferior aplicando sanitização RNF-02.
 func (m *Module) setStatus(msg string, isErr bool) {
 	m.statusMsg = sanitizeSingleLine(msg)
 	m.statusErr = isErr
 }
 
-// View renders the top disks card, dual-pane browser/preview, background status bar, and active modal
-// strictly fitting width x height and adhering to RNF-02.
+// View renderiza o cartão de discos no topo, os dois painéis lado a lado (ou preview),
+// a barra inferior de progresso/status e o modal ativo dentro das dimensões exatas
+// width x height, em conformidade estrita com RNF-02 e RNF-04.
 func (m *Module) View(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -930,6 +950,7 @@ func (m *Module) View(width, height int) string {
 	return base
 }
 
+// renderDeleteModalBody constrói o conteúdo do modal de confirmação listando até 5 alvos (RF-ARQ-01, RNF-02).
 func (m *Module) renderDeleteModalBody(contentWidth int) string {
 	if contentWidth < 18 {
 		contentWidth = 18
@@ -955,6 +976,7 @@ func (m *Module) renderDeleteModalBody(contentWidth int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderBottomBar renderiza a barra de progresso de operações em background, o status atual ou o resumo dos painéis (RF-ARQ-05, RNF-02).
 func (m *Module) renderBottomBar(width int) string {
 	if m.bgOp.active {
 		barW := 14
@@ -1006,6 +1028,7 @@ func (m *Module) renderBottomBar(width int) string {
 	return padLineExact(m.styles.TextSecondary.Render(summary), width)
 }
 
+// padLineExact trunca ou preenche s com espaços à direita até a largura visual exata width.
 func padLineExact(s string, width int) string {
 	if width <= 0 {
 		return ""
@@ -1019,6 +1042,7 @@ func padLineExact(s string, width int) string {
 	return s
 }
 
+// fitModuleDimensions ajusta o bloco renderizado exatamente para width colunas por height linhas (RNF-04).
 func fitModuleDimensions(s string, width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""

@@ -2,6 +2,25 @@
 
 Aplicação de terminal (*TUI*) *local-first* e 100% orientada a teclado para integrar em um único binário estático as rotinas de **Psicologia/Saúde** (com cofre clínico criptografado e fisicamente isolado), **Docência** (hierarquia acadêmica, planos, diário de classe, notas e assistente Ollama), **Programação** (Kanban, *Context Snapshot*, `man`/`tldr`/snippets e status Git), **Calendário** (`.ics` e *time-blocking*) e **Suporte ao TDAH** (captura rápida universal, regra dos 3 focos, Pomodoro e Modo Túnel).
 
+## Índice de Navegação (Humanos e Agentes de IA)
+
+| Documento / Recurso | Público-Alvo | Conteúdo |
+| :--- | :--- | :--- |
+| [AGENTS.md](AGENTS.md) | Agentes de IA & Orquestradores | Regras invioláveis, comandos de build/lint/isolamento, prompts de domínio e checklist pré-merge |
+| [.agents/rules/documentacao-ptbr.md](.agents/rules/documentacao-ptbr.md) | Agentes de IA & Contribuidores | Regra 5 de documentação viva (`doc.go`, comentários pt-BR com `RF`/`RNF`, política `RNF-02` e sincronia de guias) |
+| [docs/ARQUITETURA.md](docs/ARQUITETURA.md) | Humanos & Agentes de IA | Arquitetura em camadas, diagramas Mermaid (isolamento e ciclo TEA + EventBus), matriz de eventos e Design System |
+| [docs/MODULOS-E-FLUXOS.md](docs/MODULOS-E-FLUXOS.md) | Humanos & Agentes de IA | Todas as 7 abas (`Alt+1..Alt+7`), overlays globais, máquinas de estado, atalhos reais e fluxos inter-módulos |
+| [docs/SEGURANCA-E-DADOS.md](docs/SEGURANCA-E-DADOS.md) | Humanos & Agentes de IA | Dicionário de dados (`core.db` e `clinica.db`), criptografia Pure-Go AES-256-GCM + Argon2id, `MountGuard` e barreiras `RF-PSI-06` |
+| [docs/MAPA-DO-CODIGO.md](docs/MAPA-DO-CODIGO.md) | Humanos & Agentes de IA | Inventário completo dos 16 pacotes Go (incluindo `doc.go`) e matriz de rastreabilidade `RF/RNF -> pacote -> símbolo -> teste` |
+| [docs/especificacao-requisitos-tui-workspace-v2.md](docs/especificacao-requisitos-tui-workspace-v2.md) | Humanos & Agentes de IA | Especificação original de requisitos funcionais (`RF-*`), não funcionais (`RNF-*`), paleta e contratos |
+| [docs/wireframes-ascii-tui-workspace.md](docs/wireframes-ascii-tui-workspace.md) | Humanos & Agentes de UI | Wireframes ASCII de referência em `100x30` e degradação para `80x24` |
+
+Inspeção rápida da documentação inline de todos os pacotes Go via `go doc`:
+
+```bash
+for pkg in $(go list ./...); do go doc "$pkg" | head -n 5; done
+```
+
 ## Arquitetura Modular
 
 - `cmd/workspace/main.go`: ponto de entrada único com injeção de dependências e `--dry-run-ui`.

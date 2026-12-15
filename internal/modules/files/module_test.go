@@ -17,14 +17,16 @@ import (
 	"tui-workspace/internal/ui"
 )
 
-// --- Thread-safe mocks ---
+// --- Mocks thread-safe para testes do módulo Arquivos & Discos ---
 
+// mockBookmarkStore simula contracts.BookmarkStore em memória com deduplicação por caminho (RF-ARQ-04).
 type mockBookmarkStore struct {
 	mu     sync.Mutex
 	nextID int64
 	items  []contracts.FileBookmark
 }
 
+// AddBookmark insere ou atualiza um favorito em memória atribuindo ID incremental.
 func (s *mockBookmarkStore) AddBookmark(b contracts.FileBookmark) (contracts.FileBookmark, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -41,6 +43,7 @@ func (s *mockBookmarkStore) AddBookmark(b contracts.FileBookmark) (contracts.Fil
 	return b, nil
 }
 
+// RemoveBookmark remove o favorito cujo ID corresponde ao informado.
 func (s *mockBookmarkStore) RemoveBookmark(id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -54,6 +57,7 @@ func (s *mockBookmarkStore) RemoveBookmark(id int64) error {
 	return nil
 }
 
+// ListBookmarks retorna uma cópia segura dos favoritos armazenados.
 func (s *mockBookmarkStore) ListBookmarks() ([]contracts.FileBookmark, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -62,6 +66,7 @@ func (s *mockBookmarkStore) ListBookmarks() ([]contracts.FileBookmark, error) {
 	return out, nil
 }
 
+// mockSearchRegistry simula contracts.SearchRegistry para validar indexação, exclusão e barreira RF-PSI-06.
 type mockSearchRegistry struct {
 	mu      sync.Mutex
 	items   map[string]contracts.SearchItem
@@ -69,12 +74,14 @@ type mockSearchRegistry struct {
 	deleted []string
 }
 
+// newMockSearchRegistry inicializa um índice de busca simulado vazio.
 func newMockSearchRegistry() *mockSearchRegistry {
 	return &mockSearchRegistry{
 		items: make(map[string]contracts.SearchItem),
 	}
 }
 
+// Upsert grava item no mapa e registra o histórico para inspeção nos testes.
 func (r *mockSearchRegistry) Upsert(item contracts.SearchItem) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -83,6 +90,7 @@ func (r *mockSearchRegistry) Upsert(item contracts.SearchItem) error {
 	return nil
 }
 
+// Delete remove id do mapa e registra a exclusão para validação após move/delete.
 func (r *mockSearchRegistry) Delete(id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -91,6 +99,7 @@ func (r *mockSearchRegistry) Delete(id string) error {
 	return nil
 }
 
+// Query realiza busca simples por substring em título e snippet até limit resultados.
 func (r *mockSearchRegistry) Query(text string, limit int) ([]contracts.SearchItem, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -106,8 +115,9 @@ func (r *mockSearchRegistry) Query(text string, limit int) ([]contracts.SearchIt
 	return out, nil
 }
 
-// --- Test helpers ---
+// --- Helpers de teste ---
 
+// newTestStyles inicializa estilos em TrueColor ou ANSI 16 (RNF-01) restaurando o perfil ao término.
 func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	t.Helper()
 	prev := lipgloss.ColorProfile()
@@ -129,11 +139,13 @@ func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	return ui.NewStyles(theme)
 }
 
+// drainCmds drena recursivamente toda a cadeia de tea.Cmd gerada pelo módulo.
 func drainCmds(t *testing.T, m *Module, cmd tea.Cmd) {
 	t.Helper()
 	drainCmdsWithHook(t, m, cmd, nil)
 }
 
+// drainCmdsWithHook executa a fila de tea.Cmd invocando onMsg antes de cada Update (útil para observar progresso em background).
 func drainCmdsWithHook(t *testing.T, m *Module, cmd tea.Cmd, onMsg func(tea.Msg)) {
 	t.Helper()
 	const maxSteps = 100
@@ -173,22 +185,26 @@ func drainCmdsWithHook(t *testing.T, m *Module, cmd tea.Cmd, onMsg func(tea.Msg)
 	}
 }
 
+// sendKey encaminha key para m.Update e devolve o tea.Cmd emitido.
 func sendKey(t *testing.T, m *Module, key tea.KeyMsg) tea.Cmd {
 	t.Helper()
 	_, cmd := m.Update(key)
 	return cmd
 }
 
+// sendRune envia uma tecla de caractere r para m.Update.
 func sendRune(t *testing.T, m *Module, r rune) tea.Cmd {
 	t.Helper()
 	return sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 }
 
+// sendSpecial envia uma tecla especial (Tab, Enter, Space, F5..F8, etc.) para m.Update.
 func sendSpecial(t *testing.T, m *Module, kt tea.KeyType) tea.Cmd {
 	t.Helper()
 	return sendKey(t, m, tea.KeyMsg{Type: kt})
 }
 
+// assertViewDimensionsAndRNF02 valida que m.View respeita RNF-02 e possui exatamente width x height células (RNF-04).
 func assertViewDimensionsAndRNF02(t *testing.T, m *Module, width, height int) string {
 	t.Helper()
 	view := m.View(width, height)
@@ -207,6 +223,7 @@ func assertViewDimensionsAndRNF02(t *testing.T, m *Module, width, height int) st
 	return view
 }
 
+// createSampleTree cria em diretório temporário arquivos Markdown, CSV, Go, PDF e texto acentuado para os testes.
 func createSampleTree(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
@@ -238,6 +255,7 @@ func createSampleTree(t *testing.T) string {
 	return root
 }
 
+// findEntryIndex localiza o índice de name na fatia de fileEntry retornando -1 se ausente.
 func findEntryIndex(entries []fileEntry, name string) int {
 	for i, e := range entries {
 		if e.Name == name {
@@ -247,8 +265,10 @@ func findEntryIndex(entries []fileEntry, name string) int {
 	return -1
 }
 
-// --- Tests ---
+// --- Testes ---
 
+// TestModuleContractsAndHints valida os contratos do módulo de arquivos (WorkspaceModule
+// e InputCaptureChecker) e a conformidade RNF-02 das dicas contextuais.
 func TestModuleContractsAndHints(t *testing.T) {
 	m := New(Config{
 		Styles:   newTestStyles(t, false),
@@ -279,6 +299,9 @@ func TestModuleContractsAndHints(t *testing.T) {
 	}
 }
 
+// TestListingNavigationAndViewsRNF02 valida a ordenação (.., diretórios, arquivos),
+// badges por extensão, renderização ANSI 16 e TrueColor em 80x24/100x30, navegação
+// por teclado (j/k/Enter/Backspace/Tab/Space) e preservação de estado em OnBlur/OnFocus (RF-ARQ-01, RNF-02).
 func TestListingNavigationAndViewsRNF02(t *testing.T) {
 	root := createSampleTree(t)
 
@@ -409,6 +432,9 @@ func TestListingNavigationAndViewsRNF02(t *testing.T) {
 	}
 }
 
+// TestAsyncPreviewMarkdownCSVCodeAndPDF verifica o fluxo assíncrono de pré-visualização
+// via tea.Cmd para Markdown, CSV em tabela ASCII, destaque de código Go, fallback de
+// pdftotext ausente, sanitização de texto PDF para RNF-02 e rolagem de preview (RF-ARQ-02).
 func TestAsyncPreviewMarkdownCSVCodeAndPDF(t *testing.T) {
 	root := createSampleTree(t)
 	m := New(Config{
@@ -499,6 +525,9 @@ func TestAsyncPreviewMarkdownCSVCodeAndPDF(t *testing.T) {
 	}
 }
 
+// TestDiskFallbackAndUdisksDegradation testa o fallback para /proc/mounts + Statfs
+// quando lsblk falha, a prioridade do selo [LOCK ISOLADO] no cofre e a degradação
+// graciosa quando udisksctl retorna erro no modal de montagem (RF-ARQ-05, RF-PSI-06).
 func TestDiskFallbackAndUdisksDegradation(t *testing.T) {
 	root := createSampleTree(t)
 	mountsPath := filepath.Join(t.TempDir(), "mounts")
@@ -558,6 +587,9 @@ func TestDiskFallbackAndUdisksDegradation(t *testing.T) {
 	}
 }
 
+// TestBackgroundCopyMoveAndDelete testa operações assíncronas em segundo plano via tea.Cmd
+// para cópia múltipla (c/F5) com mensagens intermediárias fileOpProgressMsg, movimentação de
+// diretório (F6) e remoção confirmada (d/F8 + y) com remoção em SearchRegistry (RF-ARQ-03).
 func TestBackgroundCopyMoveAndDelete(t *testing.T) {
 	root := createSampleTree(t)
 	destDir := filepath.Join(root, "dest")
@@ -664,6 +696,9 @@ func TestBackgroundCopyMoveAndDelete(t *testing.T) {
 	}
 }
 
+// TestBookmarksAndClinicalVaultSearchIsolation testa favoritos ('b'/'B'), indexação de arquivos
+// comuns no SearchRegistry, exclusão estrita do VaultMountPoint da busca global (RF-PSI-06) e salto
+// de diretório via Enter (RF-ARQ-04).
 func TestBookmarksAndClinicalVaultSearchIsolation(t *testing.T) {
 	base := t.TempDir()
 	normalDir := filepath.Join(base, "work")
@@ -749,6 +784,8 @@ func TestBookmarksAndClinicalVaultSearchIsolation(t *testing.T) {
 	}
 }
 
+// TestResponsiveSmallAndTinyDimensions garante renderização segura sem panics nem violação
+// de RNF-02 nas dimensões 80x24, 100x30, 80x22, 100x28, 40x12, 18x6 e no caso limite 0x0 (RNF-02).
 func TestResponsiveSmallAndTinyDimensions(t *testing.T) {
 	m := New(Config{
 		Styles:   newTestStyles(t, true),
@@ -767,6 +804,9 @@ func TestResponsiveSmallAndTinyDimensions(t *testing.T) {
 	}
 }
 
+// TestBinaryPreviewDiskFocusAndBookmarkRemoval verifica a detecção de arquivo binário
+// no preview, o foco na zona de discos com Shift+Tab, a montagem via mock de udisksRunner ('m')
+// e a remoção de favoritos ('d') com limpeza em SearchRegistry (RF-ARQ-02, RF-ARQ-04, RF-ARQ-05).
 func TestBinaryPreviewDiskFocusAndBookmarkRemoval(t *testing.T) {
 	root := t.TempDir()
 	binPath := filepath.Join(root, "app.bin")
@@ -859,6 +899,9 @@ func TestBinaryPreviewDiskFocusAndBookmarkRemoval(t *testing.T) {
 	drainCmds(t, m, sendSpecial(t, m, tea.KeyEsc))
 }
 
+// TestRealSystemLsblkAndMissingExternalBinaries valida a execução real do detector
+// lsblk do sistema operacional e a degradação graciosa do executor padrão de pdftotext
+// quando binários externos não estão disponíveis ou falham (RF-ARQ-02, RF-ARQ-05).
 func TestRealSystemLsblkAndMissingExternalBinaries(t *testing.T) {
 	root := t.TempDir()
 	pdfPath := filepath.Join(root, "doc.pdf")

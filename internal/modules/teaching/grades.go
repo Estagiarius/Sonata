@@ -12,11 +12,14 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// gradeEvalCol descreve uma coluna de avaliação da planilha de notas e seu peso (RF-DOC-04).
 type gradeEvalCol struct {
 	name   string
 	weight float64
 }
 
+// gradeRowData representa a linha consolidada de um estudante com notas por avaliação,
+// total de faltas e média ponderada calculada (RF-DOC-04).
 type gradeRowData struct {
 	student  string
 	scores   map[string]contracts.StudentGrade
@@ -24,17 +27,21 @@ type gradeRowData struct {
 	avg      float64
 }
 
+// SelectedGradeCell retorna as coordenadas (linha, coluna) da célula atualmente
+// selecionada na planilha de notas, preservadas entre OnBlur e OnFocus (RF-CORE-01, RF-DOC-04).
 func (m *Module) SelectedGradeCell() (row, col int) {
 	return m.gradeRow, m.gradeCol
 }
 
+// editableGradeColsCount informa quantas colunas editáveis existem por linha (avaliações + Faltas).
 func (m *Module) editableGradeColsCount() int {
 	if len(m.gradeRows) == 0 {
 		return 0
 	}
-	return len(m.gradeCols) + 1 // evaluations + Faltas
+	return len(m.gradeCols) + 1 // avaliações + Faltas
 }
 
+// clampGradeCursor garante que os índices gradeRow e gradeCol permaneçam dentro dos limites da grade.
 func (m *Module) clampGradeCursor() {
 	if len(m.gradeRows) == 0 {
 		m.gradeRow = 0
@@ -50,6 +57,9 @@ func (m *Module) clampGradeCursor() {
 	m.gradeCol = clampInt(m.gradeCol, 0, maxCols-1)
 }
 
+// rebuildGradeGrid consolida os lançamentos brutos de StudentGrade em linhas de
+// alunos e colunas de avaliação, recalculando médias ponderadas e preservando a
+// ordem visual quando preserveOrder == true para não deslocar o cursor (RF-DOC-04).
 func (m *Module) rebuildGradeGrid(preserveOrder bool) {
 	prevStudents := make([]string, 0, len(m.gradeRows))
 	prevEvals := make([]string, 0, len(m.gradeCols))
@@ -157,6 +167,8 @@ func (m *Module) rebuildGradeGrid(preserveOrder bool) {
 	m.clampGradeCursor()
 }
 
+// computeWeightedAverage calcula a média ponderada pelas notas e pesos lançados,
+// usando média aritmética simples caso nenhum peso positivo esteja definido (RF-DOC-04).
 func computeWeightedAverage(grades []contracts.StudentGrade) float64 {
 	var sumWeighted, sumWeights, sumPlain float64
 	var count int
@@ -180,6 +192,8 @@ func computeWeightedAverage(grades []contracts.StudentGrade) float64 {
 	return 0
 }
 
+// saveGradeUpdatesCmd persiste assincronamente as notas/faltas editadas no TeachingStore
+// e recarrega a lista consolidada da turma (RF-DOC-04, RNF-05).
 func (m *Module) saveGradeUpdatesCmd(classID int64, updates []contracts.StudentGrade) tea.Cmd {
 	store := m.teaching
 	return func() tea.Msg {
@@ -202,6 +216,8 @@ func (m *Module) saveGradeUpdatesCmd(classID int64, updates []contracts.StudentG
 	}
 }
 
+// handleGradesKey processa navegação célula a célula (h/j/k/l e setas), edição da
+// célula ativa (Enter) e lançamento de novo aluno/avaliação (n) na sub-aba [3] Notas (RF-DOC-04, RNF-03).
 func (m *Module) handleGradesKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.String() {
 	case "h", "left":
@@ -231,6 +247,7 @@ func (m *Module) handleGradesKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// openGradeCellModal abre o modal de edição para a nota ou faltas da célula selecionada (RF-DOC-04).
 func (m *Module) openGradeCellModal() {
 	m.clampGradeCursor()
 	if len(m.gradeRows) == 0 {
@@ -254,6 +271,7 @@ func (m *Module) openGradeCellModal() {
 	m.gradeCellInput.Focus()
 }
 
+// handleGradeCellModalKey gerencia a edição da célula ativa no modal (Enter/Ctrl+S confirma, Esc cancela).
 func (m *Module) handleGradeCellModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -266,6 +284,8 @@ func (m *Module) handleGradeCellModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// submitGradeCellEdit valida a nota ou faltas digitadas, aplica atualização
+// imediata preservando a posição (gradeRow, gradeCol) e envia saveGradeUpdatesCmd (RF-DOC-04).
 func (m *Module) submitGradeCellEdit() tea.Cmd {
 	if m.gradeEditRow < 0 || m.gradeEditRow >= len(m.gradeRows) {
 		m.closeModal()
@@ -338,6 +358,7 @@ func (m *Module) submitGradeCellEdit() tea.Cmd {
 	return m.saveGradeUpdatesCmd(m.activeClassID, updates)
 }
 
+// applyGradeUpdatesInMemory reflete imediatamente notas/faltas editadas na grade em RAM recalculando médias.
 func (m *Module) applyGradeUpdatesInMemory(updates []contracts.StudentGrade) {
 	for _, u := range updates {
 		found := false
@@ -356,6 +377,7 @@ func (m *Module) applyGradeUpdatesInMemory(updates []contracts.StudentGrade) {
 	m.rebuildGradeGrid(true)
 }
 
+// renderGradeCellModalBody renderiza o contexto do aluno, avaliação/peso, coordenadas e input da célula.
 func (m *Module) renderGradeCellModalBody(contentWidth int) string {
 	if m.gradeEditRow < 0 || m.gradeEditRow >= len(m.gradeRows) {
 		return "Celula invalida."
@@ -380,6 +402,7 @@ func (m *Module) renderGradeCellModalBody(contentWidth int) string {
 	return strings.Join(lines, "\n")
 }
 
+// openAddGradeModal prepara o modal de criação de novo lançamento (aluno, avaliação, peso, nota e faltas, RF-DOC-04).
 func (m *Module) openAddGradeModal() {
 	m.modal = modalAddGrade
 	m.modalField = 0
@@ -391,6 +414,7 @@ func (m *Module) openAddGradeModal() {
 	m.focusAddGradeField(0)
 }
 
+// focusAddGradeField alterna o foco circularmente entre os 5 campos do modal de lançamento de nota.
 func (m *Module) focusAddGradeField(idx int) {
 	m.modalField = ((idx % 5) + 5) % 5
 	inputs := []*lineInput{
@@ -409,6 +433,7 @@ func (m *Module) focusAddGradeField(idx int) {
 	}
 }
 
+// handleAddGradeModalKey controla navegação entre campos e confirmação no modal de lançamento de nota (RNF-03).
 func (m *Module) handleAddGradeModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -439,6 +464,7 @@ func (m *Module) handleAddGradeModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// submitAddGrade valida o novo lançamento, atualiza a grade local e persiste via saveGradeUpdatesCmd (RF-DOC-04).
 func (m *Module) submitAddGrade() tea.Cmd {
 	student := sanitizeRNF02(strings.TrimSpace(m.addGradeStudentInput.Value()))
 	evalName := sanitizeRNF02(strings.TrimSpace(m.addGradeEvalInput.Value()))
@@ -476,6 +502,7 @@ func (m *Module) submitAddGrade() tea.Cmd {
 	return m.saveGradeUpdatesCmd(m.activeClassID, []contracts.StudentGrade{g})
 }
 
+// renderAddGradeModalBody renderiza os cinco campos do modal de lançamento de nota conforme RNF-02.
 func (m *Module) renderAddGradeModalBody(contentWidth int) string {
 	lines := []string{
 		m.styles.TextSecondary.Render(components.Truncate("Turma: "+m.selectedClassLabel(), contentWidth)),
@@ -491,6 +518,9 @@ func (m *Module) renderAddGradeModalBody(contentWidth int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderNotasView renderiza a planilha TUI responsiva da sub-aba [3] Notas usando
+// Box-Drawing (│, ┼, ┄), rolando janelas de colunas e linhas conforme a célula
+// ativa e destacando médias < 6.0 com StateWarn e prefixo '!' (RF-DOC-04, RNF-02, RNF-04).
 func (m *Module) renderNotasView(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -507,7 +537,7 @@ func (m *Module) renderNotasView(width, height int) string {
 
 	m.clampGradeCursor()
 
-	// Responsive column widths for both 80 and 100+ terminals.
+	// Larguras responsivas de coluna para terminais de 80 e 100+ colunas.
 	studentW := 12
 	evalW := 7
 	fltW := 5
@@ -519,7 +549,7 @@ func (m *Module) renderNotasView(width, height int) string {
 		mediaW = 7
 	}
 
-	// Fixed overhead when >= 0 evals: studentW + "|"(1) + fltW + "|"(1) + mediaW
+	// Sobrecarga fixa das colunas obrigatórias: studentW + "|"(1) + fltW + "|"(1) + mediaW.
 	fixedW := studentW + 1 + fltW + 1 + mediaW
 	availEvalW := maxInt(0, width-fixedW)
 	maxVisibleEvals := 0
@@ -542,7 +572,7 @@ func (m *Module) renderNotasView(width, height int) string {
 		evalEnd = 0
 	}
 
-	// Build header and divider line.
+	// Monta cabeçalho e linha divisória em Box-Drawing.
 	var hdrParts []string
 	var sepParts []string
 
@@ -630,6 +660,7 @@ func (m *Module) renderNotasView(width, height int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderGradeCellValue formata uma célula numérica da planilha destacando a célula selecionada com colchetes e estilo reverso.
 func (m *Module) renderGradeCellValue(raw string, cellW int, selected bool) string {
 	txt := strings.TrimSpace(raw)
 	if selected {
@@ -643,6 +674,7 @@ func (m *Module) renderGradeCellValue(raw string, cellW int, selected bool) stri
 	return m.styles.TextPrimary.Render(centerCell(txt, cellW))
 }
 
+// padCell alinha s à esquerda dentro da largura fixa w com truncamento seguro.
 func padCell(s string, w int) string {
 	s = components.Truncate(s, w)
 	if len(s) < w {
@@ -651,6 +683,7 @@ func padCell(s string, w int) string {
 	return s
 }
 
+// centerCell centraliza s dentro da largura fixa w com truncamento seguro.
 func centerCell(s string, w int) string {
 	s = components.Truncate(s, w)
 	if len(s) >= w {

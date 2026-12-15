@@ -12,6 +12,8 @@ import (
 	"tui-workspace/internal/ui"
 )
 
+// hasNumericPrefix informa se s já inicia com prefixo numérico seguido de ponto
+// (ex.: "1. INICIO"), evitando duplicação da numeração pelo formatModuleBadge.
 func hasNumericPrefix(s string) bool {
 	s = strings.TrimSpace(s)
 	if len(s) < 2 {
@@ -24,6 +26,9 @@ func hasNumericPrefix(s string) bool {
 	return i > 0 && i < len(s) && s[i] == '.'
 }
 
+// formatModuleBadge formata o selo ASCII do módulo ativo na barra superior
+// (ex.: "[1. INICIO]", "[WORKSPACE]"), removendo sequências ANSI de moduleTitle e
+// garantindo compatibilidade estrita com RNF-02 (RF-CORE-01).
 func formatModuleBadge(activeIdx int, moduleTitle string) string {
 	clean := strings.TrimSpace(ui.StripANSI(moduleTitle))
 	if clean == "" {
@@ -41,7 +46,15 @@ func formatModuleBadge(activeIdx int, moduleTitle string) string {
 	return fmt.Sprintf("[%s]", clean)
 }
 
-// RenderHeader renders the top fixed status bar across width columns using strictly RNF-02 symbols.
+// RenderHeader renderiza a barra de status superior fixa de 1 linha ocupando exatamente
+// width colunas com símbolos estritamente compatíveis com RNF-02 (Seção 4.3).
+//
+// Exibe à esquerda a marca ("WORKSPACE // " ou "WS // " em larguras estreitas), o
+// selo do módulo ativo (RF-CORE-01) e eventuais sub-abas (SubTabsProvider); à direita,
+// renderiza o cronômetro Pomodoro opcional (RF-TDAH-04), o estado do Cofre Clínico
+// ("Cofre: [OPEN] MM:SS", "[LOCK]" ou "[NO-DISK]", conforme RF-PSI-01 e RF-PSI-03),
+// a disponibilidade do Ollama local ("Ollama: *" ou "Ollama: off", RNF-06) e o
+// relógio atual ("HH:MM"), aplicando truncamento responsivo para SIGWINCH (RNF-04).
 func RenderHeader(
 	styles *ui.Styles,
 	activeIdx int,
@@ -152,7 +165,7 @@ func RenderHeader(
 		return leftPart + hdrBase.Render(strings.Repeat(" ", gap)) + rightPart
 	}
 
-	// Responsive fallback when terminal is very narrow: shorten brand and keep bracketed module badge.
+	// Fallback responsivo quando o terminal é muito estreito: abrevia a marca e preserva o selo entre colchetes.
 	if width > rightW+4 {
 		availLeft := width - rightW - 1
 		brand := fullBrand
@@ -165,7 +178,7 @@ func RenderHeader(
 		availBadge := availLeft - lipgloss.Width(brand)
 		compactBadge := badge
 		if lipgloss.Width(compactBadge) > availBadge && availBadge >= 5 {
-			innerMax := availBadge - 2 // [ ... ]
+			innerMax := availBadge - 2 // colchetes [ ... ]
 			inner := strings.TrimSuffix(strings.TrimPrefix(badge, "["), "]")
 			compactBadge = "[" + Truncate(inner, innerMax) + "]"
 		}
@@ -188,7 +201,10 @@ func RenderHeader(
 	return res
 }
 
-// RenderFooter renders dynamic which-key style key hints separated by " | " within width columns.
+// RenderFooter renderiza o rodapé dinâmico estilo which-key (Seção 4.1 e 4.3)
+// exibindo os atalhos contextuais hints separados por " | " dentro de exatamente
+// width colunas visuais, apoiando a operação 100% por teclado (RNF-03) e o
+// ajuste responsivo ao redimensionar o terminal (RNF-04).
 func RenderFooter(styles *ui.Styles, hints []contracts.KeyHint, width int) string {
 	styles = ensureStyles(styles)
 	if width <= 0 {

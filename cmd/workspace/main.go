@@ -25,27 +25,48 @@ import (
 	"tui-workspace/internal/ui"
 )
 
+// workspaceOptions reúne os parâmetros de linha de comando aceitos pelo
+// binário tui-workspace para execução interativa ou verificação dry-run.
 type workspaceOptions struct {
-	dryRunUI  bool
-	dataDir   string
+	// dryRunUI renderiza os 7 módulos sem interface interativa, valida RNF-02 e encerra.
+	dryRunUI bool
+	// dataDir sobrescreve o diretório de persistência de core.db e exportações (RNF-08).
+	dataDir string
+	// configDir sobrescreve o diretório de configuração onde reside theme.toml.
 	configDir string
+	// vaultPath define o ponto de montagem externo do Cofre Clínico (RF-PSI-01).
 	vaultPath string
+	// ollamaURL define a URL base do serviço local Ollama (RF-DOC-06, RNF-06).
 	ollamaURL string
 }
 
+// workspaceBundle agrupa o modelo raiz App e os componentes concretos montados
+// por buildWorkspace para execução principal ou inspeção nos testes de QA.
 type workspaceBundle struct {
-	app      *core.App
-	store    *db.SQLiteStore
-	vault    *db.EncryptedVault
-	bus      *core.InMemoryBus
-	theme    *ui.Theme
-	styles   *ui.Styles
+	// app é o modelo raiz Bubble Tea que hospeda os módulos e modais globais.
+	app *core.App
+	// store é o repositório SQLite principal (core.db).
+	store *db.SQLiteStore
+	// vault é o controlador criptográfico e de isolamento do Cofre Clínico.
+	vault *db.EncryptedVault
+	// bus é o barramento de eventos em memória compartilhado entre os módulos.
+	bus *core.InMemoryBus
+	// theme é o tema carregado com detecção automática TrueColor/ANSI 16 (RNF-01).
+	theme *ui.Theme
+	// styles são os estilos Lipgloss derivados de theme.
+	styles *ui.Styles
+	// teaching é a referência direta ao módulo de Docência (útil nos testes de QA).
 	teaching *teaching.Module
-	tdah     *tdah.Module
+	// tdah é a referência direta ao módulo TDAH (útil nos testes de QA).
+	tdah *tdah.Module
+	// calendar é a referência direta ao módulo de Calendário.
 	calendar *calendar.Module
-	health   *healthpsi.Module
+	// health é a referência direta ao módulo de Saúde & PSI (útil nos testes de QA).
+	health *healthpsi.Module
 }
 
+// main é o ponto de entrada do binário: interpreta as flags de CLI, executa o
+// workspace via run e finaliza o processo com o código de saída apropriado.
 func main() {
 	opts := parseFlags(os.Args[1:])
 	code, err := run(opts)
@@ -58,6 +79,8 @@ func main() {
 	os.Exit(code)
 }
 
+// parseFlags interpreta os argumentos de linha de comando usando FlagSet com
+// ContinueOnError para suportar chamadas tanto da CLI quanto de testes.
 func parseFlags(args []string) workspaceOptions {
 	fs := flag.NewFlagSet("tui-workspace", flag.ContinueOnError)
 	var opts workspaceOptions
@@ -70,6 +93,9 @@ func parseFlags(args []string) workspaceOptions {
 	return opts
 }
 
+// resolveDataDir determina o diretório de dados persistentes seguindo a
+// convenção XDG ($XDG_DATA_HOME/tui-workspace ou ~/.local/share/tui-workspace)
+// para portabilidade e backup via Git (RNF-08).
 func resolveDataDir(explicit string) (string, error) {
 	if p := strings.TrimSpace(explicit); p != "" {
 		return p, nil
@@ -84,6 +110,8 @@ func resolveDataDir(explicit string) (string, error) {
 	return filepath.Join(home, ".local", "share", "tui-workspace"), nil
 }
 
+// resolveConfigDir determina o diretório de configuração do tema seguindo
+// $XDG_CONFIG_HOME/tui-workspace ou ~/.config/tui-workspace (Seção 4.4).
 func resolveConfigDir(explicit string) (string, error) {
 	if p := strings.TrimSpace(explicit); p != "" {
 		return p, nil
@@ -98,6 +126,11 @@ func resolveConfigDir(explicit string) (string, error) {
 	return filepath.Join(home, ".config", "tui-workspace"), nil
 }
 
+// buildWorkspace realiza a composição de dependências (Onda 3): carrega o tema
+// com fallback ANSI 16 (RNF-01), inicia o EventBus e suas automações, abre
+// core.db com seed inicial idempotente, configura a guarda do Cofre Clínico e
+// o cliente Ollama, instancia os 7 módulos isolados na ordem Alt+1..7 e monta
+// o modelo raiz core.App (RF-CORE-01, RF-CORE-05, RNF-05, RNF-06).
 func buildWorkspace(opts workspaceOptions, mountsFile string, autoLock time.Duration) (*workspaceBundle, error) {
 	dataDir, err := resolveDataDir(opts.dataDir)
 	if err != nil {
@@ -116,6 +149,7 @@ func buildWorkspace(opts workspaceOptions, mountsFile string, autoLock time.Dura
 		vaultPath = vault.DefaultMountPoint
 	}
 
+	// Carrega theme.toml (criando a partir do embed se inexistente) e ajusta o perfil Lipgloss.
 	theme, err := ui.LoadTheme(configDir)
 	if err != nil {
 		return nil, fmt.Errorf("load theme: %w", err)
@@ -126,6 +160,7 @@ func buildWorkspace(opts workspaceOptions, mountsFile string, autoLock time.Dura
 	bus := core.NewEventBus()
 	wireGlobalAutomations(bus)
 
+	// Abre o banco principal não clínico e popula dados iniciais apenas se estiver vazio.
 	coreDBPath := filepath.Join(dataDir, "core.db")
 	store, err := db.OpenSQLiteStore(coreDBPath, vaultPath)
 	if err != nil {
@@ -136,6 +171,7 @@ func buildWorkspace(opts workspaceOptions, mountsFile string, autoLock time.Dura
 		return nil, fmt.Errorf("seed defaults: %w", err)
 	}
 
+	// Inicializa a barreira física do Cofre Clínico e o cliente assíncrono do Ollama.
 	guard := vault.NewMountGuard(vaultPath, autoLock, mountsFile)
 	clinicalVault := db.NewEncryptedVault(guard, bus)
 	aiClient := ollama.NewClient(opts.ollamaURL, nil)
@@ -148,6 +184,7 @@ func buildWorkspace(opts workspaceOptions, mountsFile string, autoLock time.Dura
 	exportsDir := filepath.Join(dataDir, "exports")
 	_ = os.MkdirAll(exportsDir, 0o755)
 
+	// Instancia cada módulo consumindo apenas contracts, ui e infra via interfaces.
 	dashMod := dashboard.New(dashboard.Config{
 		Styles:   styles,
 		Bus:      bus,
@@ -214,6 +251,7 @@ func buildWorkspace(opts workspaceOptions, mountsFile string, autoLock time.Dura
 		BreakMinutes: 5,
 	})
 
+	// Registra os 7 módulos na ordem canônica dos atalhos Alt+1..Alt+7 (RF-CORE-01).
 	registry := core.NewRegistry(
 		dashMod,
 		calMod,
@@ -251,6 +289,15 @@ func buildWorkspace(opts workspaceOptions, mountsFile string, autoLock time.Dura
 	}, nil
 }
 
+// wireGlobalAutomations conecta as regras globais de automação entre módulos
+// no EventBus sem criar dependências diretas entre pacotes de módulos (RF-CORE-04).
+//
+// Regra EvtLessonCompleted -> EvtNavigateModule: quando o usuário marca uma
+// aula (contexto DOC) como "Ministrada" no módulo Calendário (ModCalendar), esta
+// automação solicita a navegação para o módulo Docência (ModTeaching) com
+// SubAction "diary", abrindo o Diário de Classe pós-aula (RF-DOC-03). O filtro
+// ev.Source != contracts.ModCalendar evita disparos redundantes quando o próprio
+// módulo de Docência publica EvtLessonCompleted já estando ativo na tela.
 func wireGlobalAutomations(bus *core.InMemoryBus) {
 	if bus == nil {
 		return
@@ -271,6 +318,10 @@ func wireGlobalAutomations(bus *core.InMemoryBus) {
 	})
 }
 
+// run inicializa o ambiente de execução (criando diretórios temporários isolados
+// quando --dry-run-ui está ativo para não sujar o perfil real do usuário),
+// garante o trancamento do Cofre Clínico e fechamento do SQLite ao encerrar
+// (RF-PSI-03) e inicia o loop TEA ou a inspeção dry-run.
 func run(opts workspaceOptions) (int, error) {
 	var tempCleanupDirs []string
 	defer func() {
@@ -318,6 +369,10 @@ func run(opts workspaceOptions) (int, error) {
 	return 0, nil
 }
 
+// runDryRunUI percorre não interativamente todas as 7 abas (Alt+1..7) nas
+// resoluções 80x24 e 100x30 validando estritamente a ausência de glifos fora
+// do padrão RNF-02, retorna ao Dashboard (100x30) e imprime o diagnóstico do
+// perfil de cores detectado (TrueColor ou ANSI16, RNF-01, RNF-04).
 func runDryRunUI(bundle *workspaceBundle) (int, error) {
 	sizes := []struct {
 		w, h int
@@ -338,7 +393,7 @@ func runDryRunUI(bundle *workspaceBundle) (int, error) {
 		}
 	}
 
-	// Return to Dashboard at 100x30 for output inspection.
+	// Retorna ao Dashboard em 100x30 para exibição na saída do dry-run.
 	_, _ = bundle.app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	_, _ = bundle.app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}, Alt: true})
 	dashView := bundle.app.View()

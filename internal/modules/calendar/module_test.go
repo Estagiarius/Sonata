@@ -17,26 +17,30 @@ import (
 	"tui-workspace/internal/ui"
 )
 
-// --- Thread-Safe Mocks ---
+// --- Mocks thread-safe para testes do módulo Calendário ---
 
+// mockEventBus simula contracts.EventBus com proteção de RWMutex para inspeção de eventos publicados (RF-CORE-04).
 type mockEventBus struct {
 	mu       sync.RWMutex
 	handlers map[contracts.EventTopic][]contracts.EventHandler
 	events   []contracts.DomainEvent
 }
 
+// newMockEventBus constrói um mockEventBus com mapa de inscritos inicializado.
 func newMockEventBus() *mockEventBus {
 	return &mockEventBus{
 		handlers: make(map[contracts.EventTopic][]contracts.EventHandler),
 	}
 }
 
+// Subscribe registra um handler para topic no barramento simulado.
 func (b *mockEventBus) Subscribe(topic contracts.EventTopic, handler contracts.EventHandler) {
 	b.mu.Lock()
 	b.handlers[topic] = append(b.handlers[topic], handler)
 	b.mu.Unlock()
 }
 
+// Publish registra o evento e dispara os handlers inscritos sem manter mutex travado.
 func (b *mockEventBus) Publish(event contracts.DomainEvent) {
 	b.mu.Lock()
 	b.events = append(b.events, event)
@@ -50,6 +54,7 @@ func (b *mockEventBus) Publish(event contracts.DomainEvent) {
 	}
 }
 
+// Published retorna uma cópia dos eventos publicados até o momento.
 func (b *mockEventBus) Published() []contracts.DomainEvent {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -58,12 +63,14 @@ func (b *mockEventBus) Published() []contracts.DomainEvent {
 	return out
 }
 
+// mockCalendarStore simula contracts.CalendarStore em memória com proteção de mutex (RF-CAL-01 a RF-CAL-05).
 type mockCalendarStore struct {
 	mu     sync.Mutex
 	nextID int64
 	events []contracts.CalendarEvent
 }
 
+// newMockCalendarStore inicializa a store com eventos opcionais atribuindo IDs sequenciais.
 func newMockCalendarStore(initial ...contracts.CalendarEvent) *mockCalendarStore {
 	s := &mockCalendarStore{}
 	for _, ev := range initial {
@@ -78,6 +85,7 @@ func newMockCalendarStore(initial ...contracts.CalendarEvent) *mockCalendarStore
 	return s
 }
 
+// CreateEvent persiste ev no slice em memória gerando novo ID.
 func (s *mockCalendarStore) CreateEvent(ev contracts.CalendarEvent) (contracts.CalendarEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -87,6 +95,7 @@ func (s *mockCalendarStore) CreateEvent(ev contracts.CalendarEvent) (contracts.C
 	return ev, nil
 }
 
+// UpdateEvent atualiza um evento existente localizado pelo ID.
 func (s *mockCalendarStore) UpdateEvent(ev contracts.CalendarEvent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -99,6 +108,7 @@ func (s *mockCalendarStore) UpdateEvent(ev contracts.CalendarEvent) error {
 	return errors.New("event not found")
 }
 
+// DeleteEvent remove o evento com o ID informado ou retorna erro se ausente.
 func (s *mockCalendarStore) DeleteEvent(id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -111,6 +121,7 @@ func (s *mockCalendarStore) DeleteEvent(id int64) error {
 	return errors.New("event not found")
 }
 
+// ListEventsBetween retorna eventos que interceptam o intervalo [start, end).
 func (s *mockCalendarStore) ListEventsBetween(start, end time.Time) ([]contracts.CalendarEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -123,6 +134,7 @@ func (s *mockCalendarStore) ListEventsBetween(start, end time.Time) ([]contracts
 	return out, nil
 }
 
+// FindByICSUID localiza um evento pelo UID iCalendar para deduplicação na importação .ics (RF-CAL-05).
 func (s *mockCalendarStore) FindByICSUID(uid string) (*contracts.CalendarEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -135,6 +147,7 @@ func (s *mockCalendarStore) FindByICSUID(uid string) (*contracts.CalendarEvent, 
 	return nil, nil
 }
 
+// All devolve cópia de todos os eventos armazenados no mock para asserções de teste.
 func (s *mockCalendarStore) All() []contracts.CalendarEvent {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -143,25 +156,30 @@ func (s *mockCalendarStore) All() []contracts.CalendarEvent {
 	return out
 }
 
+// mockLinkGraph simula contracts.LinkGraph para testar exibição de vínculos cruzados (RF-CORE-03).
 type mockLinkGraph struct {
 	mu    sync.RWMutex
 	links map[string][]contracts.SearchItem
 }
 
+// newMockLinkGraph cria um grafo de vínculos em memória vazio.
 func newMockLinkGraph() *mockLinkGraph {
 	return &mockLinkGraph{
 		links: make(map[string][]contracts.SearchItem),
 	}
 }
 
+// Link implementa contracts.LinkGraph no mock como operação no-op.
 func (g *mockLinkGraph) Link(sourceType, sourceID, targetType, targetID string) error {
 	return nil
 }
 
+// LinkWithRelation implementa contracts.LinkGraph no mock como operação no-op.
 func (g *mockLinkGraph) LinkWithRelation(sourceType, sourceID, targetType, targetID, relation string) error {
 	return nil
 }
 
+// AddMockLink associa item a uma entidade (entityType:entityID) para os cenários de teste.
 func (g *mockLinkGraph) AddMockLink(entityType, entityID string, item contracts.SearchItem) {
 	g.mu.Lock()
 	key := entityType + ":" + entityID
@@ -169,6 +187,7 @@ func (g *mockLinkGraph) AddMockLink(entityType, entityID string, item contracts.
 	g.mu.Unlock()
 }
 
+// GetLinks retorna cópia dos itens vinculados à entidade consultada.
 func (g *mockLinkGraph) GetLinks(entityType, entityID string) ([]contracts.SearchItem, error) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -179,8 +198,9 @@ func (g *mockLinkGraph) GetLinks(entityType, entityID string) ([]contracts.Searc
 	return out, nil
 }
 
-// --- Test Helpers ---
+// --- Helpers de teste ---
 
+// newTestStyles carrega o tema padrão em modo TrueColor ou ANSI 16 (RNF-01) restaurando o perfil após o teste.
 func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	t.Helper()
 	prev := lipgloss.ColorProfile()
@@ -202,6 +222,7 @@ func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	return ui.NewStyles(theme)
 }
 
+// execCmds drena a fila de tea.Cmd gerados por Init/Update simulando o runtime do Bubble Tea.
 func execCmds(t *testing.T, mod contracts.WorkspaceModule, cmd tea.Cmd) contracts.WorkspaceModule {
 	t.Helper()
 	const maxSteps = 20
@@ -234,6 +255,7 @@ func execCmds(t *testing.T, mod contracts.WorkspaceModule, cmd tea.Cmd) contract
 	return mod
 }
 
+// sendKey envia uma tecla para mod.Update e executa quaisquer comandos assíncronos resultantes.
 func sendKey(t *testing.T, mod *calendar.Module, k tea.KeyMsg) *calendar.Module {
 	t.Helper()
 	updated, cmd := mod.Update(k)
@@ -243,6 +265,7 @@ func sendKey(t *testing.T, mod *calendar.Module, k tea.KeyMsg) *calendar.Module 
 	return updated.(*calendar.Module)
 }
 
+// typeString simula a digitação caractere a caractere de s enviando KeyMsgs para mod.
 func typeString(t *testing.T, mod *calendar.Module, s string) *calendar.Module {
 	t.Helper()
 	for _, r := range s {
@@ -255,6 +278,7 @@ func typeString(t *testing.T, mod *calendar.Module, s string) *calendar.Module {
 	return mod
 }
 
+// assertExactDimensions garante que rendered tem exatamente wantH linhas com largura visual wantW (RNF-04).
 func assertExactDimensions(t *testing.T, rendered string, wantW, wantH int) {
 	t.Helper()
 	lines := strings.Split(rendered, "\n")
@@ -268,6 +292,7 @@ func assertExactDimensions(t *testing.T, rendered string, wantW, wantH int) {
 	}
 }
 
+// assertRNF02 verifica estritamente se rendered obedece às faixas permitidas pela RNF-02.
 func assertRNF02(t *testing.T, rendered string) {
 	t.Helper()
 	if err := ui.ValidateRNF02(rendered); err != nil {
@@ -275,13 +300,16 @@ func assertRNF02(t *testing.T, rendered string) {
 	}
 }
 
+// todayAt constrói um time.Time na data corrente com a hora e minuto especificados.
 func todayAt(hour, min int) time.Time {
 	now := time.Now()
 	return time.Date(now.Year(), now.Month(), now.Day(), hour, min, 0, 0, now.Location())
 }
 
-// --- Tests ---
+// --- Testes ---
 
+// TestModuleContractsAndHints verifica os contratos de identidade do módulo de calendário,
+// o estado inicial de captura de texto e as dicas contextuais compatíveis com RNF-02.
 func TestModuleContractsAndHints(t *testing.T) {
 	mod := calendar.New(calendar.Config{})
 	if mod.ID() != contracts.ModCalendar {
@@ -302,6 +330,9 @@ func TestModuleContractsAndHints(t *testing.T) {
 	}
 }
 
+// TestViewModesToggleAndSubTabsHeader testa a alternância entre os modos Diária, Semanal
+// e Mensal (d/s/w/m), o cabeçalho SubTabsHeader, o layout em 7 colunas e a conformidade RNF-02
+// (RF-CAL-01).
 func TestViewModesToggleAndSubTabsHeader(t *testing.T) {
 	store := newMockCalendarStore(
 		contracts.CalendarEvent{
@@ -379,6 +410,9 @@ func TestViewModesToggleAndSubTabsHeader(t *testing.T) {
 	}
 }
 
+// TestCreateEventFormAndTransitionSuggestionAndInsertT testa a criação de evento pelo modal 'n',
+// a captura de texto (IsCapturingText) preservando '?', a sugestão de transição [t] entre
+// contextos adjacentes e a inserção rápida com a tecla 't' (RF-CAL-02, RF-CAL-03).
 func TestCreateEventFormAndTransitionSuggestionAndInsertT(t *testing.T) {
 	store := newMockCalendarStore(
 		contracts.CalendarEvent{
@@ -480,6 +514,9 @@ func TestCreateEventFormAndTransitionSuggestionAndInsertT(t *testing.T) {
 	}
 }
 
+// TestCognitiveOverloadAlertAndTransitionsExcluded garante que 8h regulares mais
+// 1h de transição não disparam sobrecarga cognitiva, e que 9h regulares ativam
+// o alerta visual StateWarn no resumo do dia (RF-CAL-05).
 func TestCognitiveOverloadAlertAndTransitionsExcluded(t *testing.T) {
 	// Exactly 8h of non-transition events + 1h of transition buffers -> must NOT overload!
 	store := newMockCalendarStore(
@@ -543,6 +580,9 @@ func TestCognitiveOverloadAlertAndTransitionsExcluded(t *testing.T) {
 	}
 }
 
+// TestCrossLinksDOCLessonCompletionAndEvtTaskScheduled testa a consulta de vínculos
+// em LinkGraph, a publicação de EvtLessonCompleted via tecla 'x' apenas em blocos [DOC]
+// e o recarregamento reativo ao receber EvtTaskScheduled pelo EventBus (RF-CAL-01, RNF-04).
 func TestCrossLinksDOCLessonCompletionAndEvtTaskScheduled(t *testing.T) {
 	bus := newMockEventBus()
 	links := newMockLinkGraph()
@@ -638,6 +678,9 @@ func TestCrossLinksDOCLessonCompletionAndEvtTaskScheduled(t *testing.T) {
 	}
 }
 
+// TestICSRoundtripExportAndImportCmd testa ExportICS/ParseICS em ida e volta com caracteres
+// escapados, linhas dobradas, isolamento de VALARM aninhado, DURATION, comandos 'e'/'i'
+// via tea.Cmd e deduplicação por ICSUID (RF-CAL-04).
 func TestICSRoundtripExportAndImportCmd(t *testing.T) {
 	t1 := time.Date(2026, 12, 14, 9, 0, 0, 0, time.Local)
 	t2 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.Local)
@@ -762,6 +805,9 @@ func TestICSRoundtripExportAndImportCmd(t *testing.T) {
 	}
 }
 
+// TestResponsiveViewsAndRNF02AcrossSizesAndThemes valida a responsividade e a conformidade
+// RNF-02 em TrueColor e ANSI 16 nas dimensões 80x24, 100x30 e 40x12, além da navegação
+// de dias com 'h'/'l' e renderização de modais (RF-CAL-01, RNF-02).
 func TestResponsiveViewsAndRNF02AcrossSizesAndThemes(t *testing.T) {
 	store := newMockCalendarStore(
 		contracts.CalendarEvent{
@@ -824,6 +870,9 @@ func TestResponsiveViewsAndRNF02AcrossSizesAndThemes(t *testing.T) {
 	}
 }
 
+// TestArrowNavigationFormValidationConflictsAndNilStore valida o fallback quando
+// CalendarStore, Bus ou Links são nulos, navegação por setas, mensagens de validação do
+// formulário, alternância dos 5 contextos e detecção de conflitos sobrepostos (RF-CAL-02, RF-CAL-03).
 func TestArrowNavigationFormValidationConflictsAndNilStore(t *testing.T) {
 	// Test nil CalendarStore/Bus/Links fallback & cycling all 5 contexts
 	mod := calendar.New(calendar.Config{

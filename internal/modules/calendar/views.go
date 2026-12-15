@@ -11,6 +11,7 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// renderBaseView seleciona e renderiza a visão ativa (Diário, Semanal ou Mensal) respeitando width x height (RF-CAL-01, RNF-04).
 func (m *Module) renderBaseView(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -25,6 +26,8 @@ func (m *Module) renderBaseView(width, height int) string {
 	}
 }
 
+// viewDaily renderiza a visão diária em dois painéis (timeline à esquerda e detalhes/alertas à direita),
+// empilhando verticalmente em terminais estreitos (< 64 colunas) conforme RNF-04 (RF-CAL-01 a RF-CAL-04).
 func (m *Module) viewDaily(width, height int) string {
 	rows := buildDailyRows(m.selectedDate, m.events, m.transitionMinutes)
 	cursor := m.clampDailyCursor(rows)
@@ -81,6 +84,7 @@ func (m *Module) viewDaily(width, height int) string {
 	return lipgloss.JoinHorizontal(lipgloss.Top, leftCard, " ", rightCard)
 }
 
+// renderDailyTimelineContent aplica rolagem à lista de timelineRow e anexa a linha de status quando houver espaço (RF-CAL-01).
 func (m *Module) renderDailyTimelineContent(rows []timelineRow, cursor, innerW, innerH int) string {
 	if innerW < 4 || innerH <= 0 {
 		return ""
@@ -134,6 +138,8 @@ func (m *Module) renderDailyTimelineContent(rows []timelineRow, cursor, innerW, 
 	return strings.Join(lines, "\n")
 }
 
+// formatTimelineRow formata uma linha da timeline diária com blocos █/░, badge semântico,
+// marcações de aula concluída ([OK]), conflito ([!]) e sugestão de transição ([t]) conforme RNF-02.
 func (m *Module) formatTimelineRow(row timelineRow, selected bool, innerW int) string {
 	prefix := "  "
 	if selected {
@@ -216,6 +222,8 @@ func (m *Module) formatTimelineRow(row timelineRow, selected bool, innerW int) s
 	return components.Truncate(rendered, innerW)
 }
 
+// renderDetailsContent exibe metadados do evento/slot selecionado, vínculos cruzados (LinkGraph)
+// e o alerta cognitivo de sobrecarga e conflitos do dia (RF-CAL-02, RF-CAL-03, RF-CAL-04, RF-CORE-03).
 func (m *Module) renderDetailsContent(rows []timelineRow, cursor int, metrics dayMetrics, innerW, innerH int) string {
 	if innerW < 4 || innerH <= 0 {
 		return ""
@@ -321,6 +329,8 @@ func (m *Module) renderDetailsContent(rows []timelineRow, cursor int, metrics da
 	return strings.Join(lines, "\n")
 }
 
+// viewWeekly renderiza a grade semanal em 7 colunas (Seg a Dom) com carga, badges e resumo inferior,
+// degradando para lista vertical compacta quando innerW < 34 (RF-CAL-01, RF-CAL-02, RF-CAL-04, RNF-04).
 func (m *Module) viewWeekly(width, height int) string {
 	weekStart := weekStartMonday(m.selectedDate)
 	weekEnd := weekStart.AddDate(0, 0, 6)
@@ -336,7 +346,7 @@ func (m *Module) viewWeekly(width, height int) string {
 		return components.RenderCard(m.styles, title, "Terminal muito estreito", width, height, true, m.ContextColorToken())
 	}
 
-	// Compute 7 column widths summing cleanly to innerW - 6 (for 6 '|' separators).
+	// Calcula as larguras das 7 colunas somando exatamente innerW - 6 (para 6 separadores '|').
 	if innerW < 34 {
 		var compact []string
 		for d := 0; d < 7; d++ {
@@ -370,7 +380,7 @@ func (m *Module) viewWeekly(width, height int) string {
 		dayLoad[i] = computeDayMetrics(d, m.events, m.dailyLimitHours)
 	}
 
-	// Header row & divider row
+	// Linha de cabeçalho e linha divisória em Box-Drawing (RNF-02).
 	var hdrCols []string
 	var divCols []string
 	for i := 0; i < 7; i++ {
@@ -400,7 +410,7 @@ func (m *Module) viewWeekly(width, height int) string {
 	headerLine := strings.Join(hdrCols, vSep)
 	dividerLine := m.styles.BorderMuted.Render(strings.Join(divCols, "┼"))
 
-	// Bottom summary takes 2 lines if innerH >= 6.
+	// Resumo inferior ocupa 2 linhas quando innerH >= 6.
 	footerLines := 0
 	if innerH >= 6 {
 		footerLines = 2
@@ -410,7 +420,7 @@ func (m *Module) viewWeekly(width, height int) string {
 		bodyH = 1
 	}
 
-	// Build rendered cell lines per day column.
+	// Constrói as linhas renderizadas das células por coluna diária.
 	colCells := make([][]string, 7)
 	for i := 0; i < 7; i++ {
 		cw := colWidths[i]
@@ -525,6 +535,7 @@ func (m *Module) viewWeekly(width, height int) string {
 	return components.RenderCard(m.styles, title, strings.Join(out, "\n"), width, height, true, m.ContextColorToken())
 }
 
+// viewMonthly renderiza a grade mensal compacta e, em larguras >= 74, o painel lateral do dia selecionado (RF-CAL-01, RNF-04).
 func (m *Module) viewMonthly(width, height int) string {
 	monthTitle := fmt.Sprintf("MES: %s %04d", monthShortUpper(m.selectedDate.Month()), m.selectedDate.Year())
 	weeks := monthGrid(m.selectedDate)
@@ -551,6 +562,7 @@ func (m *Module) viewMonthly(width, height int) string {
 	return lipgloss.JoinHorizontal(lipgloss.Top, leftCard, " ", rightCard)
 }
 
+// renderMonthGridContent gera a grade mensal com marcadores '>' (selecionado), '*' (há eventos) e '!' (sobrecarga) em RNF-02.
 func (m *Module) renderMonthGridContent(weeks [][]time.Time, innerW, innerH int) string {
 	if innerW < 21 || innerH <= 0 {
 		return ""
@@ -636,6 +648,7 @@ func (m *Module) renderMonthGridContent(weeks [][]time.Time, innerW, innerH int)
 	return strings.Join(lines, "\n")
 }
 
+// renderMonthDaySidebar renderiza os compromissos e alerta cognitivo do dia selecionado ao lado da grade mensal (RF-CAL-01, RF-CAL-04).
 func (m *Module) renderMonthDaySidebar(innerW, innerH int) string {
 	if innerW < 4 || innerH <= 0 {
 		return ""
@@ -698,6 +711,7 @@ func (m *Module) renderMonthDaySidebar(innerW, innerH int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderNewEventModal sobrepõe o formulário centralizado de criação de evento com borda dupla (RF-CAL-02, RNF-02).
 func (m *Module) renderNewEventModal(bg string, width, height int) string {
 	modalW := 60
 	if width-4 < modalW {
@@ -747,6 +761,7 @@ func (m *Module) renderNewEventModal(bg string, width, height int) string {
 	)
 }
 
+// renderImportICSModal sobrepõe o modal de entrada de caminho para importação .ics RFC 5545 (RF-CAL-05, RNF-02).
 func (m *Module) renderImportICSModal(bg string, width, height int) string {
 	modalW := 64
 	if width-4 < modalW {
@@ -782,6 +797,7 @@ func (m *Module) renderImportICSModal(bg string, width, height int) string {
 	)
 }
 
+// renderInlineStatusPlain devolve a mensagem de erro ou status já sanitizada sem códigos ANSI.
 func (m *Module) renderInlineStatusPlain() string {
 	if m.errMsg != "" {
 		return "[!] " + sanitizeRNF02(m.errMsg)
@@ -792,6 +808,7 @@ func (m *Module) renderInlineStatusPlain() string {
 	return ""
 }
 
+// renderInlineStatusLine estiliza a mensagem de erro (StateErr) ou sucesso (StateOK) limitada a maxW colunas.
 func (m *Module) renderInlineStatusLine(maxW int) string {
 	if m.errMsg != "" {
 		return m.styles.StateErr.Render(components.Truncate("[!] "+sanitizeRNF02(m.errMsg), maxW))
@@ -802,6 +819,7 @@ func (m *Module) renderInlineStatusLine(maxW int) string {
 	return ""
 }
 
+// padASCII preenche s com espaços à direita até atingir a largura visual width.
 func padASCII(s string, width int) string {
 	w := lipgloss.Width(s)
 	if w >= width {
@@ -810,6 +828,7 @@ func padASCII(s string, width int) string {
 	return s + strings.Repeat(" ", width-w)
 }
 
+// padCenterASCII centraliza s dentro de width colunas usando espaços ASCII.
 func padCenterASCII(s string, width int) string {
 	w := lipgloss.Width(s)
 	if w >= width {
@@ -820,10 +839,12 @@ func padCenterASCII(s string, width int) string {
 	return strings.Repeat(" ", left) + s + strings.Repeat(" ", right)
 }
 
+// sameDay informa se a e b representam o mesmo dia civil (ano, mês e dia).
 func sameDay(a, b time.Time) bool {
 	return a.Year() == b.Year() && a.Month() == b.Month() && a.Day() == b.Day()
 }
 
+// minInt retorna o menor valor entre a e b.
 func minInt(a, b int) int {
 	if a < b {
 		return a

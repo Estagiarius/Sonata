@@ -17,20 +17,23 @@ import (
 	"tui-workspace/internal/ui"
 )
 
-// --- Thread-safe Mocks ---
+// --- Mocks thread-safe para testes isolados ---
 
+// mockEventBus simula contracts.EventBus em memória para validar emissão e assinatura de EvtLessonCompleted.
 type mockEventBus struct {
 	mu       sync.RWMutex
 	handlers map[contracts.EventTopic][]contracts.EventHandler
 	events   []contracts.DomainEvent
 }
 
+// newMockEventBus instancia um barramento de eventos em memória para testes.
 func newMockEventBus() *mockEventBus {
 	return &mockEventBus{
 		handlers: make(map[contracts.EventTopic][]contracts.EventHandler),
 	}
 }
 
+// Subscribe registra handler para o tópico informado sob mutex.
 func (b *mockEventBus) Subscribe(topic contracts.EventTopic, handler contracts.EventHandler) {
 	if handler == nil {
 		return
@@ -40,6 +43,7 @@ func (b *mockEventBus) Subscribe(topic contracts.EventTopic, handler contracts.E
 	b.mu.Unlock()
 }
 
+// Publish armazena o evento publicado e notifica os handlers registrados sem manter o mutex.
 func (b *mockEventBus) Publish(event contracts.DomainEvent) {
 	b.mu.Lock()
 	b.events = append(b.events, event)
@@ -50,6 +54,7 @@ func (b *mockEventBus) Publish(event contracts.DomainEvent) {
 	}
 }
 
+// Events retorna uma cópia segura dos eventos publicados no barramento.
 func (b *mockEventBus) Events() []contracts.DomainEvent {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -58,6 +63,7 @@ func (b *mockEventBus) Events() []contracts.DomainEvent {
 	return out
 }
 
+// mockTeachingStore simula contracts.TeachingStore em memória para árvore acadêmica, planos, notas e materiais.
 type mockTeachingStore struct {
 	mu        sync.Mutex
 	nextID    int64
@@ -67,10 +73,12 @@ type mockTeachingStore struct {
 	materials []contracts.TeachingMaterial
 }
 
+// newMockTeachingStore cria um repositório simulado de Docência com ID inicial sequencial.
 func newMockTeachingStore() *mockTeachingStore {
 	return &mockTeachingStore{nextID: 100}
 }
 
+// ListAcademicNodes devolve uma cópia de todos os nós acadêmicos armazenados.
 func (s *mockTeachingStore) ListAcademicNodes() ([]contracts.AcademicNode, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -79,6 +87,7 @@ func (s *mockTeachingStore) ListAcademicNodes() ([]contracts.AcademicNode, error
 	return out, nil
 }
 
+// CreateAcademicNode atribui ID caso necessário e persiste um novo nó acadêmico.
 func (s *mockTeachingStore) CreateAcademicNode(node contracts.AcademicNode) (contracts.AcademicNode, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -90,6 +99,7 @@ func (s *mockTeachingStore) CreateAcademicNode(node contracts.AcademicNode) (con
 	return node, nil
 }
 
+// ListLessonPlans retorna os planos de aula associados à turma classID.
 func (s *mockTeachingStore) ListLessonPlans(classID int64) ([]contracts.LessonPlan, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -102,6 +112,7 @@ func (s *mockTeachingStore) ListLessonPlans(classID int64) ([]contracts.LessonPl
 	return out, nil
 }
 
+// SaveLessonPlan insere ou atualiza um plano de aula no repositório simulado.
 func (s *mockTeachingStore) SaveLessonPlan(plan contracts.LessonPlan) (contracts.LessonPlan, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -121,6 +132,7 @@ func (s *mockTeachingStore) SaveLessonPlan(plan contracts.LessonPlan) (contracts
 	return plan, nil
 }
 
+// ListStudentGrades retorna as notas e faltas cadastradas para a turma classID.
 func (s *mockTeachingStore) ListStudentGrades(classID int64) ([]contracts.StudentGrade, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -133,6 +145,7 @@ func (s *mockTeachingStore) ListStudentGrades(classID int64) ([]contracts.Studen
 	return out, nil
 }
 
+// SaveStudentGrade insere ou atualiza uma nota/frequência por ID ou por chave (turma, aluno, avaliação).
 func (s *mockTeachingStore) SaveStudentGrade(grade contracts.StudentGrade) (contracts.StudentGrade, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -160,6 +173,7 @@ func (s *mockTeachingStore) SaveStudentGrade(grade contracts.StudentGrade) (cont
 	return grade, nil
 }
 
+// ListMaterials retorna os materiais didáticos vinculados à disciplina subjectID.
 func (s *mockTeachingStore) ListMaterials(subjectID int64) ([]contracts.TeachingMaterial, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -172,6 +186,7 @@ func (s *mockTeachingStore) ListMaterials(subjectID int64) ([]contracts.Teaching
 	return out, nil
 }
 
+// SaveMaterial cria ou atualiza um material didático no repositório simulado.
 func (s *mockTeachingStore) SaveMaterial(mat contracts.TeachingMaterial) (contracts.TeachingMaterial, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -191,11 +206,13 @@ func (s *mockTeachingStore) SaveMaterial(mat contracts.TeachingMaterial) (contra
 	return mat, nil
 }
 
+// mockSearchRegistry simula contracts.SearchRegistry em memória para validar indexação de planos e materiais.
 type mockSearchRegistry struct {
 	mu    sync.Mutex
 	items []contracts.SearchItem
 }
 
+// Upsert insere ou atualiza item no índice simulado.
 func (r *mockSearchRegistry) Upsert(item contracts.SearchItem) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -209,19 +226,24 @@ func (r *mockSearchRegistry) Upsert(item contracts.SearchItem) error {
 	return nil
 }
 
+// Delete implementa contracts.SearchRegistry no mock como no-op.
 func (r *mockSearchRegistry) Delete(id string) error { return nil }
+
+// Query retorna uma cópia dos itens indexados no mock.
 func (r *mockSearchRegistry) Query(text string, limit int) ([]contracts.SearchItem, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]contracts.SearchItem(nil), r.items...), nil
 }
 
+// Items devolve uma cópia segura de todos os itens gravados em mockSearchRegistry.
 func (r *mockSearchRegistry) Items() []contracts.SearchItem {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]contracts.SearchItem(nil), r.items...)
 }
 
+// mockAIService simula contracts.AIService (Ollama) para testar modos online, offline e chamadas RAG.
 type mockAIService struct {
 	mu          sync.Mutex
 	available   bool
@@ -234,12 +256,14 @@ type mockAIService struct {
 	embedCalls  int
 }
 
+// IsAvailable informa se o serviço Ollama simulado está acessível.
 func (a *mockAIService) IsAvailable(ctx context.Context) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.available
 }
 
+// ListModels retorna os modelos configurados ou modelsErr simulando Ollama offline.
 func (a *mockAIService) ListModels(ctx context.Context) ([]string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -249,6 +273,7 @@ func (a *mockAIService) ListModels(ctx context.Context) ([]string, error) {
 	return append([]string(nil), a.models...), nil
 }
 
+// Generate registra a requisição AIRequest para inspeção e retorna resposta ou erro simulado.
 func (a *mockAIService) Generate(ctx context.Context, req contracts.AIRequest) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -259,6 +284,7 @@ func (a *mockAIService) Generate(ctx context.Context, req contracts.AIRequest) (
 	return a.generateOut, nil
 }
 
+// Embed contabiliza chamadas e produz vetores determinísticos por palavra-chave para validar busca RAG híbrida.
 func (a *mockAIService) Embed(ctx context.Context, caller contracts.ModuleID, text string) ([]float32, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -276,8 +302,9 @@ func (a *mockAIService) Embed(ctx context.Context, caller contracts.ModuleID, te
 	return []float32{0, 0, 1}, nil
 }
 
-// --- Test Helpers ---
+// --- Helpers de Teste ---
 
+// newTestStyles carrega um tema isolado em diretório temporário alternando entre TrueColor e ANSI-16.
 func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	t.Helper()
 	prev := lipgloss.ColorProfile()
@@ -299,6 +326,7 @@ func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	return ui.NewStyles(theme)
 }
 
+// execCmds drena recursivamente comandos e tea.BatchMsg gerados pelo módulo sob teste.
 func execCmds(t *testing.T, mod *teaching.Module, cmd tea.Cmd) {
 	t.Helper()
 	queue := []tea.Cmd{}
@@ -336,17 +364,20 @@ func execCmds(t *testing.T, mod *teaching.Module, cmd tea.Cmd) {
 	}
 }
 
+// sendKey envia uma tecla ao módulo e executa toda a cadeia de comandos gerada.
 func sendKey(t *testing.T, mod *teaching.Module, key tea.KeyMsg) {
 	t.Helper()
 	_, cmd := mod.Update(key)
 	execCmds(t, mod, cmd)
 }
 
+// sendRune envia uma tecla de runa ao módulo.
 func sendRune(t *testing.T, mod *teaching.Module, s string) {
 	t.Helper()
 	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)})
 }
 
+// typeString digita uma string caractere a caractere no módulo.
 func typeString(t *testing.T, mod *teaching.Module, text string) {
 	t.Helper()
 	for _, r := range text {
@@ -358,6 +389,7 @@ func typeString(t *testing.T, mod *teaching.Module, text string) {
 	}
 }
 
+// assertExactDimensions valida que a renderização ocupa exatamente wantWidth x wantHeight células.
 func assertExactDimensions(t *testing.T, rendered string, wantWidth, wantHeight int) {
 	t.Helper()
 	lines := strings.Split(rendered, "\n")
@@ -371,6 +403,7 @@ func assertExactDimensions(t *testing.T, rendered string, wantWidth, wantHeight 
 	}
 }
 
+// seedDefaultAcademicStore popula um mockTeachingStore padrão com instituição, curso, disciplina, duas turmas, planos, notas e materiais.
 func seedDefaultAcademicStore() *mockTeachingStore {
 	s := newMockTeachingStore()
 	instID := int64(1)
@@ -443,8 +476,10 @@ func seedDefaultAcademicStore() *mockTeachingStore {
 	return s
 }
 
-// --- Tests ---
+// --- Testes Unitários ---
 
+// TestModuleContractsAndSubTabs valida identidade do módulo (Alt+5), sub-abas
+// [1..4], conformidade RNF-02 de cabeçalhos/dicas e proteção de dígitos em IsCapturingText.
 func TestModuleContractsAndSubTabs(t *testing.T) {
 	styles := newTestStyles(t, false)
 	mod := teaching.New(teaching.Config{Styles: styles})
@@ -510,6 +545,8 @@ func TestModuleContractsAndSubTabs(t *testing.T) {
 	}
 }
 
+// TestAcademicHierarchyNavigationAndAddNode valida navegação na árvore acadêmica
+// com recarga por turma e inclusão de nova turma/semestre via modal (RF-DOC-01).
 func TestAcademicHierarchyNavigationAndAddNode(t *testing.T) {
 	styles := newTestStyles(t, false)
 	store := seedDefaultAcademicStore()
@@ -557,6 +594,9 @@ func TestAcademicHierarchyNavigationAndAddNode(t *testing.T) {
 	}
 }
 
+// TestLessonPlansMarkMinistradaAndDiarioEventFlow valida criação de plano,
+// marcação como "Ministrada" (m) com publicação de EvtLessonCompleted, edição no
+// Diário e abertura automática via evento externo vindo do Calendário (RF-DOC-02, RF-DOC-03, RF-CORE-04).
 func TestLessonPlansMarkMinistradaAndDiarioEventFlow(t *testing.T) {
 	styles := newTestStyles(t, false)
 	store := seedDefaultAcademicStore()
@@ -669,6 +709,9 @@ func TestLessonPlansMarkMinistradaAndDiarioEventFlow(t *testing.T) {
 	}
 }
 
+// TestGradesNavigationPreservesCellAcrossBlurFocusAndQuickCapture valida
+// navegação célula a célula na planilha, preservação da célula selecionada em
+// OnBlur/OnFocus/WindowSizeMsg (fluxo Captura Rápida) e persistência de notas/faltas (RF-DOC-04, RF-CORE-01).
 func TestGradesNavigationPreservesCellAcrossBlurFocusAndQuickCapture(t *testing.T) {
 	styles := newTestStyles(t, false)
 	store := seedDefaultAcademicStore()
@@ -763,6 +806,8 @@ func TestGradesNavigationPreservesCellAcrossBlurFocusAndQuickCapture(t *testing.
 	}
 }
 
+// TestGradesWeightedAverageAndStateWarnHighlight valida cálculo de média ponderada
+// distinta da média simples e destaque visual StateWarn com prefixo '!' abaixo de 6.0 (RF-DOC-04).
 func TestGradesWeightedAverageAndStateWarnHighlight(t *testing.T) {
 	styles := newTestStyles(t, false)
 	lipgloss.SetColorProfile(termenv.TrueColor)
@@ -802,6 +847,8 @@ func TestGradesWeightedAverageAndStateWarnHighlight(t *testing.T) {
 	}
 }
 
+// TestMaterialsCreationAndSearchIndexing valida catalogação de materiais didáticos
+// por disciplina/tags e indexação automática no SearchRegistry global (RF-DOC-05, RF-CORE-02).
 func TestMaterialsCreationAndSearchIndexing(t *testing.T) {
 	styles := newTestStyles(t, false)
 	store := seedDefaultAcademicStore()
@@ -841,6 +888,8 @@ func TestMaterialsCreationAndSearchIndexing(t *testing.T) {
 	}
 }
 
+// TestOllamaGracefulDegradationOfflineAndNil verifica degradação graciosa sem
+// panic quando Ollama está offline ou AI == nil, mantendo Fallback Lexical no RAG (RF-DOC-06, RNF-06).
 func TestOllamaGracefulDegradationOfflineAndNil(t *testing.T) {
 	styles := newTestStyles(t, false)
 	store := seedDefaultAcademicStore()
@@ -929,6 +978,8 @@ func TestOllamaGracefulDegradationOfflineAndNil(t *testing.T) {
 	}
 }
 
+// TestOllamaOnlineGenerateHybridRAGAndCycleModels valida troca cíclica de modelo (M),
+// geração de rascunho com CallerModule == ModTeaching (g) e busca RAG híbrida via Embed (r) (RF-DOC-06).
 func TestOllamaOnlineGenerateHybridRAGAndCycleModels(t *testing.T) {
 	styles := newTestStyles(t, false)
 	store := seedDefaultAcademicStore()
@@ -985,6 +1036,8 @@ func TestOllamaOnlineGenerateHybridRAGAndCycleModels(t *testing.T) {
 	}
 }
 
+// TestViewDimensionsAndStrictRNF02 verifica dimensões exatas (80x24 e 100x30),
+// perfis TrueColor e ANSI-16, modais e sanitização dinâmica RNF-02 sem panic em tamanhos mínimos (RNF-01, RNF-02, RNF-04).
 func TestViewDimensionsAndStrictRNF02(t *testing.T) {
 	store := seedDefaultAcademicStore()
 	bus := newMockEventBus()

@@ -15,10 +15,13 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// checkOllamaCmd sonda assincronamente a disponibilidade do Ollama local e sua lista inicial de modelos (RF-DOC-06, RNF-05, RNF-06).
 func (m *Module) checkOllamaCmd() tea.Cmd {
 	return m.fetchOllamaModelsCmd(false)
 }
 
+// fetchOllamaModelsCmd consulta IsAvailable e ListModels (/api/tags) com timeout
+// de 2s em tea.Cmd assíncrono, degradando graciosamente quando offline ou nil (RF-DOC-06, RNF-05, RNF-06).
 func (m *Module) fetchOllamaModelsCmd(cycle bool) tea.Cmd {
 	ai := m.ai
 	return func() tea.Msg {
@@ -52,6 +55,9 @@ func (m *Module) fetchOllamaModelsCmd(cycle bool) tea.Cmd {
 	}
 }
 
+// generateWithOllamaCmd dispara assincronamente AIService.Generate (timeout 20s)
+// identificando CallerModule == contracts.ModTeaching para gerar rascunhos de plano,
+// rubrica ou questões sem travar a interface (RF-DOC-06, RNF-05, RNF-06).
 func (m *Module) generateWithOllamaCmd(kind aiDraftKind, prompt, model, classLabel string) tea.Cmd {
 	ai := m.ai
 	return func() tea.Msg {
@@ -90,6 +96,7 @@ func (m *Module) generateWithOllamaCmd(kind aiDraftKind, prompt, model, classLab
 	}
 }
 
+// ragCandidate representa um plano de aula ou material candidato ranqueado na busca RAG local (RF-DOC-06).
 type ragCandidate struct {
 	kind       string // "PLANO" | "MATERIAL"
 	title      string
@@ -102,6 +109,10 @@ type ragCandidate struct {
 	totalScore float64
 }
 
+// runRAGSearchCmd executa em background a busca RAG sobre planos e materiais da
+// árvore acadêmica: combina pontuação lexical com similaridade de cosseno via
+// AIService.Embed (CallerModule == contracts.ModTeaching) quando o Ollama está online
+// e degrada automaticamente para Fallback Lexical quando offline ou nil (RF-DOC-06, RNF-05, RNF-06).
 func (m *Module) runRAGSearchCmd(query string) tea.Cmd {
 	store := m.teaching
 	ai := m.ai
@@ -376,6 +387,7 @@ func (m *Module) runRAGSearchCmd(query string) tea.Cmd {
 	}
 }
 
+// tokenizeQuery extrai tokens únicos sem acentuação e pontuação para busca lexical RAG (RF-DOC-06).
 func tokenizeQuery(q string) []string {
 	fields := strings.Fields(asciiFold(q))
 	out := make([]string, 0, len(fields))
@@ -391,6 +403,8 @@ func tokenizeQuery(q string) []string {
 	return out
 }
 
+// lexicalMatchScore pontua correspondências exatas e por tokens no título e corpo
+// para ranqueamento híbrido ou fallback quando o Ollama está offline (RF-DOC-06, RNF-06).
 func lexicalMatchScore(foldedQuery string, tokens []string, foldedTitle, foldedText string) float64 {
 	var score float64
 	if foldedQuery != "" {
@@ -410,6 +424,7 @@ func lexicalMatchScore(foldedQuery string, tokens []string, foldedTitle, foldedT
 	return score
 }
 
+// cosineSimilarity calcula a similaridade do cosseno entre dois vetores de embedding (RF-DOC-06).
 func cosineSimilarity(a, b []float32) float64 {
 	n := len(a)
 	if len(b) < n {
@@ -432,6 +447,7 @@ func cosineSimilarity(a, b []float32) float64 {
 	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
 }
 
+// firstNonEmpty devolve o primeiro argumento não vazio após aparar espaços em branco.
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if strings.TrimSpace(v) != "" {
@@ -441,12 +457,14 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
+// openAIGenerateModal abre o modal de geração de rascunhos pedagógicos via Ollama (tecla g, RF-DOC-06).
 func (m *Module) openAIGenerateModal() {
 	m.modal = modalAIGenerate
 	m.aiPromptInput.Reset()
 	m.aiPromptInput.Focus()
 }
 
+// handleAIGenerateModalKey alterna tipo de rascunho (Tab) e dispara generateWithOllamaCmd (Enter, RF-DOC-06).
 func (m *Module) handleAIGenerateModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -472,6 +490,7 @@ func (m *Module) handleAIGenerateModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// renderAIGenerateModalBody renderiza o tipo de artefato, modelo selecionado e campo de prompt (RNF-02).
 func (m *Module) renderAIGenerateModalBody(contentWidth int) string {
 	model := m.currentModel
 	if strings.TrimSpace(model) == "" {
@@ -488,12 +507,14 @@ func (m *Module) renderAIGenerateModalBody(contentWidth int) string {
 	return strings.Join(lines, "\n")
 }
 
+// openRAGQueryModal abre o modal de consulta RAG sobre planos e materiais anteriores (tecla r, RF-DOC-06).
 func (m *Module) openRAGQueryModal() {
 	m.modal = modalRAGQuery
 	m.ragQueryInput.Reset()
 	m.ragQueryInput.Focus()
 }
 
+// handleRAGQueryModalKey valida a consulta e dispara runRAGSearchCmd em background (RF-DOC-06, RNF-05).
 func (m *Module) handleRAGQueryModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -514,6 +535,7 @@ func (m *Module) handleRAGQueryModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// renderRAGQueryModalBody renderiza o modo RAG ativo (híbrido ou fallback lexical) e o campo de busca (RNF-02, RNF-06).
 func (m *Module) renderRAGQueryModalBody(contentWidth int) string {
 	modeHint := "Ollama Embed + Lexical"
 	if !m.ollamaOnline {
@@ -529,6 +551,8 @@ func (m *Module) renderRAGQueryModalBody(contentWidth int) string {
 	return strings.Join(lines, "\n")
 }
 
+// handleAIResultModalKey permite rolar o resultado gerado/RAG, fechar ou converter
+// um rascunho de plano gerado em novo plano de aula com a tecla 'a' (RF-DOC-02, RF-DOC-06).
 func (m *Module) handleAIResultModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.String() {
 	case "esc", "enter", "q":
@@ -557,6 +581,7 @@ func (m *Module) handleAIResultModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// renderAIResultModalBody aplica quebra de linha para contentWidth e pagina o conteúdo no modal de resultado (RNF-02).
 func (m *Module) renderAIResultModalBody(contentWidth, maxLines int) string {
 	raw := sanitizeRNF02(m.aiResultBody)
 	lines := wrapTextLines(raw, contentWidth)
@@ -579,6 +604,7 @@ func (m *Module) renderAIResultModalBody(contentWidth, maxLines int) string {
 	return strings.Join(visible, "\n")
 }
 
+// wrapTextLines quebra text em linhas de no máximo maxW colunas preservando palavras quando possível.
 func wrapTextLines(text string, maxW int) []string {
 	if maxW <= 1 {
 		maxW = 20

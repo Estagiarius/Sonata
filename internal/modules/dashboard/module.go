@@ -15,32 +15,52 @@ import (
 	"tui-workspace/internal/ui"
 )
 
+// Garantia em tempo de compilação de que Module implementa contracts.WorkspaceModule.
 var _ contracts.WorkspaceModule = (*Module)(nil)
 
+// Índices dos quadrantes da grade 2x2 e limites operacionais do Dashboard (RF-CORE-05, RF-CAL-04, RNF-05).
 const (
+	// quadAgenda identifica o quadrante superior esquerdo (AGENDA DE HOJE).
 	quadAgenda = 0
-	quadFocus  = 1
-	quadInbox  = 2
+	// quadFocus identifica o quadrante superior direito (FOCO ATUAL TDAH).
+	quadFocus = 1
+	// quadInbox identifica o quadrante inferior esquerdo (INBOX RAPIDA).
+	quadInbox = 2
+	// quadHealth identifica o quadrante inferior direito (SAUDE & SISTEMA).
 	quadHealth = 3
-	quadCount  = 4
+	// quadCount representa o total de quadrantes navegáveis por Tab/Shift+Tab.
+	quadCount = 4
 
+	// dailyWorkloadLimitHours define o teto diário padrão de horas alocadas antes de alertar sobrecarga (RF-CAL-04).
 	dailyWorkloadLimitHours = 8.0
-	aiCheckTimeout          = 1500 * time.Millisecond
+	// aiCheckTimeout limita a sondagem assíncrona de disponibilidade do Ollama para não degradar a UI (RNF-05, RNF-06).
+	aiCheckTimeout = 1500 * time.Millisecond
 )
 
-// Config configures the Dashboard module dependencies.
+// Config agrupa as dependências e parâmetros opcionais injetados no módulo Dashboard (RF-CORE-05).
 type Config struct {
-	Styles   *ui.Styles
-	Bus      contracts.EventBus
-	Tasks    contracts.TaskStore
+	// Styles define a paleta e os estilos compartilhados da TUI (fallback para ui.NewStyles(false) se nil).
+	Styles *ui.Styles
+	// Bus permite assinar eventos reativos e publicar solicitações de navegação (RF-CORE-04).
+	Bus contracts.EventBus
+	// Tasks fornece tarefas em foco e itens da caixa de entrada rápida (RF-TDAH-01, RF-TDAH-02).
+	Tasks contracts.TaskStore
+	// Calendar fornece os compromissos exibidos na agenda diária (RF-CAL-04).
 	Calendar contracts.CalendarStore
-	Health   contracts.PersonalHealthStore
-	Vault    contracts.ClinicalVault
-	AI       contracts.AIService
+	// Health fornece logs recentes de sono e energia para o cartão de saúde (RF-PSI-05).
+	Health contracts.PersonalHealthStore
+	// Vault informa o estado atual do Cofre Clínico sem expor dados sensíveis (RF-PSI-01).
+	Vault contracts.ClinicalVault
+	// AI consulta disponibilidade e modelo ativo do Ollama local com degradação graciosa (RNF-06).
+	AI contracts.AIService
+	// RootPath define o ponto de montagem avaliado via syscall.Statfs (padrão "/").
 	RootPath string
 }
 
-// Module implements the Alt+1 Dashboard (Home) workspace module.
+// Module implementa o módulo Dashboard (Alt+1) satisfazendo contracts.WorkspaceModule.
+// Mantém estado de navegação em memória (RF-CORE-01), cache assíncrono alimentado por
+// tea.Cmd (RNF-05) e canal coalescido para reagir a eventos do EventBus (RF-CORE-04)
+// sem acoplamento direto com outros pacotes de internal/modules/*.
 type Module struct {
 	styles   *ui.Styles
 	bus      contracts.EventBus
@@ -58,7 +78,7 @@ type Module struct {
 	agendaCursor int
 	inboxCursor  int
 
-	// Cached domain state (updated asynchronously via tea.Cmd)
+	// Estado de domínio em cache (atualizado assincronamente via tea.Cmd).
 	agenda      []contracts.CalendarEvent
 	focusTask   *contracts.Task
 	nextStep    string
@@ -84,6 +104,7 @@ type Module struct {
 	pendingLock   bool
 }
 
+// dashboardDataMsg transporta o snapshot assíncrono de agenda, foco, inbox, saúde, disco e cofre (RNF-05).
 type dashboardDataMsg struct {
 	seq         uint64
 	agenda      []contracts.CalendarEvent
@@ -96,12 +117,14 @@ type dashboardDataMsg struct {
 	vaultStatus contracts.VaultStatus
 }
 
+// aiStatusMsg transporta o resultado assíncrono da sondagem ao AIService (Ollama) para degradação graciosa (RNF-06).
 type aiStatusMsg struct {
 	seq    uint64
 	online bool
 	model  string
 }
 
+// busEventMsg entrega ao loop TEA eventos coalescidos recebidos do EventBus em background (RF-CORE-04).
 type busEventMsg struct {
 	hasPomodoro bool
 	pomodoro    contracts.PomodoroStatusPayload
@@ -109,7 +132,8 @@ type busEventMsg struct {
 	vaultLocked bool
 }
 
-// New constructs a Dashboard Module with safe defaults and EventBus subscriptions.
+// New constrói um Module de Dashboard com padrões seguros (RNF-06) e assina
+// os tópicos relevantes do EventBus quando fornecido (RF-CORE-04).
 func New(cfg Config) *Module {
 	styles := cfg.Styles
 	if styles == nil {
@@ -141,6 +165,8 @@ func New(cfg Config) *Module {
 	return m
 }
 
+// subscribeBusEvents registra handlers thread-safe no EventBus para sincronizar
+// inbox, agenda, saúde, cofre clínico e cronômetro Pomodoro sem bloquear quem publica (RF-CORE-04).
 func (m *Module) subscribeBusEvents() {
 	reloadHandler := func(ev contracts.DomainEvent) {
 		m.mu.Lock()
@@ -176,6 +202,7 @@ func (m *Module) subscribeBusEvents() {
 	})
 }
 
+// signalBus envia um sinal não bloqueante em eventSignal para despertar o listener TEA do EventBus.
 func (m *Module) signalBus() {
 	select {
 	case m.eventSignal <- struct{}{}:
@@ -183,22 +210,23 @@ func (m *Module) signalBus() {
 	}
 }
 
-// ID implements contracts.WorkspaceModule.
+// ID retorna o identificador único do módulo Dashboard (contracts.ModDashboard).
 func (m *Module) ID() contracts.ModuleID {
 	return contracts.ModDashboard
 }
 
-// Title implements contracts.WorkspaceModule.
+// Title retorna o título exibido no cabeçalho global em ASCII compatível com RNF-02.
 func (m *Module) Title() string {
 	return "INICIO"
 }
 
-// ContextColorToken implements contracts.WorkspaceModule.
+// ContextColorToken retorna o token de cor semântica do Dashboard ("ctx_tdah").
 func (m *Module) ContextColorToken() string {
 	return "ctx_tdah"
 }
 
-// Init implements contracts.WorkspaceModule.
+// Init inicializa o ciclo TEA disparando em paralelo a carga de dados, a checagem do Ollama
+// e o listener assíncrono do EventBus (RNF-05).
 func (m *Module) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		m.nextLoadDataCmd(),
@@ -210,7 +238,7 @@ func (m *Module) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// OnFocus implements contracts.WorkspaceModule.
+// OnFocus drena pendências acumuladas do EventBus e agenda recarga assíncrona ao focar a aba (RF-CORE-01, RNF-05).
 func (m *Module) OnFocus() tea.Cmd {
 	m.drainPendingEvents(false)
 	return tea.Batch(
@@ -219,12 +247,12 @@ func (m *Module) OnFocus() tea.Cmd {
 	)
 }
 
-// OnBlur implements contracts.WorkspaceModule.
+// OnBlur preserva todo o estado de cursores e quadrante ativo ao sair da aba (RF-CORE-01).
 func (m *Module) OnBlur() tea.Cmd {
 	return nil
 }
 
-// ContextualHints implements contracts.WorkspaceModule.
+// ContextualHints retorna os atalhos principais do rodapé dinâmico conforme o quadrante focado (RNF-02, RNF-03).
 func (m *Module) ContextualHints() []contracts.KeyHint {
 	switch m.activeQuad {
 	case quadAgenda:
@@ -262,7 +290,8 @@ func (m *Module) ContextualHints() []contracts.KeyHint {
 	}
 }
 
-// Update implements contracts.WorkspaceModule.
+// Update processa mensagens do Bubble Tea (redimensionamento SIGWINCH, resultados assíncronos
+// de dados/IA, eventos do EventBus e teclado), descartando respostas antigas via seq (RNF-04, RNF-05).
 func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	var cmds []tea.Cmd
 
@@ -326,6 +355,8 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
+// drainPendingEvents transfere sob mutex os eventos acumulados do EventBus para o estado do módulo,
+// retornando true se um recarregamento assíncrono deve ser agendado (RF-CORE-04, RNF-05).
 func (m *Module) drainPendingEvents(triggerReload bool) bool {
 	m.mu.Lock()
 	pomo := m.pendingPomo
@@ -346,6 +377,8 @@ func (m *Module) drainPendingEvents(triggerReload bool) bool {
 	return triggerReload && reload
 }
 
+// handleKey processa a navegação 100% por teclado entre quadrantes e itens (RNF-03):
+// Tab/Shift+Tab alternam painéis, j/k/setas movem o cursor, Space controla o timer, Enter navega e r recarrega.
 func (m *Module) handleKey(msg tea.KeyMsg) tea.Cmd {
 	switch {
 	case msg.Type == tea.KeyTab || msg.String() == "tab":
@@ -388,6 +421,7 @@ func (m *Module) handleKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// moveCursor desloca o cursor vertical do quadrante ativo (Agenda ou Inbox) respeitando limites (RNF-03).
 func (m *Module) moveCursor(delta int) {
 	switch m.activeQuad {
 	case quadAgenda:
@@ -415,6 +449,7 @@ func (m *Module) moveCursor(delta int) {
 	}
 }
 
+// clampCursors garante que agendaCursor e inboxCursor permaneçam válidos após recargas assíncronas.
 func (m *Module) clampCursors() {
 	if len(m.agenda) == 0 {
 		m.agendaCursor = 0
@@ -433,6 +468,8 @@ func (m *Module) clampCursors() {
 	}
 }
 
+// handleEnter emite solicitação de troca de aba contextual via EventBus conforme o quadrante focado,
+// preservando isolamento estrito entre módulos (RF-CORE-04, RF-CORE-05).
 func (m *Module) handleEnter() {
 	switch m.activeQuad {
 	case quadAgenda:
@@ -474,6 +511,7 @@ func (m *Module) handleEnter() {
 	}
 }
 
+// publishNavigate publica contracts.EvtNavigateModule no EventBus quando disponível (RF-CORE-04).
 func (m *Module) publishNavigate(payload contracts.NavigateModulePayload) {
 	if m.bus == nil {
 		return
@@ -490,6 +528,9 @@ func (m *Module) publishNavigate(payload contracts.NavigateModulePayload) {
 	})
 }
 
+// nextLoadDataCmd cria um tea.Cmd assíncrono que coleta agenda do dia, tarefa em foco,
+// inbox, logs recentes de saúde, status do cofre clínico e uso de disco via syscall.Statfs,
+// com degradação graciosa para dependências nulas ou com erro (RF-CORE-05, RNF-05, RNF-06).
 func (m *Module) nextLoadDataCmd() tea.Cmd {
 	m.loadSeq++
 	seq := m.loadSeq
@@ -589,6 +630,8 @@ func (m *Module) nextLoadDataCmd() tea.Cmd {
 	}
 }
 
+// resolveNextStep determina o próximo micro-passo acionável da tarefa em foco a partir da
+// primeira subtarefa pendente ou, na ausência dela, da primeira linha da descrição (RF-TDAH-03).
 func resolveNextStep(tasks contracts.TaskStore, focusTask contracts.Task) string {
 	if tasks != nil && focusTask.ID > 0 {
 		if subs, err := tasks.ListSubtasks(focusTask.ID); err == nil {
@@ -610,6 +653,8 @@ func resolveNextStep(tasks contracts.TaskStore, focusTask contracts.Task) string
 	return ""
 }
 
+// nextCheckAICmd consulta assincronamente se o Ollama local está online e qual modelo
+// está disponível, usando timeout curto para degradar graciosamente quando offline (RNF-05, RNF-06).
 func (m *Module) nextCheckAICmd() tea.Cmd {
 	m.loadSeq++
 	seq := m.loadSeq
@@ -637,6 +682,8 @@ func (m *Module) nextCheckAICmd() tea.Cmd {
 	}
 }
 
+// armBusListenerCmd arma uma única goroutine TEA aguardando eventSignal e emitindo
+// busEventMsg ao receber notificações do EventBus, evitando múltiplas esperas concorrentes (RF-CORE-04, RNF-05).
 func (m *Module) armBusListenerCmd() tea.Cmd {
 	if m.bus == nil {
 		return nil

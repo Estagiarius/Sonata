@@ -21,10 +21,12 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// lsblkOutput mapeia o objeto raiz retornado por `lsblk -J` (RF-ARQ-03).
 type lsblkOutput struct {
 	BlockDevices []lsblkRawDevice `json:"blockdevices"`
 }
 
+// lsblkRawDevice representa um dispositivo de bloco ou partição filha no JSON de `lsblk` (RF-ARQ-03).
 type lsblkRawDevice struct {
 	Name       string           `json:"name"`
 	Mountpoint *string          `json:"mountpoint"`
@@ -35,11 +37,13 @@ type lsblkRawDevice struct {
 	Children   []lsblkRawDevice `json:"children"`
 }
 
+// defaultLsblkRunner executa `lsblk -J` respeitando o contexto para detecção de dispositivos sem travar a UI (RF-ARQ-03, RNF-05).
 func defaultLsblkRunner(ctx context.Context) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "lsblk", "-J", "-o", "NAME,MOUNTPOINT,SIZE,FSSIZE,FSUSED,FSUSE%")
 	return cmd.Output()
 }
 
+// defaultUdisksRunner valida o dispositivo e invoca `udisksctl mount|unmount -b` com degradação graciosa se ausente (RF-ARQ-03, RNF-06).
 func defaultUdisksRunner(ctx context.Context, mount bool, dev string) (string, error) {
 	if _, err := exec.LookPath("udisksctl"); err != nil {
 		return "", errors.New("udisksctl indisponivel no sistema")
@@ -63,6 +67,8 @@ func defaultUdisksRunner(ctx context.Context, mount bool, dev string) (string, e
 	return strings.TrimSpace(sanitizeSingleLine(string(out))), nil
 }
 
+// loadDisksCmd consulta assincronamente os dispositivos de bloco via lsblkRunner, aplicando
+// fallback automático para /proc/mounts + Statfs e destacando o Cofre Clínico (RF-ARQ-03, RF-PSI-01, RNF-05, RNF-06).
 func (m *Module) loadDisksCmd() tea.Cmd {
 	m.disksReqSeq++
 	seq := m.disksReqSeq
@@ -106,7 +112,7 @@ func (m *Module) loadDisksCmd() tea.Cmd {
 				}
 			}
 		} else {
-			// Merge custom MountsFile entries (or missing root/vault mountpoints on overlayfs)
+			// Mescla entradas de MountsFile customizado ou pontos raiz/cofre ausentes (ex.: overlayfs).
 			customMode := mountsFile != "" && mountsFile != defaultMountsFile
 			if extra, fErr := readMountsFallback(mountsFile, vaultMount, customMode); fErr == nil {
 				disks = mergeDiskEntries(disks, extra, vaultMount, customMode)
@@ -126,6 +132,7 @@ func (m *Module) loadDisksCmd() tea.Cmd {
 	}
 }
 
+// udisksMountCmd dispara via tea.Cmd a montagem ou desmontagem assíncrona de dev via udisksRunner (RF-ARQ-03, RNF-05).
 func (m *Module) udisksMountCmd(mount bool, dev string) tea.Cmd {
 	runner := m.udisksRunner
 	if runner == nil {
@@ -150,6 +157,8 @@ func (m *Module) udisksMountCmd(mount bool, dev string) tea.Cmd {
 	}
 }
 
+// parseLsblkJSON decodifica a saída JSON de `lsblk`, ignorando swap e discos-pai não montados
+// quando possuem partições filhas, sanitizando nomes e sinalizando o ponto de montagem do cofre (RF-ARQ-03, RF-PSI-01).
 func parseLsblkJSON(raw []byte, vaultMount string) ([]diskEntry, error) {
 	var out lsblkOutput
 	if err := json.Unmarshal(raw, &out); err != nil {
@@ -170,7 +179,7 @@ func parseLsblkJSON(raw []byte, vaultMount string) ([]diskEntry, error) {
 				continue
 			}
 
-			// Skip unmounted container disk when it has partition children.
+			// Ignora disco contêiner desmontado quando possui partições filhas.
 			if len(d.Children) > 0 && mp == "" {
 				walk(d.Children)
 				continue
@@ -228,6 +237,7 @@ func parseLsblkJSON(raw []byte, vaultMount string) ([]diskEntry, error) {
 	return res, nil
 }
 
+// parseLsblkSizeField normaliza campos de tamanho do lsblk que podem vir como string ou número JSON.
 func parseLsblkSizeField(raw json.RawMessage) string {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
@@ -248,6 +258,7 @@ func parseLsblkSizeField(raw json.RawMessage) string {
 	return ""
 }
 
+// parsePercent converte texto percentual (ex.: "48%") em float64 limitado a [0, 100].
 func parsePercent(s string) float64 {
 	s = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), "%"))
 	if s == "" {
@@ -266,6 +277,8 @@ func parsePercent(s string) float64 {
 	return v
 }
 
+// readMountsFallback lê mountsFile (padrão /proc/mounts) filtrando pseudo-sistemas de arquivos e
+// consultando syscall.Statfs como alternativa resiliente quando lsblk falha ou é parcial (RF-ARQ-03, RNF-06).
 func readMountsFallback(mountsFile, vaultMount string, includeAllNonPseudo bool) ([]diskEntry, error) {
 	if strings.TrimSpace(mountsFile) == "" {
 		mountsFile = defaultMountsFile
@@ -312,7 +325,7 @@ func readMountsFallback(mountsFile, vaultMount string, includeAllNonPseudo bool)
 			if !strings.HasPrefix(dev, "/dev/") && !strings.HasPrefix(mp, "/mnt/") && !strings.HasPrefix(mp, "/media/") {
 				continue
 			}
-			// Avoid duplicating Docker/containerd bind mounts on the same block device.
+			// Evita duplicar bind mounts do Docker/containerd sobre o mesmo dispositivo de bloco.
 			if seenDev[dev] && (strings.HasPrefix(mp, "/var/lib/docker") || strings.HasPrefix(mp, "/var/lib/containerd")) {
 				continue
 			}
@@ -360,6 +373,7 @@ func readMountsFallback(mountsFile, vaultMount string, includeAllNonPseudo bool)
 	return out, nil
 }
 
+// mergeDiskEntries incorpora pontos de montagem do fallback (como "/" ou o cofre clínico) ausentes na saída do lsblk.
 func mergeDiskEntries(base, extra []diskEntry, vaultMount string, customMode bool) []diskEntry {
 	hasMP := make(map[string]bool, len(base))
 	for _, d := range base {
@@ -380,6 +394,7 @@ func mergeDiskEntries(base, extra []diskEntry, vaultMount string, customMode boo
 	return base
 }
 
+// sortDiskEntries prioriza o Cofre Clínico, depois "/", depois dispositivos montados/desmontados e por fim loop devices.
 func sortDiskEntries(disks []diskEntry) {
 	rank := func(d diskEntry) int {
 		if d.IsVault {
@@ -406,6 +421,7 @@ func sortDiskEntries(disks []diskEntry) {
 	})
 }
 
+// isPseudoFS identifica sistemas de arquivos virtuais/pseudo do kernel Linux que devem ser omitidos da lista.
 func isPseudoFS(fsType string) bool {
 	switch fsType {
 	case "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2",
@@ -419,6 +435,7 @@ func isPseudoFS(fsType string) bool {
 	}
 }
 
+// unescapeMountField decodifica escapes octais (\040, \011, \012, \134) usados em /proc/mounts.
 func unescapeMountField(s string) string {
 	r := strings.NewReplacer(
 		`\040`, " ",
@@ -429,6 +446,7 @@ func unescapeMountField(s string) string {
 	return r.Replace(s)
 }
 
+// formatDiskUseText formata a porcentagem e razão usado/total para exibição junto à barra de progresso.
 func formatDiskUseText(mounted bool, pct float64, used, total string) string {
 	if !mounted {
 		if total != "" {
@@ -452,6 +470,7 @@ func formatDiskUseText(mounted bool, pct float64, used, total string) string {
 	return fmt.Sprintf("%3d%%", p)
 }
 
+// humanBytes converte quantidade de bytes em representação binária compacta (ex.: 480G, 12.4M).
 func humanBytes(b uint64) string {
 	const unit = 1024
 	if b < unit {
@@ -470,6 +489,7 @@ func humanBytes(b uint64) string {
 	return fmt.Sprintf("%.1f%s", val, suffixes[exp])
 }
 
+// isMountVault informa se mountpoint corresponde exatamente ao ponto de montagem isolado do Cofre Clínico (RF-PSI-01).
 func isMountVault(mountpoint, vaultMount string) bool {
 	if strings.TrimSpace(mountpoint) == "" || strings.TrimSpace(vaultMount) == "" {
 		return false
@@ -477,8 +497,9 @@ func isMountVault(mountpoint, vaultMount string) bool {
 	return filepath.Clean(mountpoint) == filepath.Clean(vaultMount)
 }
 
-// isInsideVault reports whether path equals or resides inside vaultMountPoint.
-// Files inside the clinical vault MUST NEVER be indexed into SearchRegistry.
+// isInsideVault verifica se path equivale ou reside dentro de vaultMountPoint, resolvendo symlinks
+// no disco para impedir vazamento indireto. Arquivos dentro do Cofre Clínico NUNCA podem ser
+// indexados no SearchRegistry global (RF-PSI-01, RF-PSI-06).
 func isInsideVault(path, vaultMountPoint string) bool {
 	if strings.TrimSpace(path) == "" || strings.TrimSpace(vaultMountPoint) == "" {
 		return false
@@ -488,7 +509,7 @@ func isInsideVault(path, vaultMountPoint string) bool {
 	if checkPrefixPath(cleanPath, cleanVault) {
 		return true
 	}
-	// Resolve symlinks when paths exist on disk so symlinks into the vault are also blocked.
+	// Resolve symlinks quando os caminhos existem no disco para bloquear atalhos apontando ao cofre.
 	if resVault, errV := filepath.EvalSymlinks(cleanVault); errV == nil {
 		if resPath, errP := filepath.EvalSymlinks(cleanPath); errP == nil {
 			if checkPrefixPath(resPath, resVault) {
@@ -499,6 +520,7 @@ func isInsideVault(path, vaultMountPoint string) bool {
 	return false
 }
 
+// checkPrefixPath verifica com segurança de fronteira de diretório se cleanPath está contido em cleanVault.
 func checkPrefixPath(cleanPath, cleanVault string) bool {
 	if cleanPath == cleanVault {
 		return true
@@ -509,6 +531,7 @@ func checkPrefixPath(cleanPath, cleanVault string) bool {
 	return strings.HasPrefix(cleanPath, cleanVault+string(filepath.Separator))
 }
 
+// clampDiskCursor mantém diskCursor e diskScroll alinhados à lista de dispositivos e altura visível.
 func (m *Module) clampDiskCursor(visibleRows int) {
 	if len(m.disks) == 0 {
 		m.diskCursor = 0
@@ -535,6 +558,7 @@ func (m *Module) clampDiskCursor(visibleRows int) {
 	}
 }
 
+// renderDisksCard renderiza o cartão superior "DISCOS & MONTAGENS (lsblk)" com barras de uso e badges (RF-ARQ-03, RNF-02).
 func (m *Module) renderDisksCard(width, height int) string {
 	focused := m.focus == focusDisks && m.modal == modalNone
 	innerW := width - 4
@@ -579,6 +603,7 @@ func (m *Module) renderDisksCard(width, height int) string {
 	return components.RenderCard(m.styles, "DISCOS & MONTAGENS (lsblk)", body, width, height, focused, "ctx_files")
 }
 
+// renderDiskRow formata uma linha de disco com dispositivo, ponto de montagem, barra em blocos █░ e selo [LOCK ISOLADO]/[MONTADO]/[DESMONTADO] (RNF-02).
 func (m *Module) renderDiskRow(d diskEntry, selected bool, innerW, barW int) string {
 	prefix := "  "
 	if selected {
@@ -610,7 +635,7 @@ func (m *Module) renderDiskRow(d diskEntry, selected bool, innerW, barW int) str
 	progressW := lipgloss.Width(progress)
 	badgeW := len(badgePlain)
 
-	// Budget: prefix(2) + devCol + " "(1) + progress + " "(1) + badge
+	// Orçamento horizontal: prefix(2) + devCol + " "(1) + progress + " "(1) + badge.
 	availDev := innerW - 2 - 1 - progressW - 1 - badgeW
 	if availDev < 12 {
 		barW = 6
@@ -640,6 +665,7 @@ func (m *Module) renderDiskRow(d diskEntry, selected bool, innerW, barW int) str
 	return styledDev + " " + progress + " " + badgeStyled
 }
 
+// renderDisksModalBody renderiza o corpo do modal interativo para selecionar e montar/desmontar discos via udisksctl (RF-ARQ-03, RNF-02).
 func (m *Module) renderDisksModalBody(contentWidth int) string {
 	if contentWidth < 20 {
 		contentWidth = 20

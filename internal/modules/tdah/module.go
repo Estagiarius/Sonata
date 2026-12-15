@@ -14,68 +14,107 @@ import (
 	"tui-workspace/internal/ui"
 )
 
+// Parâmetros padrão da regra dos 3 focos, ciclos Pomodoro e limiar de tarefas zumbis (RF-TDAH-02, RF-TDAH-04, RF-TDAH-07).
 const (
+	// defaultFocusMinutes define a duração padrão do ciclo de foco Pomodoro (25 minutos).
 	defaultFocusMinutes = 25
+	// defaultBreakMinutes define a duração padrão da pausa curta Pomodoro (5 minutos).
 	defaultBreakMinutes = 5
-	altFocusMinutes     = 50
-	altBreakMinutes     = 10
-	maxDailyFocuses     = 3
-	zombieThreshold     = 3
+	// altFocusMinutes define o ciclo estendido alternativo de foco (50 minutos).
+	altFocusMinutes = 50
+	// altBreakMinutes define a pausa do ciclo estendido alternativo (10 minutos).
+	altBreakMinutes = 10
+	// maxDailyFocuses restringe a seleção visível diária a no máximo 3 tarefas prioritárias (RF-TDAH-02).
+	maxDailyFocuses = 3
+	// zombieThreshold define o número mínimo de adiamentos (>= 3) para sinalizar uma tarefa como zumbi [!] (RF-TDAH-07).
+	zombieThreshold = 3
 )
 
+// panelKind identifica qual dos três painéis da visão principal está focado via Tab.
 type panelKind int
 
+// Painéis navegáveis da tela principal do módulo TDAH (RNF-03).
 const (
+	// panelFocus exibe os até 3 focos diários, seus micro-passos e o timer Pomodoro (RF-TDAH-02 a RF-TDAH-04).
 	panelFocus panelKind = iota
+	// panelRoutines exibe o checklist de rotinas diárias com reset automático (RF-TDAH-06).
 	panelRoutines
+	// panelZombies exibe tarefas adiadas >= 3 vezes para decomposição ou arquivamento (RF-TDAH-07).
 	panelZombies
 )
 
+// uiMode controla qual fluxo modal ou captura de texto está ativo sobre a grade principal.
 type uiMode int
 
+// Modos de interação suportados pelo módulo TDAH.
 const (
+	// modeNormal representa a navegação padrão entre os três painéis.
 	modeNormal uiMode = iota
+	// modeFocusPicker abre o seletor/substituidor dos 3 focos diários (tecla v, RF-TDAH-02).
 	modeFocusPicker
+	// modeInboxTriage abre o modal de triagem dos itens capturados via Ctrl+Space (tecla i, RF-TDAH-01).
 	modeInboxTriage
+	// modeRitual abre o assistente guiado de encerramento do dia em 3 etapas (tecla r, RF-TDAH-08).
 	modeRitual
+	// modeAddSubtask abre entrada textual para adicionar um micro-passo manual (tecla a, RF-TDAH-03).
 	modeAddSubtask
+	// modeNewTask abre entrada textual para criar nova tarefa no foco ou backlog TODO (tecla n).
 	modeNewTask
+	// modeAddRoutine abre entrada textual para adicionar item recorrente de rotina diária (tecla n em Rotinas, RF-TDAH-06).
 	modeAddRoutine
 )
 
+// focusPickerStep controla os dois passos do seletor de focos quando 3/3 já estão ocupados (RF-TDAH-02).
 type focusPickerStep int
 
 const (
+	// pickerStepCandidate lista tarefas candidatas em TODO e INBOX para promoção.
 	pickerStepCandidate focusPickerStep = iota
+	// pickerStepReplace escolhe qual dos 3 focos atuais será rebaixado para TODO na troca.
 	pickerStepReplace
 )
 
+// ritualStep identifica a etapa atual do Ritual Guiado de Encerramento (RF-TDAH-08).
 type ritualStep int
 
 const (
+	// ritualStepReviewDone corresponde à etapa 1: revisar tarefas e rotinas concluídas no dia.
 	ritualStepReviewDone ritualStep = iota
+	// ritualStepTriageInbox corresponde à etapa 2: triar itens acumulados na Inbox Rápida.
 	ritualStepTriageInbox
+	// ritualStepTomorrowFocus corresponde à etapa 3: definir os 3 focos prioritários do dia seguinte.
 	ritualStepTomorrowFocus
 )
 
-// Config configures the TDAH & Daily Organization module.
+// Config reúne as dependências e durações padrão do timer configuradas para o
+// módulo Organização & TDAH (Alt+7) (RF-TDAH-01 a RF-TDAH-08).
 type Config struct {
-	Styles       *ui.Styles
-	Bus          contracts.EventBus
-	Tasks        contracts.TaskStore
-	AI           contracts.AIService
-	Search       contracts.SearchRegistry
+	// Styles fornece os tokens semânticos Lipgloss adaptados para TrueColor ou ANSI 16 (RNF-01).
+	Styles *ui.Styles
+	// Bus recebe eventos de energia (EvtHealthEnergyLogged) e capturas rápidas, além de publicar EvtPomodoroUpdated (RF-CORE-04).
+	Bus contracts.EventBus
+	// Tasks persiste tarefas, micro-passos e rotinas recorrentes no core.db (RF-TDAH-01 a RF-TDAH-08).
+	Tasks contracts.TaskStore
+	// AI consulta o Ollama local para decomposição em micro-passos com fallback offline (RF-TDAH-03, RNF-06).
+	AI contracts.AIService
+	// Search sincroniza criações, atualizações e arquivamentos no índice global Ctrl+K (RF-CORE-02).
+	Search contracts.SearchRegistry
+	// FocusMinutes define a duração inicial do ciclo de foco em minutos (padrão 25, RF-TDAH-04).
 	FocusMinutes int
+	// BreakMinutes define a duração inicial do ciclo de pausa em minutos (padrão 5, RF-TDAH-04).
 	BreakMinutes int
 }
 
+// focusRow representa uma linha linearizada no painel de focos (tarefa-foco ou micro-passo filho).
 type focusRow struct {
 	isSubtask bool
 	task      contracts.Task
 	parentID  int64
 }
 
-// Module implements contracts.WorkspaceModule, contracts.TunnelCapable, and contracts.InputCaptureChecker.
+// Module implementa contracts.WorkspaceModule, contracts.TunnelCapable e
+// contracts.InputCaptureChecker para o domínio TDAH (Alt+7), operando via tea.Cmd
+// assíncrono (RNF-05) e preservando estado entre trocas de aba (RF-CORE-01).
 type Module struct {
 	styles *ui.Styles
 	bus    contracts.EventBus
@@ -96,7 +135,7 @@ type Module struct {
 	activePanel panelKind
 	mode        uiMode
 
-	// Task collections loaded asynchronously from TaskStore.
+	// Coleções carregadas assincronamente da TaskStore.
 	focusTasks    []contracts.Task
 	subtasksByPID map[int64][]contracts.Task
 	todoTasks     []contracts.Task
@@ -105,31 +144,31 @@ type Module struct {
 	zombieTasks   []contracts.Task
 	routines      []contracts.RoutineItem
 
-	// Cursors
+	// Cursores de navegação nos três painéis.
 	focusCursor   int
 	routineCursor int
 	zombieCursor  int
 
-	// Focus picker state ('v')
+	// Estado do seletor de focos ('v', RF-TDAH-02).
 	pickerStep        focusPickerStep
 	pickerCursor      int
 	replaceCursor     int
 	selectedCandidate contracts.Task
 
-	// Inbox triage state ('i')
+	// Estado da triagem de Inbox ('i', RF-TDAH-01).
 	inboxCursor int
 
-	// Closing ritual state ('r')
+	// Estado do ritual guiado de encerramento ('r', RF-TDAH-08).
 	ritualStep    ritualStep
 	ritualCursor  int
 	ritualMessage string
 
-	// Inline text input state ('a', 'n')
+	// Estado do campo de texto inline ('a', 'n').
 	textInput     lineInput
 	subtaskParent contracts.Task
 
-	// Pomodoro timer state
-	timerPhase       string // "FOCUS" or "BREAK"
+	// Estado do cronômetro Pomodoro (RF-TDAH-04).
+	timerPhase       string // "FOCUS" ou "BREAK"
 	timerRunning     bool
 	timerGen         int
 	remainingSecs    int
@@ -137,13 +176,13 @@ type Module struct {
 	activeTimerID    int64
 	activeTimerTitle string
 
-	// Async UI feedback
+	// Feedback assíncrono de IA e status na UI (RNF-06).
 	aiLoading   bool
 	spinnerTick int
 	statusMsg   string
 	statusIsErr bool
 
-	// Thread-safe EventBus shared state
+	// Estado compartilhado com listeners do EventBus protegido por busMu (RF-CORE-04).
 	busMu           sync.RWMutex
 	hasEnergy       bool
 	energyPayload   contracts.HealthEnergyPayload
@@ -151,13 +190,14 @@ type Module struct {
 	pendingCaptures []contracts.QuickCapturePayload
 }
 
+// Garantias em tempo de compilação dos contratos implementados por Module.
 var (
 	_ contracts.WorkspaceModule     = (*Module)(nil)
 	_ contracts.TunnelCapable       = (*Module)(nil)
 	_ contracts.InputCaptureChecker = (*Module)(nil)
 )
 
-// Async messages
+// dataLoadedMsg transporta tarefas, subtarefas e rotinas carregadas assincronamente da TaskStore (RNF-05).
 type dataLoadedMsg struct {
 	tasks      []contracts.Task
 	subtasks   map[int64][]contracts.Task
@@ -167,11 +207,14 @@ type dataLoadedMsg struct {
 	routineErr error
 }
 
+// taskOpDoneMsg confirma a conclusão de uma mutação assíncrona de tarefa ou rotina na TaskStore (RNF-05).
 type taskOpDoneMsg struct {
 	status string
 	err    error
 }
 
+// breakdownDoneMsg reporta a geração de 3 micro-passos (via Ollama ou fallback local)
+// e eventual reativação de uma tarefa zumbi (RF-TDAH-03, RF-TDAH-07, RNF-06).
 type breakdownDoneMsg struct {
 	parentID    int64
 	steps       []string
@@ -181,12 +224,15 @@ type breakdownDoneMsg struct {
 	err         error
 }
 
+// pomodoroTickMsg entrega o pulso de 1 segundo vinculado à geração gen para evitar ticks obsoletos (RF-TDAH-04).
 type pomodoroTickMsg struct {
 	gen int
 	at  time.Time
 }
 
-// New constructs a TDAH & Organization module with safe defaults.
+// New constrói o módulo TDAH com padrões seguros (25/5 min), registra assinaturas
+// thread-safe para EvtHealthEnergyLogged e EvtQuickCaptureCreated no EventBus e
+// inicializa o cronômetro Pomodoro na fase FOCUS (RF-CORE-04, RF-TDAH-01, RF-TDAH-04).
 func New(cfg Config) *Module {
 	styles := cfg.Styles
 	if styles == nil {
@@ -255,22 +301,28 @@ func New(cfg Config) *Module {
 	return m
 }
 
+// ID retorna contracts.ModTDAH, identificando o módulo no Registry (RF-CORE-01).
 func (m *Module) ID() contracts.ModuleID {
 	return contracts.ModTDAH
 }
 
+// Title retorna o título ASCII do módulo em conformidade com RNF-02.
 func (m *Module) Title() string {
 	return "ORGANIZACAO & TDAH"
 }
 
+// ContextColorToken retorna o token semântico "ctx_tdah" do tema (Seção 4.2.B).
 func (m *Module) ContextColorToken() string {
 	return "ctx_tdah"
 }
 
+// IsTunnelMode implementa contracts.TunnelCapable indicando se o Modo Túnel está ativo (RF-TDAH-05).
 func (m *Module) IsTunnelMode() bool {
 	return m.tunnelMode
 }
 
+// SetTunnelMode implementa contracts.TunnelCapable ativando/desativando o Modo Túnel
+// e encerrando qualquer entrada textual aberta para foco sem distrações (RF-TDAH-05).
 func (m *Module) SetTunnelMode(active bool) {
 	m.tunnelMode = active
 	if active {
@@ -279,6 +331,8 @@ func (m *Module) SetTunnelMode(active bool) {
 	}
 }
 
+// IsCapturingText implementa contracts.InputCaptureChecker para proteger a digitação
+// nos modais de novo micro-passo, nova tarefa e nova rotina (RNF-03).
 func (m *Module) IsCapturingText() bool {
 	switch m.mode {
 	case modeAddSubtask, modeNewTask, modeAddRoutine:
@@ -288,18 +342,25 @@ func (m *Module) IsCapturingText() bool {
 	}
 }
 
+// Init dispara a verificação de virada do dia das rotinas e o carregamento inicial
+// assíncrono de tarefas, micro-passos e rotinas (RF-TDAH-06, RNF-05).
 func (m *Module) Init() tea.Cmd {
 	return m.resetAndLoadCmd()
 }
 
+// OnFocus revalida rotinas diárias e recarrega tarefas/Inbox capturadas via Ctrl+Space
+// enquanto o usuário estava em outra aba (RF-CORE-01, RF-TDAH-01, RNF-05).
 func (m *Module) OnFocus() tea.Cmd {
 	return m.resetAndLoadCmd()
 }
 
+// OnBlur implementa contracts.WorkspaceModule preservando timer, painel e estado atual (RF-CORE-01).
 func (m *Module) OnBlur() tea.Cmd {
 	return nil
 }
 
+// ContextualHints retorna de 4 a 5 atalhos principais adaptados ao Modo Túnel,
+// modal aberto ou painel ativo para exibição no rodapé dinâmico (RNF-03).
 func (m *Module) ContextualHints() []contracts.KeyHint {
 	if m.tunnelMode {
 		return []contracts.KeyHint{
@@ -369,10 +430,12 @@ func (m *Module) ContextualHints() []contracts.KeyHint {
 	}
 }
 
+// Update processa sinais do EventBus (capturas rápidas), redimensionamento (SIGWINCH),
+// cargas assíncronas da TaskStore, decomposição via IA/fallback, ticks Pomodoro e teclado (RNF-04, RNF-05).
 func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	var cmds []tea.Cmd
 
-	// Check if EventBus signaled new quick captures while idle.
+	// Verifica se o EventBus sinalizou novas capturas rápidas (Ctrl+Space) enquanto ocioso.
 	if m.consumePendingReload() {
 		if _, isLoaded := msg.(dataLoadedMsg); !isLoaded {
 			cmds = append(cmds, m.loadDataCmd(false))
@@ -436,6 +499,8 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
+// handleKey roteia eventos de teclado respeitando Modo Túnel, modais ativos,
+// atalhos globais internos do módulo (i, r, v, c, F11/Ctrl+F, Tab) e painel focado (RNF-03).
 func (m *Module) handleKey(msg tea.KeyMsg) tea.Cmd {
 	if m.tunnelMode {
 		return m.handleTunnelKey(msg)
@@ -488,6 +553,8 @@ func (m *Module) handleKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// handleTunnelKey trata os comandos reduzidos disponíveis no Modo Túnel:
+// pausar/retomar timer, concluir tarefa em foco, alternar ciclo e sair com F11/Ctrl+F (RF-TDAH-05).
 func (m *Module) handleTunnelKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.String() {
 	case " ", "space", "t", "enter":
@@ -504,6 +571,8 @@ func (m *Module) handleTunnelKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// handleFocusPanelKey gerencia seleção, conclusão, adição manual de micro-passo (a),
+// criação de tarefa (n), decomposição via Ollama/fallback (b), adiamento (p) e timer (t/Enter) (RF-TDAH-02 a RF-TDAH-04, RF-TDAH-07).
 func (m *Module) handleFocusPanelKey(msg tea.KeyMsg) tea.Cmd {
 	rows := m.visibleFocusRows()
 	switch msg.String() {
@@ -563,6 +632,8 @@ func (m *Module) handleFocusPanelKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// handleRoutinesPanelKey navega pelas rotinas diárias, alterna conclusão (Space/Enter)
+// e abre o formulário de nova rotina recorrente (n/a) (RF-TDAH-06, RNF-03).
 func (m *Module) handleRoutinesPanelKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.String() {
 	case "up", "k":
@@ -590,6 +661,8 @@ func (m *Module) handleRoutinesPanelKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// handleZombiesPanelKey navega pelo painel de tarefas zumbis, quebra/reativa em 3
+// micro-passos (k) ou arquiva sem penalidade (x) (RF-TDAH-07, RNF-03).
 func (m *Module) handleZombiesPanelKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.String() {
 	case "up":
@@ -623,6 +696,8 @@ func (m *Module) handleZombiesPanelKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// handleTextInputKey processa digitação e confirmação (Enter) ou cancelamento (Esc)
+// dos modais de novo micro-passo, nova tarefa e nova rotina (RNF-03).
 func (m *Module) handleTextInputKey(msg tea.KeyMsg) tea.Cmd {
 	if msg.Type == tea.KeyEsc {
 		m.mode = modeNormal
@@ -658,6 +733,7 @@ func (m *Module) handleTextInputKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// openFocusPicker abre o seletor modal de focos reiniciando cursores na etapa de candidatura (RF-TDAH-02).
 func (m *Module) openFocusPicker() {
 	m.mode = modeFocusPicker
 	m.pickerStep = pickerStepCandidate
@@ -665,6 +741,7 @@ func (m *Module) openFocusPicker() {
 	m.replaceCursor = 0
 }
 
+// focusCandidates concatena tarefas do backlog TODO e da Inbox elegíveis para promoção a Foco (RF-TDAH-02).
 func (m *Module) focusCandidates() []contracts.Task {
 	out := make([]contracts.Task, 0, len(m.todoTasks)+len(m.inboxTasks))
 	out = append(out, m.todoTasks...)
@@ -672,6 +749,8 @@ func (m *Module) focusCandidates() []contracts.Task {
 	return out
 }
 
+// handleFocusPickerKey controla a promoção direta para Foco quando há vaga (< 3)
+// ou a troca explícita em duas etapas quando os 3 focos já estão ocupados (RF-TDAH-02).
 func (m *Module) handleFocusPickerKey(msg tea.KeyMsg) tea.Cmd {
 	if msg.Type == tea.KeyEsc {
 		if m.pickerStep == pickerStepReplace {
@@ -713,7 +792,7 @@ func (m *Module) handleFocusPickerKey(msg tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 
-	// Step 2: choose which of the 3 focuses to swap out
+	// Etapa 2: escolhe qual dos 3 focos atuais será substituído e rebaixado para TODO.
 	switch msg.String() {
 	case "up", "k":
 		if m.replaceCursor > 0 {
@@ -735,11 +814,14 @@ func (m *Module) handleFocusPickerKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// openInboxTriage abre o modal de triagem dos itens capturados via Ctrl+Space (RF-TDAH-01).
 func (m *Module) openInboxTriage() {
 	m.mode = modeInboxTriage
 	m.inboxCursor = 0
 }
 
+// handleInboxTriageKey processa triagem rápida da Inbox (f/Enter promove a Foco
+// respeitando o limite de 3, t/b move para TODO, x/a arquiva) (RF-TDAH-01, RF-TDAH-02).
 func (m *Module) handleInboxTriageKey(msg tea.KeyMsg) tea.Cmd {
 	items := m.effectiveInboxTasks()
 	switch msg.String() {
@@ -782,6 +864,7 @@ func (m *Module) handleInboxTriageKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// openRitual inicia o Ritual Guiado de Encerramento na etapa 1 (RF-TDAH-08).
 func (m *Module) openRitual() {
 	m.mode = modeRitual
 	m.ritualStep = ritualStepReviewDone
@@ -789,6 +872,7 @@ func (m *Module) openRitual() {
 	m.ritualMessage = ""
 }
 
+// ritualTomorrowCandidates reúne focos atuais e tarefas TODO para seleção na etapa 3 do ritual (RF-TDAH-08).
 func (m *Module) ritualTomorrowCandidates() []contracts.Task {
 	out := make([]contracts.Task, 0, len(m.focusTasks)+len(m.todoTasks))
 	out = append(out, m.focusTasks...)
@@ -796,6 +880,8 @@ func (m *Module) ritualTomorrowCandidates() []contracts.Task {
 	return out
 }
 
+// handleRitualKey conduz as 3 etapas do Ritual de Encerramento: revisão de concluídas,
+// triagem de Inbox e seleção dos 3 focos do dia seguinte (RF-TDAH-08, RNF-03).
 func (m *Module) handleRitualKey(msg tea.KeyMsg) tea.Cmd {
 	if msg.Type == tea.KeyEsc || msg.String() == "q" {
 		m.mode = modeNormal
@@ -904,8 +990,10 @@ func (m *Module) handleRitualKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
-// --- Focus Tree & Selection Helpers ---
+// --- Helpers da árvore de focos e seleção ---
 
+// visibleFocusRows lineariza os até 3 focos ativos intercalados com seus micro-passos
+// filhos para navegação contínua por setas/j/k (RF-TDAH-02, RF-TDAH-03).
 func (m *Module) visibleFocusRows() []focusRow {
 	limit := len(m.focusTasks)
 	if limit > maxDailyFocuses {
@@ -923,6 +1011,7 @@ func (m *Module) visibleFocusRows() []focusRow {
 	return rows
 }
 
+// selectedFocusRow retorna a linha (foco principal ou micro-passo) apontada por m.focusCursor.
 func (m *Module) selectedFocusRow() (focusRow, bool) {
 	rows := m.visibleFocusRows()
 	if len(rows) == 0 {
@@ -938,6 +1027,7 @@ func (m *Module) selectedFocusRow() (focusRow, bool) {
 	return rows[idx], true
 }
 
+// selectedParentFocus retorna a tarefa-foco principal mesmo quando o cursor está sobre um sub-passo.
 func (m *Module) selectedParentFocus() (contracts.Task, bool) {
 	row, ok := m.selectedFocusRow()
 	if !ok {
@@ -954,6 +1044,8 @@ func (m *Module) selectedParentFocus() (contracts.Task, bool) {
 	return contracts.Task{}, false
 }
 
+// currentFocusTarget determina o alvo ativo do timer Pomodoro e do Modo Túnel,
+// priorizando activeTimerID pendente, depois a linha selecionada e, por fim, o primeiro foco (RF-TDAH-04, RF-TDAH-05).
 func (m *Module) currentFocusTarget() (id int64, title string, isSub bool, task contracts.Task, ok bool) {
 	if m.activeTimerID != 0 {
 		for _, r := range m.visibleFocusRows() {
@@ -972,6 +1064,8 @@ func (m *Module) currentFocusTarget() (id int64, title string, isSub bool, task 
 	return 0, "", false, contracts.Task{}, false
 }
 
+// concludeActiveFocus conclui o micro-passo ou foco atual durante o Modo Túnel,
+// encerrando e publicando atualização do Pomodoro se estava vinculado a ele (RF-TDAH-05).
 func (m *Module) concludeActiveFocus() tea.Cmd {
 	_, _, isSub, task, ok := m.currentFocusTarget()
 	if !ok {
@@ -991,8 +1085,9 @@ func (m *Module) concludeActiveFocus() tea.Cmd {
 	return m.completeTaskCmd(task)
 }
 
-// --- Pomodoro Timer Logic ---
+// --- Lógica do timer Pomodoro ---
 
+// currentCycleMinutes retorna as durações de foco e pausa em minutos conforme o ciclo ativo (25/5 ou 50/10, RF-TDAH-04).
 func (m *Module) currentCycleMinutes() (int, int) {
 	if m.longCycle {
 		if m.baseFocusMins == altFocusMinutes {
@@ -1003,6 +1098,7 @@ func (m *Module) currentCycleMinutes() (int, int) {
 	return m.baseFocusMins, m.baseBreakMins
 }
 
+// currentPhaseTotalSecs devolve a duração total em segundos da fase atual (FOCUS ou BREAK).
 func (m *Module) currentPhaseTotalSecs() int {
 	focusM, breakM := m.currentCycleMinutes()
 	if strings.EqualFold(m.timerPhase, "BREAK") {
@@ -1011,6 +1107,7 @@ func (m *Module) currentPhaseTotalSecs() int {
 	return focusM * 60
 }
 
+// toggleCycle alterna entre o ciclo padrão (ex.: 25/5 min) e o ciclo longo (50/10 min) (RF-TDAH-04).
 func (m *Module) toggleCycle() {
 	m.longCycle = !m.longCycle
 	total := m.currentPhaseTotalSecs()
@@ -1025,6 +1122,8 @@ func (m *Module) toggleCycle() {
 	m.publishPomodoro()
 }
 
+// toggleTimer inicia ou pausa o cronômetro Pomodoro incrementando timerGen para
+// invalidar ticks antigos, publicando estado no EventBus e agendando scheduleTickCmd (RF-TDAH-04).
 func (m *Module) toggleTimer() tea.Cmd {
 	if m.timerRunning {
 		m.timerRunning = false
@@ -1053,6 +1152,8 @@ func (m *Module) toggleTimer() tea.Cmd {
 	return m.scheduleTickCmd(m.timerGen)
 }
 
+// handlePomodoroTick decrementa o cronômetro a cada segundo quando msg.gen coincide
+// com timerGen; ao zerar, alterna FOCUS <-> BREAK, emite BEL (\a) e publica EvtPomodoroUpdated (RF-TDAH-04).
 func (m *Module) handlePomodoroTick(msg pomodoroTickMsg) tea.Cmd {
 	if !m.timerRunning || msg.gen != m.timerGen {
 		return nil
@@ -1076,16 +1177,20 @@ func (m *Module) handlePomodoroTick(msg pomodoroTickMsg) tea.Cmd {
 	return m.scheduleTickCmd(m.timerGen)
 }
 
+// scheduleTickCmd agenda um pulso pomodoroTickMsg após 1 segundo para a geração gen (RF-TDAH-04).
 func (m *Module) scheduleTickCmd(gen int) tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg {
 		return pomodoroTickMsg{gen: gen, at: t}
 	})
 }
 
+// bellCmd emite o caractere de campainha padrão de terminal (\a - BEL) ao fim de um ciclo Pomodoro (RF-TDAH-04).
 func bellCmd() tea.Cmd {
 	return tea.Printf("\a")
 }
 
+// publishPomodoro envia contracts.EvtPomodoroUpdated ao EventBus para atualizar o
+// cabeçalho global e o Dashboard (RF-CORE-04, RF-TDAH-04).
 func (m *Module) publishPomodoro() {
 	if m.bus == nil {
 		return
@@ -1110,16 +1215,19 @@ func (m *Module) publishPomodoro() {
 	})
 }
 
-// --- Async Commands for TaskStore / AIService / SearchRegistry ---
+// --- Comandos assíncronos para TaskStore / AIService / SearchRegistry ---
 
+// todayStr retorna a data atual formatada em YYYY-MM-DD usando o relógio injetado no módulo.
 func (m *Module) todayStr() string {
 	return m.nowFn().Format("2006-01-02")
 }
 
+// resetAndLoadCmd agenda a recarga inicial executando o reset diário de rotinas (RF-TDAH-06).
 func (m *Module) resetAndLoadCmd() tea.Cmd {
 	return m.loadDataCmd(true)
 }
 
+// loadDataCmd carrega tarefas, subtarefas ativas e rotinas do dia de forma assíncrona a partir da TaskStore.
 func (m *Module) loadDataCmd(resetDay bool) tea.Cmd {
 	tasksStore := m.tasks
 	today := m.todayStr()
@@ -1155,6 +1263,7 @@ func (m *Module) loadDataCmd(resetDay bool) tea.Cmd {
 	}
 }
 
+// applyLoadedData aplica o snapshot carregado, particionando tarefas por status (RF-TDAH-01, RF-TDAH-02, RF-TDAH-06, RF-TDAH-07) e limitando focos a maxDailyFocuses.
 func (m *Module) applyLoadedData(msg dataLoadedMsg) {
 	if msg.resetErr != nil {
 		m.setStatus(fmt.Sprintf("Aviso rotinas: %s", sanitizeRNF02(msg.resetErr.Error())), true)
@@ -1232,7 +1341,7 @@ func (m *Module) applyLoadedData(msg dataLoadedMsg) {
 		return m.focusTasks[i].ID < m.focusTasks[j].ID
 	})
 	if len(m.focusTasks) > maxDailyFocuses {
-		// Keep extra focuses out of active 3-focus list; demoted view keeps max 3.
+		// Mantém eventuais focos excedentes fora da lista ativa de até 3 focos diários (RF-TDAH-02).
 		m.focusTasks = m.focusTasks[:maxDailyFocuses]
 	}
 
@@ -1246,7 +1355,7 @@ func (m *Module) applyLoadedData(msg dataLoadedMsg) {
 		})
 	}
 
-	// Clear pending quick capture fallback cache once store reload succeeded.
+	// Limpa o cache local de fallback de captura rápida após recarga confirmada da TaskStore (RF-TDAH-01).
 	if m.tasks != nil {
 		m.busMu.Lock()
 		m.pendingCaptures = nil
@@ -1256,6 +1365,7 @@ func (m *Module) applyLoadedData(msg dataLoadedMsg) {
 	m.clampCursors()
 }
 
+// clampCursors ajusta todos os cursores das listas visíveis para impedir índices fora dos limites após recargas ou triagens.
 func (m *Module) clampCursors() {
 	rows := m.visibleFocusRows()
 	if len(rows) == 0 {
@@ -1290,6 +1400,7 @@ func (m *Module) clampCursors() {
 	}
 }
 
+// toggleSubtaskCmd alterna o estado de conclusão de um micro-passo na TaskStore e atualiza o índice global de busca (RF-TDAH-03).
 func (m *Module) toggleSubtaskCmd(sub contracts.Task) tea.Cmd {
 	tasksStore := m.tasks
 	searchReg := m.search
@@ -1310,6 +1421,7 @@ func (m *Module) toggleSubtaskCmd(sub contracts.Task) tea.Cmd {
 	}
 }
 
+// completeTaskCmd conclui a tarefa na TaskStore e atualiza a entrada correspondente no SearchRegistry (RF-TDAH-02).
 func (m *Module) completeTaskCmd(t contracts.Task) tea.Cmd {
 	tasksStore := m.tasks
 	searchReg := m.search
@@ -1326,6 +1438,7 @@ func (m *Module) completeTaskCmd(t contracts.Task) tea.Cmd {
 	}
 }
 
+// postponeTaskCmd incrementa o contador de adiamentos, transforma em Tarefa Zumbi ao atingir zombieThreshold ou retorna ao backlog TODO (RF-TDAH-07).
 func (m *Module) postponeTaskCmd(t contracts.Task) tea.Cmd {
 	tasksStore := m.tasks
 	searchReg := m.search
@@ -1362,6 +1475,7 @@ func (m *Module) postponeTaskCmd(t contracts.Task) tea.Cmd {
 	}
 }
 
+// createSubtaskCmd cria um micro-passo vinculado a uma tarefa pai na TaskStore e o indexa no SearchRegistry (RF-TDAH-03).
 func (m *Module) createSubtaskCmd(parent contracts.Task, title string) tea.Cmd {
 	tasksStore := m.tasks
 	searchReg := m.search
@@ -1391,6 +1505,7 @@ func (m *Module) createSubtaskCmd(parent contracts.Task, title string) tea.Cmd {
 	}
 }
 
+// createTaskCmd cria uma nova tarefa de foco ou backlog TODO na TaskStore com prioridade inicial e indexação global (RF-TDAH-02).
 func (m *Module) createTaskCmd(title, ctx, status string) tea.Cmd {
 	tasksStore := m.tasks
 	searchReg := m.search
@@ -1420,6 +1535,7 @@ func (m *Module) createTaskCmd(title, ctx, status string) tea.Cmd {
 	}
 }
 
+// promoteTaskToFocusCmd promove uma tarefa para o status Focus validando na TaskStore o teto diário de maxDailyFocuses (RF-TDAH-02).
 func (m *Module) promoteTaskToFocusCmd(t contracts.Task) tea.Cmd {
 	tasksStore := m.tasks
 	searchReg := m.search
@@ -1427,7 +1543,7 @@ func (m *Module) promoteTaskToFocusCmd(t contracts.Task) tea.Cmd {
 		if tasksStore == nil {
 			return taskOpDoneMsg{}
 		}
-		// Re-check store count to strictly enforce max 3 focuses.
+		// Revalida a contagem na TaskStore para garantir o limite estrito de até 3 focos.
 		all, err := tasksStore.ListTasks(contracts.TaskFilter{Status: contracts.TaskStatusFocus})
 		if err == nil {
 			focusCount := 0
@@ -1449,6 +1565,7 @@ func (m *Module) promoteTaskToFocusCmd(t contracts.Task) tea.Cmd {
 	}
 }
 
+// swapFocusCmd rebaixa um foco ativo para TODO e promove a tarefa escolhida para Focus ajustando sua prioridade acima dos demais focos (RF-TDAH-02).
 func (m *Module) swapFocusCmd(demote, promote contracts.Task) tea.Cmd {
 	tasksStore := m.tasks
 	searchReg := m.search
@@ -1481,6 +1598,7 @@ func (m *Module) swapFocusCmd(demote, promote contracts.Task) tea.Cmd {
 	}
 }
 
+// triageTaskCmd move uma tarefa (como da Inbox de captura rápida ou Zumbi) para um novo status, removendo-a do índice de busca se arquivada (RF-TDAH-01, RF-TDAH-07).
 func (m *Module) triageTaskCmd(t contracts.Task, newStatus, msg string) tea.Cmd {
 	tasksStore := m.tasks
 	searchReg := m.search
@@ -1503,10 +1621,12 @@ func (m *Module) triageTaskCmd(t contracts.Task, newStatus, msg string) tea.Cmd 
 	}
 }
 
+// archiveTaskCmd arquiva uma tarefa delegando para triageTaskCmd com TaskStatusArchived (RF-TDAH-01, RF-TDAH-07).
 func (m *Module) archiveTaskCmd(t contracts.Task, msg string) tea.Cmd {
 	return m.triageTaskCmd(t, contracts.TaskStatusArchived, msg)
 }
 
+// toggleRoutineCmd alterna o estado concluído de um item da rotina diária na data corrente (RF-TDAH-06).
 func (m *Module) toggleRoutineCmd(item contracts.RoutineItem) tea.Cmd {
 	tasksStore := m.tasks
 	today := m.todayStr()
@@ -1521,6 +1641,7 @@ func (m *Module) toggleRoutineCmd(item contracts.RoutineItem) tea.Cmd {
 	}
 }
 
+// createRoutineCmd cadastra uma nova rotina recorrente diária na TaskStore para a data corrente (RF-TDAH-06).
 func (m *Module) createRoutineCmd(title string) tea.Cmd {
 	tasksStore := m.tasks
 	today := m.todayStr()
@@ -1535,6 +1656,7 @@ func (m *Module) createRoutineCmd(title string) tea.Cmd {
 	}
 }
 
+// breakdownTaskCmd decompõe uma tarefa em 3 micro-passos concretos via IA degradável ou fallback local, persiste as subtarefas e opcionalmente reativa uma Tarefa Zumbi (RF-TDAH-03, RF-TDAH-07, RNF-06).
 func (m *Module) breakdownTaskCmd(task contracts.Task, reactivate bool) tea.Cmd {
 	aiSvc := m.ai
 	tasksStore := m.tasks
@@ -1604,6 +1726,7 @@ func (m *Module) breakdownTaskCmd(task contracts.Task, reactivate bool) tea.Cmd 
 	}
 }
 
+// generateMicroSteps consulta a AIService (timeout de 5s) para quebrar a tarefa em 3 micro-passos e realiza degradação graciosa para localMicroSteps se a IA estiver indisponível ou incompleta (RF-TDAH-03, RNF-06).
 func generateMicroSteps(aiSvc contracts.AIService, task contracts.Task) ([]string, bool) {
 	if aiSvc != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1638,6 +1761,7 @@ func generateMicroSteps(aiSvc contracts.AIService, task contracts.Task) ([]strin
 	return localMicroSteps(task.Title), false
 }
 
+// parseAISteps extrai até 3 micro-passos limpos e sanitizados segundo RNF-02 a partir da saída textual bruta do modelo de IA (RF-TDAH-03).
 func parseAISteps(raw string) []string {
 	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	lines := strings.Split(raw, "\n")
@@ -1647,7 +1771,7 @@ func parseAISteps(raw string) []string {
 		if s == "" {
 			continue
 		}
-		// Strip common bullet or numbering prefixes: "1.", "1)", "-", "*", "[ ]"
+		// Remove prefixos comuns de marcador ou numeração: "1.", "1)", "-", "*", "[ ]".
 		s = strings.TrimPrefix(s, "[ ]")
 		s = strings.TrimSpace(s)
 		if len(s) >= 2 && (s[0] == '-' || s[0] == '*') && s[1] == ' ' {
@@ -1666,6 +1790,7 @@ func parseAISteps(raw string) []string {
 	return steps
 }
 
+// localMicroSteps gera deterministicamente 3 micro-passos acionáveis de fallback local quando a IA estiver offline ou desabilitada (RF-TDAH-03, RNF-06).
 func localMicroSteps(taskTitle string) []string {
 	clean := strings.TrimSpace(sanitizeRNF02(taskTitle))
 	if clean == "" {
@@ -1681,6 +1806,7 @@ func localMicroSteps(taskTitle string) []string {
 	}
 }
 
+// upsertTaskSearch indexa ou atualiza a tarefa no SearchRegistry para busca global unificada.
 func upsertTaskSearch(reg contracts.SearchRegistry, t contracts.Task) {
 	if reg == nil || t.ID == 0 {
 		return
@@ -1698,11 +1824,13 @@ func upsertTaskSearch(reg contracts.SearchRegistry, t contracts.Task) {
 	})
 }
 
+// setStatus registra uma mensagem informativa ou de erro na barra de status do módulo aplicando sanitização RNF-02.
 func (m *Module) setStatus(msg string, isErr bool) {
 	m.statusMsg = sanitizeRNF02(msg)
 	m.statusIsErr = isErr
 }
 
+// consumePendingReload consome e limpa atomicamente a flag de recarga pendente sinalizada via EventBus.
 func (m *Module) consumePendingReload() bool {
 	m.busMu.Lock()
 	dirty := m.pendingReload
@@ -1711,12 +1839,14 @@ func (m *Module) consumePendingReload() bool {
 	return dirty
 }
 
+// snapshotEnergy lê de forma thread-safe o último payload de energia recebido do módulo de saúde/psicologia (RF-PSI-05).
 func (m *Module) snapshotEnergy() (contracts.HealthEnergyPayload, bool) {
 	m.busMu.RLock()
 	defer m.busMu.RUnlock()
 	return m.energyPayload, m.hasEnergy
 }
 
+// snapshotPendingCaptures retorna uma cópia thread-safe das capturas rápidas em memória recebidas via EventBus (RF-TDAH-01).
 func (m *Module) snapshotPendingCaptures() []contracts.QuickCapturePayload {
 	m.busMu.RLock()
 	defer m.busMu.RUnlock()
@@ -1728,6 +1858,7 @@ func (m *Module) snapshotPendingCaptures() []contracts.QuickCapturePayload {
 	return out
 }
 
+// effectiveInboxTasks mescla as tarefas Inbox da TaskStore com o buffer em memória de capturas rápidas (Ctrl+Space), evitando duplicatas por ID (RF-TDAH-01).
 func (m *Module) effectiveInboxTasks() []contracts.Task {
 	pending := m.snapshotPendingCaptures()
 	if len(pending) == 0 {

@@ -12,13 +12,19 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// manualsTabMode alterna entre manuais/cheat sheets e o cofre de snippets.
 type manualsTabMode int
 
+// Modos da sub-aba [2] Manuais/TLDR alternáveis com Tab (RF-DEV-03, RF-DEV-04).
 const (
+	// manualsModeSheets exibe cheat sheets embutidos e resultados de man/tldr (RF-DEV-03).
 	manualsModeSheets manualsTabMode = iota
+	// manualsModeSnippets exibe o cofre pesquisável de snippets salvos na CodingStore (RF-DEV-04).
 	manualsModeSnippets
 )
 
+// manualEntry unifica um cheat sheet embutido ou saída de man/tldr para listagem
+// e renderização no leitor ZenView com realce de sintaxe (RF-DEV-03, RF-DEV-04).
 type manualEntry struct {
 	ID       string
 	Badge    string
@@ -28,6 +34,8 @@ type manualEntry struct {
 	Summary  string
 }
 
+// filterCheatSheets filtra embeddedCheatSheets em memória exigindo que todos os
+// termos de query apareçam em categoria, título, resumo, tags ou corpo (RF-DEV-03).
 func (m *Module) filterCheatSheets(query string) []cheatSheet {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
@@ -54,6 +62,8 @@ func (m *Module) filterCheatSheets(query string) []cheatSheet {
 	return out
 }
 
+// manualEntries consolida os cheat sheets filtrados e eventual resultado
+// assíncrono de tldr/man (ou aviso de degradação graciosa) para exibição (RF-DEV-03, RNF-06).
 func (m *Module) manualEntries() []manualEntry {
 	q := strings.TrimSpace(m.manualFilterInput.Value())
 	sheets := m.filterCheatSheets(q)
@@ -114,6 +124,7 @@ func (m *Module) manualEntries() []manualEntry {
 	return entries
 }
 
+// filteredSnippets filtra em memória os snippets carregados pelos termos de busca (RF-DEV-04).
 func (m *Module) filteredSnippets() []contracts.CodeSnippet {
 	q := strings.ToLower(strings.TrimSpace(m.manualFilterInput.Value()))
 	if q == "" {
@@ -137,6 +148,7 @@ func (m *Module) filteredSnippets() []contracts.CodeSnippet {
 	return out
 }
 
+// applyManualFilter ajusta os cursores da lista ativa e reinicia a rolagem do ZenView.
 func (m *Module) applyManualFilter() {
 	if m.manualTabMode == manualsModeSheets {
 		entries := m.manualEntries()
@@ -156,6 +168,9 @@ func (m *Module) applyManualFilter() {
 	m.zenScroll = 0
 }
 
+// updateManualsKey trata atalhos da sub-aba Manuais/Snippets: alternância Tab,
+// filtro (/), navegação j/k, rolagem J/K no ZenView, leitura expandida (z),
+// consulta tldr/man (Enter), criação de snippet (a) e cópia (y) (RF-DEV-03, RF-DEV-04, RNF-03).
 func (m *Module) updateManualsKey(msg tea.KeyMsg) tea.Cmd {
 	if m.manualFilterActive {
 		return m.updateManualFilterKey(msg)
@@ -229,7 +244,7 @@ func (m *Module) updateManualsKey(msg tea.KeyMsg) tea.Cmd {
 				entries := m.manualEntries()
 				if len(entries) > 0 {
 					idx := clampInt(m.manualIdx, 0, len(entries)-1)
-					// Try deriving topic from badge/category (e.g., "git", "sqlite3", "go", "python3", "bash").
+					// Deriva o tópico padrão pelo ID do cheat sheet selecionado (ex.: git, bash, sqlite3, go, python3).
 					q = defaultTopicForEntry(entries[idx])
 				}
 			}
@@ -279,6 +294,8 @@ func (m *Module) updateManualsKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// defaultTopicForEntry mapeia um manualEntry embutido para o comando correspondente
+// ao disparar uma consulta direta a `tldr`/`man` sem filtro digitado (RF-DEV-03).
 func defaultTopicForEntry(e manualEntry) string {
 	switch e.ID {
 	case "cs:git-workflow":
@@ -296,6 +313,8 @@ func defaultTopicForEntry(e manualEntry) string {
 	}
 }
 
+// updateManualFilterKey processa entrada incremental no campo de filtro de Manuais/Snippets
+// disparando consulta ao sistema (tldr/man) ou recarga de snippets ao pressionar Enter (RF-DEV-03, RF-DEV-04).
 func (m *Module) updateManualFilterKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -344,6 +363,7 @@ func (m *Module) updateManualFilterKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// openNewSnippetModal reinicia os campos e abre o modal de criação de snippet (RF-DEV-04).
 func (m *Module) openNewSnippetModal() {
 	m.modal = modalNewSnippet
 	m.snippetField = 0
@@ -355,6 +375,7 @@ func (m *Module) openNewSnippetModal() {
 	m.focusSnippetField(0)
 }
 
+// focusSnippetField alterna o foco textual entre os campos do formulário de snippet.
 func (m *Module) focusSnippetField(idx int) {
 	fields := []*textInput{&m.snipTitle, &m.snipLang, &m.snipTags, &m.snipSummary}
 	for i, f := range fields {
@@ -367,6 +388,8 @@ func (m *Module) focusSnippetField(idx int) {
 	m.snippetField = idx
 }
 
+// updateNewSnippetModalKey trata navegação entre os 6 campos/botão, edição do
+// bloco de código multilinha e submissão do novo snippet (RF-DEV-04, RNF-03).
 func (m *Module) updateNewSnippetModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -422,6 +445,8 @@ func (m *Module) updateNewSnippetModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// submitNewSnippetModal valida título e código do snippet, insere otimisticamente na
+// lista local e dispara saveSnippetCmd para persistir e indexar em background (RF-DEV-04, RNF-05).
 func (m *Module) submitNewSnippetModal() tea.Cmd {
 	title := strings.TrimSpace(sanitizeRNF02(m.snipTitle.Value()))
 	if title == "" {
@@ -447,7 +472,7 @@ func (m *Module) submitNewSnippetModal() tea.Cmd {
 		CreatedAt: time.Now(),
 	}
 
-	// Optimistic update.
+	// Atualização otimista local antes do retorno assíncrono da CodingStore.
 	m.tempSeq--
 	tempID := m.tempSeq
 	localSnip := snip
@@ -462,6 +487,7 @@ func (m *Module) submitNewSnippetModal() tea.Cmd {
 	return saveSnippetCmd(m.coding, m.search, snip, tempID)
 }
 
+// renderNewSnippetModalBody compõe o formulário de cadastro de snippet dentro do modal.
 func (m *Module) renderNewSnippetModalBody(contentW int) string {
 	if contentW < 16 {
 		contentW = 16
@@ -513,6 +539,8 @@ func (m *Module) renderNewSnippetModalBody(contentW int) string {
 	return strings.Join(lines, "\n")
 }
 
+// viewManuals renderiza a barra de sub-modo/filtro, a lista lateral e o leitor
+// ZenView de até 78 colunas (ou tela cheia quando zenFullWidth está ativo) (RF-DEV-03, RF-DEV-04, RNF-04).
 func (m *Module) viewManuals(width, height int) string {
 	if height <= 0 || width <= 0 {
 		return ""
@@ -559,6 +587,7 @@ func (m *Module) viewManuals(width, height int) string {
 	return modeBar + "\n" + contentRow
 }
 
+// renderManualsTopBar exibe os seletores Manuais/TLDR vs Snippets e o campo de filtro (RF-DEV-03).
 func (m *Module) renderManualsTopBar(width int) string {
 	sheetsTag := "[ ] Manuais/TLDR"
 	snipsTag := "[ ] Snippets"
@@ -589,6 +618,7 @@ func (m *Module) renderManualsTopBar(width int) string {
 	return padRightCells(bar, width)
 }
 
+// renderManualsListBody desenha a lista rolável de cheat sheets/manuais ou snippets (RF-DEV-03, RF-DEV-04).
 func (m *Module) renderManualsListBody(innerW, innerH int) string {
 	if innerW < 4 || innerH < 1 {
 		return ""
@@ -667,6 +697,8 @@ func (m *Module) renderManualsListBody(innerW, innerH int) string {
 	return strings.Join(lines, "\n")
 }
 
+// currentManualReaderContent prepara título e conteúdo com realce de sintaxe
+// (highlightCode) para o leitor ZenView de 78 colunas (RF-DEV-03, RF-DEV-04).
 func (m *Module) currentManualReaderContent() (string, string) {
 	if m.systemManualLoading {
 		return "CONSULTANDO SISTEMA (TLDR / MAN)", components.SpinnerFrame(m.spinnerTick) + " Executando consulta assincrona..."

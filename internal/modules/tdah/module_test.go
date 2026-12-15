@@ -16,26 +16,31 @@ import (
 	"tui-workspace/internal/ui"
 )
 
-// --- Mocks ---
+// --- Mocks para testes unitários do módulo TDAH ---
 
+// mockBus simula contracts.EventBus com proteção de RWMutex para validar eventos
+// publicados e recebidos (EvtHealthEnergyLogged, EvtQuickCaptureCreated, EvtPomodoroUpdated) (RF-CORE-04).
 type mockBus struct {
 	mu       sync.RWMutex
 	handlers map[contracts.EventTopic][]contracts.EventHandler
 	events   []contracts.DomainEvent
 }
 
+// newMockBus inicializa um mockBus com mapa de inscritos pronto.
 func newMockBus() *mockBus {
 	return &mockBus{
 		handlers: make(map[contracts.EventTopic][]contracts.EventHandler),
 	}
 }
 
+// Subscribe registra handler para topic no barramento simulado.
 func (b *mockBus) Subscribe(topic contracts.EventTopic, handler contracts.EventHandler) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.handlers[topic] = append(b.handlers[topic], handler)
 }
 
+// Publish registra ev e invoca os handlers inscritos fora da trava de leitura.
 func (b *mockBus) Publish(ev contracts.DomainEvent) {
 	b.mu.RLock()
 	hs := append([]contracts.EventHandler(nil), b.handlers[ev.Topic]...)
@@ -52,6 +57,7 @@ func (b *mockBus) Publish(ev contracts.DomainEvent) {
 	}
 }
 
+// EventsOf filtra os eventos publicados até o momento pelo tópico solicitado.
 func (b *mockBus) EventsOf(topic contracts.EventTopic) []contracts.DomainEvent {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -64,6 +70,8 @@ func (b *mockBus) EventsOf(topic contracts.EventTopic) []contracts.DomainEvent {
 	return out
 }
 
+// mockTaskStore simula contracts.TaskStore em memória protegida por mutex para testar
+// focos, subtarefas, adiamentos/zumbis e reset diário de rotinas (RF-TDAH-01 a RF-TDAH-08).
 type mockTaskStore struct {
 	mu           sync.Mutex
 	nextTaskID   int64
@@ -74,6 +82,7 @@ type mockTaskStore struct {
 	lastResetDay string
 }
 
+// CreateTask persiste t em memória atribuindo ID sequencial.
 func (s *mockTaskStore) CreateTask(t contracts.Task) (contracts.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -83,6 +92,7 @@ func (s *mockTaskStore) CreateTask(t contracts.Task) (contracts.Task, error) {
 	return t, nil
 }
 
+// UpdateTask atualiza a tarefa correspondente pelo ID ou retorna erro se ausente.
 func (s *mockTaskStore) UpdateTask(t contracts.Task) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -95,6 +105,7 @@ func (s *mockTaskStore) UpdateTask(t contracts.Task) error {
 	return fmt.Errorf("task %d not found", t.ID)
 }
 
+// GetTask recupera uma tarefa específica pelo ID.
 func (s *mockTaskStore) GetTask(id int64) (contracts.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -106,6 +117,7 @@ func (s *mockTaskStore) GetTask(id int64) (contracts.Task, error) {
 	return contracts.Task{}, fmt.Errorf("task %d not found", id)
 }
 
+// ListTasks retorna tarefas filtradas pelos critérios de contracts.TaskFilter.
 func (s *mockTaskStore) ListTasks(filter contracts.TaskFilter) ([]contracts.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -130,6 +142,7 @@ func (s *mockTaskStore) ListTasks(filter contracts.TaskFilter) ([]contracts.Task
 	return out, nil
 }
 
+// DeleteTask exclui a tarefa pelo ID do armazenamento simulado.
 func (s *mockTaskStore) DeleteTask(id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -142,6 +155,7 @@ func (s *mockTaskStore) DeleteTask(id int64) error {
 	return nil
 }
 
+// IncrementPostpone incrementa PostponeCount e promove automaticamente para ZOMBIE em >= 3 (RF-TDAH-07).
 func (s *mockTaskStore) IncrementPostpone(id int64) (contracts.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -157,6 +171,7 @@ func (s *mockTaskStore) IncrementPostpone(id int64) (contracts.Task, error) {
 	return contracts.Task{}, fmt.Errorf("task %d not found", id)
 }
 
+// ListSubtasks lista os micro-passos vinculados à tarefa-pai parentID (RF-TDAH-03).
 func (s *mockTaskStore) ListSubtasks(parentID int64) ([]contracts.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -169,6 +184,7 @@ func (s *mockTaskStore) ListSubtasks(parentID int64) ([]contracts.Task, error) {
 	return out, nil
 }
 
+// ListRoutines devolve uma cópia segura das rotinas recorrentes do dia (RF-TDAH-06).
 func (s *mockTaskStore) ListRoutines(today string) ([]contracts.RoutineItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -177,6 +193,7 @@ func (s *mockTaskStore) ListRoutines(today string) ([]contracts.RoutineItem, err
 	return out, nil
 }
 
+// ToggleRoutine alterna Done do item de rotina e atualiza ResetDate para today (RF-TDAH-06).
 func (s *mockTaskStore) ToggleRoutine(id int64, today string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -190,6 +207,7 @@ func (s *mockTaskStore) ToggleRoutine(id int64, today string) error {
 	return fmt.Errorf("routine %d not found", id)
 }
 
+// ResetRoutinesIfNewDay registra a chamada e desmarca rotinas quando today difere de lastResetDay (RF-TDAH-06).
 func (s *mockTaskStore) ResetRoutinesIfNewDay(today string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -206,6 +224,7 @@ func (s *mockTaskStore) ResetRoutinesIfNewDay(today string) error {
 	return nil
 }
 
+// CreateRoutine adiciona um novo item de rotina diária atribuindo ID e SortOrder sequenciais (RF-TDAH-06).
 func (s *mockTaskStore) CreateRoutine(title string, today string) (contracts.RoutineItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -221,6 +240,8 @@ func (s *mockTaskStore) CreateRoutine(title string, today string) (contracts.Rou
 	return item, nil
 }
 
+// mockAI simula contracts.AIService (Ollama local) para testar sugestão de
+// micro-passos online e degradação graciosa offline/com erro (RF-TDAH-03, RNF-06).
 type mockAI struct {
 	available bool
 	models    []string
@@ -229,14 +250,17 @@ type mockAI struct {
 	calls     []contracts.AIRequest
 }
 
+// IsAvailable retorna o estado simulado de conectividade do Ollama.
 func (a *mockAI) IsAvailable(ctx context.Context) bool {
 	return a.available
 }
 
+// ListModels devolve a lista simulada de modelos locais disponíveis.
 func (a *mockAI) ListModels(ctx context.Context) ([]string, error) {
 	return a.models, nil
 }
 
+// Generate registra a requisição e retorna response ou err conforme configurado no teste.
 func (a *mockAI) Generate(ctx context.Context, req contracts.AIRequest) (string, error) {
 	a.calls = append(a.calls, req)
 	if a.err != nil {
@@ -245,20 +269,24 @@ func (a *mockAI) Generate(ctx context.Context, req contracts.AIRequest) (string,
 	return a.response, nil
 }
 
+// Embed satisfaz contracts.AIService nos testes do módulo TDAH.
 func (a *mockAI) Embed(ctx context.Context, caller contracts.ModuleID, text string) ([]float32, error) {
 	return nil, nil
 }
 
+// mockSearch simula contracts.SearchRegistry para verificar indexação e remoção ao arquivar (RF-CORE-02).
 type mockSearch struct {
 	mu      sync.Mutex
 	upserts map[string]contracts.SearchItem
 	deleted []string
 }
 
+// newMockSearch constrói um mockSearch com mapa de itens inicializado.
 func newMockSearch() *mockSearch {
 	return &mockSearch{upserts: make(map[string]contracts.SearchItem)}
 }
 
+// Upsert registra ou atualiza item no índice simulado.
 func (s *mockSearch) Upsert(item contracts.SearchItem) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -266,6 +294,7 @@ func (s *mockSearch) Upsert(item contracts.SearchItem) error {
 	return nil
 }
 
+// Delete remove item pelo id e guarda histórico de exclusões para asserções.
 func (s *mockSearch) Delete(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -274,12 +303,14 @@ func (s *mockSearch) Delete(id string) error {
 	return nil
 }
 
+// Query satisfaz contracts.SearchRegistry nos testes do módulo TDAH.
 func (s *mockSearch) Query(text string, limit int) ([]contracts.SearchItem, error) {
 	return nil, nil
 }
 
-// --- Test Helpers ---
+// --- Helpers de teste ---
 
+// newTestStyles cria estilos Lipgloss em modo TrueColor ou ANSI 16 isolando o perfil global (RNF-01).
 func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	t.Helper()
 	prev := lipgloss.ColorProfile()
@@ -299,6 +330,7 @@ func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	return ui.NewStyles(theme)
 }
 
+// drainCmds executa comandos Bubble Tea síncronos/em lote sobre m com limite de passos.
 func drainCmds(t *testing.T, m *Module, cmd tea.Cmd) {
 	t.Helper()
 	const maxSteps = 20
@@ -321,16 +353,19 @@ func drainCmds(t *testing.T, m *Module, cmd tea.Cmd) {
 	}
 }
 
+// sendKey envia uma tecla a m.Update e drena os comandos assíncronos decorrentes.
 func sendKey(t *testing.T, m *Module, k tea.KeyMsg) {
 	t.Helper()
 	_, cmd := m.Update(k)
 	drainCmds(t, m, cmd)
 }
 
+// keyRunes constrói um tea.KeyMsg de runas para uso conciso nos testes.
 func keyRunes(s string) tea.KeyMsg {
 	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}
 }
 
+// typeString simula a digitação sequencial dos caracteres de s no módulo m.
 func typeString(t *testing.T, m *Module, s string) {
 	t.Helper()
 	for _, r := range s {
@@ -342,6 +377,7 @@ func typeString(t *testing.T, m *Module, s string) {
 	}
 }
 
+// assertExactDimensions verifica se a saída renderizada possui exatamente wantW x wantH células (RNF-04).
 func assertExactDimensions(t *testing.T, view string, wantW, wantH int) {
 	t.Helper()
 	lines := strings.Split(view, "\n")
@@ -355,6 +391,7 @@ func assertExactDimensions(t *testing.T, view string, wantW, wantH int) {
 	}
 }
 
+// assertRNF02 garante ausência de emojis, Nerd Fonts ou caracteres fora de RNF-02.
 func assertRNF02(t *testing.T, view string) {
 	t.Helper()
 	if err := ui.ValidateRNF02(view); err != nil {
@@ -362,8 +399,10 @@ func assertRNF02(t *testing.T, view string) {
 	}
 }
 
-// --- Tests ---
+// --- Suíte de testes ---
 
+// TestModuleMetadataAndInterfaces valida ID, título ASCII, token ctx_tdah,
+// dicas contextuais RNF-02 e implementação das interfaces contratuais.
 func TestModuleMetadataAndInterfaces(t *testing.T) {
 	m := New(Config{Styles: newTestStyles(t, false)})
 
@@ -390,6 +429,8 @@ func TestModuleMetadataAndInterfaces(t *testing.T) {
 	}
 }
 
+// TestMaxThreeFocusesAndPickerSwap valida a regra dos 3 focos diários, ocultação do
+// backlog na tela principal e substituição em 2 etapas pelo seletor 'v' (RF-TDAH-02).
 func TestMaxThreeFocusesAndPickerSwap(t *testing.T) {
 	store := &mockTaskStore{}
 	for i := 1; i <= 5; i++ {
@@ -411,7 +452,7 @@ func TestMaxThreeFocusesAndPickerSwap(t *testing.T) {
 		Status:  contracts.TaskStatusInbox,
 	})
 
-	// Case A: Store has >3 focuses (5) -> UI strictly caps visible focuses at 3 and hides backlog.
+	// Caso A: store possui > 3 focos (5) -> UI limita estritamente a 3 focos visíveis e oculta backlog.
 	m := New(Config{
 		Styles: newTestStyles(t, false),
 		Tasks:  store,
@@ -432,12 +473,12 @@ func TestMaxThreeFocusesAndPickerSwap(t *testing.T) {
 		t.Fatalf("backlog or >3 focuses must be hidden in main view:\n%s", plain)
 	}
 
-	// Demote extra seeded focuses 4 & 5 to TODO so store reflects standard 3/3 focuses before testing swap & promote.
+	// Rebaixa os focos excedentes 4 e 5 para TODO antes de testar troca e promoção direta.
 	_ = store.UpdateTask(contracts.Task{ID: 4, Title: "Foco 4", Context: contracts.CtxDEV, Status: contracts.TaskStatusTodo, Priority: 6})
 	_ = store.UpdateTask(contracts.Task{ID: 5, Title: "Foco 5", Context: contracts.CtxDEV, Status: contracts.TaskStatusTodo, Priority: 5})
 	drainCmds(t, m, m.OnFocus())
 
-	// Press 'v' -> open Focus Picker, choose "Tarefa Backlog A", step 2 swap out "Foco 1".
+	// Pressiona 'v' -> abre o seletor, escolhe "Tarefa Backlog A" e troca com "Foco 1" na etapa 2.
 	sendKey(t, m, keyRunes("v"))
 	if m.mode != modeFocusPicker {
 		t.Fatalf("expected modeFocusPicker, got %v", m.mode)
@@ -448,7 +489,7 @@ func TestMaxThreeFocusesAndPickerSwap(t *testing.T) {
 		t.Fatalf("expected TODO candidate in picker:\n%s", ui.StripANSI(pickerView))
 	}
 
-	// Step 1: Move Down twice (past Foco 4 and Foco 5) to select "Tarefa Backlog A" and advance to replace step because 3/3 are full.
+	// Etapa 1: desce duas linhas (Foco 4 e Foco 5) até "Tarefa Backlog A" e avança para substituição (3/3 ocupados).
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
@@ -456,7 +497,7 @@ func TestMaxThreeFocusesAndPickerSwap(t *testing.T) {
 		t.Fatalf("expected pickerStepReplace when 3 focuses already active")
 	}
 
-	// Step 2: Enter replaces first focus ("Foco 1").
+	// Etapa 2: Enter substitui o primeiro foco ("Foco 1").
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.mode != modeNormal {
 		t.Fatalf("expected modeNormal after swap")
@@ -474,7 +515,7 @@ func TestMaxThreeFocusesAndPickerSwap(t *testing.T) {
 		t.Fatalf("expected Tarefa Backlog A to be promoted to FOCUS, got %+v", m.focusTasks)
 	}
 
-	// Test promoting when < 3 focuses: complete one focus with Space, then promote another task directly.
+	// Testa promoção direta quando há < 3 focos: conclui um foco com Space e promove outro.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeySpace})
 	if len(m.focusTasks) != 2 {
 		t.Fatalf("expected 2 focuses after completing one, got %d", len(m.focusTasks))
@@ -486,6 +527,9 @@ func TestMaxThreeFocusesAndPickerSwap(t *testing.T) {
 	}
 }
 
+// TestZombieDetectionPostponeBreakdownAndArchive verifica a detecção de tarefas
+// zumbis ao atingir 3 adiamentos ('p'), badge [!], quebra em 3 micro-passos com
+// reativação ('k') e arquivamento sem penalidade ('x') (RF-TDAH-07).
 func TestZombieDetectionPostponeBreakdownAndArchive(t *testing.T) {
 	store := &mockTaskStore{}
 	f1, _ := store.CreateTask(contracts.Task{
@@ -509,13 +553,13 @@ func TestZombieDetectionPostponeBreakdownAndArchive(t *testing.T) {
 	})
 	drainCmds(t, m, m.Init())
 
-	// Initially z2 (4x) is in zombies panel.
+	// Inicialmente z2 (4x) aparece no painel de tarefas zumbis.
 	plain := ui.StripANSI(m.View(100, 30))
 	if !strings.Contains(plain, "[!] Atualizar curriculo (4x)") {
 		t.Fatalf("expected zombie badge '[!] Atualizar curriculo (4x)' in view:\n%s", plain)
 	}
 
-	// Postpone f1 (PostponeCount 2 -> 3): must turn into ZOMBIE!
+	// Adia f1 (PostponeCount 2 -> 3): deve virar ZOMBIE automaticamente.
 	sendKey(t, m, keyRunes("p"))
 	gotF1, _ := store.GetTask(f1.ID)
 	if gotF1.PostponeCount != 3 || gotF1.Status != contracts.TaskStatusZombie {
@@ -525,14 +569,14 @@ func TestZombieDetectionPostponeBreakdownAndArchive(t *testing.T) {
 		t.Fatalf("expected 0 focuses and 2 zombies, got focus=%d zombies=%d", len(m.focusTasks), len(m.zombieTasks))
 	}
 
-	// Switch to Zombies panel (Tab twice: Focus -> Routines -> Zombies).
+	// Alterna até o painel de Zumbis (Tab duas vezes: Focos -> Rotinas -> Zumbis).
 	sendKey(t, m, keyRunes("tab"))
 	sendKey(t, m, keyRunes("tab"))
 	if m.activePanel != panelZombies {
 		t.Fatalf("expected activePanel=panelZombies, got %v", m.activePanel)
 	}
 
-	// Press 'k' on first zombie -> breaks into 3 micro-steps and reactivates to FOCUS (since < 3 focuses).
+	// Pressiona 'k' no primeiro zumbi -> cria 3 micro-passos e reativa para FOCUS (< 3 focos).
 	sendKey(t, m, keyRunes("k"))
 	firstZombieID := m.focusTasks[0].ID
 	subs, _ := store.ListSubtasks(firstZombieID)
@@ -544,7 +588,7 @@ func TestZombieDetectionPostponeBreakdownAndArchive(t *testing.T) {
 		t.Fatalf("expected reactivated zombie to be FOCUS with PostponeCount=0, got %+v", reactivated)
 	}
 
-	// Press 'x' on remaining zombie -> archives without penalty.
+	// Pressiona 'x' no zumbi restante -> arquiva sem penalidade.
 	remainingZombieID := m.zombieTasks[0].ID
 	sendKey(t, m, keyRunes("x"))
 	archived, _ := store.GetTask(remainingZombieID)
@@ -554,6 +598,8 @@ func TestZombieDetectionPostponeBreakdownAndArchive(t *testing.T) {
 	_ = z2
 }
 
+// TestRoutinesResetOnNewDayAndToggle testa marcação, criação ('n') e reset
+// automático do checklist de rotinas na mudança de data (RF-TDAH-06).
 func TestRoutinesResetOnNewDayAndToggle(t *testing.T) {
 	day1 := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
 	day2 := time.Date(2026, 12, 15, 8, 30, 0, 0, time.UTC)
@@ -578,7 +624,7 @@ func TestRoutinesResetOnNewDayAndToggle(t *testing.T) {
 		t.Fatalf("expected Init() to call ResetRoutinesIfNewDay(2026-12-14), got %v", store.resetCalls)
 	}
 
-	// Switch to routines panel and toggle first routine with Space.
+	// Alterna para o painel de rotinas e marca a primeira rotina com Space.
 	sendKey(t, m, keyRunes("tab"))
 	if m.activePanel != panelRoutines {
 		t.Fatalf("expected panelRoutines, got %v", m.activePanel)
@@ -588,7 +634,7 @@ func TestRoutinesResetOnNewDayAndToggle(t *testing.T) {
 		t.Fatalf("expected routine 1 to be Done=true after Space")
 	}
 
-	// Add new routine with 'n'.
+	// Adiciona nova rotina com 'n'.
 	sendKey(t, m, keyRunes("n"))
 	if !m.IsCapturingText() {
 		t.Fatalf("expected IsCapturingText() == true when adding routine")
@@ -602,7 +648,7 @@ func TestRoutinesResetOnNewDayAndToggle(t *testing.T) {
 		t.Fatalf("expected 3 routines after creation, got %d", len(m.routines))
 	}
 
-	// Advance to next day and call OnFocus() -> routines must reset Done=false.
+	// Avança para o dia seguinte e chama OnFocus() -> rotinas devem reiniciar com Done=false.
 	curTime = day2
 	drainCmds(t, m, m.OnFocus())
 	if len(store.resetCalls) < 2 || store.resetCalls[len(store.resetCalls)-1] != "2026-12-15" {
@@ -615,6 +661,9 @@ func TestRoutinesResetOnNewDayAndToggle(t *testing.T) {
 	}
 }
 
+// TestMicroStepsOnlineAIAndOfflineDegradation valida adição manual ('a'), alternância
+// de sub-passo, decomposição via AIService (Ollama) com CallerModule=ModTDAH e
+// fallback local determinístico com AI nula, offline ou com erro (RF-TDAH-03, RNF-06).
 func TestMicroStepsOnlineAIAndOfflineDegradation(t *testing.T) {
 	store := &mockTaskStore{}
 	f1, _ := store.CreateTask(contracts.Task{
@@ -628,7 +677,7 @@ func TestMicroStepsOnlineAIAndOfflineDegradation(t *testing.T) {
 		Status:  contracts.TaskStatusFocus,
 	})
 
-	// Case 1: Online AI
+	// Caso 1: IA local (Ollama) online.
 	aiOnline := &mockAI{
 		available: true,
 		models:    []string{"llama3:8b"},
@@ -641,7 +690,7 @@ func TestMicroStepsOnlineAIAndOfflineDegradation(t *testing.T) {
 	})
 	drainCmds(t, m, m.Init())
 
-	// Manual micro-step with 'a'
+	// Micro-passo manual via 'a'.
 	sendKey(t, m, keyRunes("a"))
 	if !m.IsCapturingText() {
 		t.Fatalf("expected IsCapturingText() == true in add subtask modal")
@@ -653,7 +702,7 @@ func TestMicroStepsOnlineAIAndOfflineDegradation(t *testing.T) {
 		t.Fatalf("expected manual subtask created, got %+v", subsF1)
 	}
 
-	// Toggle manual subtask with Down + Space
+	// Marca o micro-passo manual com Seta Abaixo + Space.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeySpace})
 	subsF1, _ = store.ListSubtasks(f1.ID)
@@ -661,13 +710,13 @@ func TestMicroStepsOnlineAIAndOfflineDegradation(t *testing.T) {
 		t.Fatalf("expected subtask toggled to DONE, got %q", subsF1[0].Status)
 	}
 
-	// AI micro-steps with 'b'
+	// Gera 3 micro-passos via IA com 'b'.
 	sendKey(t, m, keyRunes("b"))
 	if len(aiOnline.calls) != 1 || aiOnline.calls[0].CallerModule != contracts.ModTDAH {
 		t.Fatalf("expected AI call with CallerModule=ModTDAH, got %+v", aiOnline.calls)
 	}
 	subsF1, _ = store.ListSubtasks(f1.ID)
-	if len(subsF1) != 4 { // 1 manual + 3 AI
+	if len(subsF1) != 4 { // 1 manual + 3 da IA
 		t.Fatalf("expected 4 total subtasks for f1, got %d", len(subsF1))
 	}
 	view := m.View(100, 30)
@@ -676,7 +725,7 @@ func TestMicroStepsOnlineAIAndOfflineDegradation(t *testing.T) {
 		t.Fatalf("expected tree branch subtask rendering in view:\n%s", ui.StripANSI(view))
 	}
 
-	// Case 2: Offline AI (IsAvailable == false) and Erroring AI + nil AI -> graceful degradation creating 3 local steps!
+	// Caso 2: IA ausente (nil), offline ou com erro -> degrada graciosamente criando 3 passos locais.
 	for _, tc := range []struct {
 		name string
 		ai   contracts.AIService
@@ -708,6 +757,9 @@ func TestMicroStepsOnlineAIAndOfflineDegradation(t *testing.T) {
 	}
 }
 
+// TestPomodoroTimerTicksBellAndPhaseTransition valida alternância de ciclo ('c'),
+// início/pausa ('t'/Enter), transição FOCUS->BREAK ao zerar, disparo do sinal BEL (\a)
+// e emissão de EvtPomodoroUpdated no barramento (RF-TDAH-04, RF-CORE-04).
 func TestPomodoroTimerTicksBellAndPhaseTransition(t *testing.T) {
 	bus := newMockBus()
 	store := &mockTaskStore{}
@@ -726,7 +778,7 @@ func TestPomodoroTimerTicksBellAndPhaseTransition(t *testing.T) {
 	})
 	drainCmds(t, m, m.Init())
 
-	// Toggle cycle 'c': 1/1 -> 50/10 -> 1/1
+	// Alterna ciclo com 'c': 1/1 -> 50/10 -> 1/1.
 	sendKey(t, m, keyRunes("c"))
 	if m.totalSecs != 50*60 {
 		t.Fatalf("expected 50m cycle after 'c', got %d secs", m.totalSecs)
@@ -736,20 +788,20 @@ func TestPomodoroTimerTicksBellAndPhaseTransition(t *testing.T) {
 		t.Fatalf("expected 1m cycle back after second 'c', got %d secs", m.totalSecs)
 	}
 
-	// Start timer with 't' (note: don't execute tea.Tick(1s) synchronously).
+	// Inicia o timer com 't' (sem executar tea.Tick(1s) sincronamente).
 	_, startCmd := m.Update(keyRunes("t"))
 	if !m.timerRunning || startCmd == nil {
 		t.Fatalf("expected timerRunning=true and non-nil tick cmd")
 	}
 
-	// Simulate ticks down to 1 remaining second.
+	// Simula ticks até restar 1 segundo.
 	m.remainingSecs = 2
 	_, cmd1 := m.Update(pomodoroTickMsg{gen: m.timerGen, at: time.Now()})
 	if m.remainingSecs != 1 || m.timerPhase != "FOCUS" || cmd1 == nil {
 		t.Fatalf("expected remaining=1 FOCUS after first tick, got rem=%d phase=%s", m.remainingSecs, m.timerPhase)
 	}
 
-	// Tick to zero -> alternates FOCUS -> BREAK, resets remainingSecs to BreakMinutes*60, and includes bellCmd!
+	// Tick ao zerar -> alterna FOCUS -> BREAK, reinicia remainingSecs e inclui bellCmd no BatchMsg.
 	_, cmdZero := m.Update(pomodoroTickMsg{gen: m.timerGen, at: time.Now()})
 	if m.timerPhase != "BREAK" || m.remainingSecs != 60 {
 		t.Fatalf("expected phase BREAK and remaining=60 at zero, got phase=%s rem=%d", m.timerPhase, m.remainingSecs)
@@ -761,7 +813,7 @@ func TestPomodoroTimerTicksBellAndPhaseTransition(t *testing.T) {
 	if !ok || len(batchMsg) < 2 {
 		t.Fatalf("expected BatchMsg containing bellCmd and tickCmd, got %T", cmdZero())
 	}
-	// Execute ONLY the first command in batch (bellCmd = tea.Printf("\a")), verifying it runs cleanly without panic.
+	// Executa apenas o primeiro comando do batch (bellCmd = tea.Printf("\a")) garantindo ausência de panic.
 	_ = batchMsg[0]()
 
 	pomoEvts := bus.EventsOf(contracts.EvtPomodoroUpdated)
@@ -773,13 +825,15 @@ func TestPomodoroTimerTicksBellAndPhaseTransition(t *testing.T) {
 		t.Fatalf("expected last PomodoroStatusPayload phase BREAK, got %+v", pomoEvts[len(pomoEvts)-1].Payload)
 	}
 
-	// Pause timer with Enter
+	// Pausa o cronômetro com Enter.
 	_, pauseCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if m.timerRunning || pauseCmd != nil {
 		t.Fatalf("expected Enter to pause timer")
 	}
 }
 
+// TestEnergyAdaptationEvent verifica a assinatura de EvtHealthEnergyLogged para
+// exibir e limpar o alerta adaptativo de baixa energia ou sono curto (RF-CORE-04, RF-PSI-05).
 func TestEnergyAdaptationEvent(t *testing.T) {
 	bus := newMockBus()
 	m := New(Config{
@@ -787,7 +841,7 @@ func TestEnergyAdaptationEvent(t *testing.T) {
 		Bus:    bus,
 	})
 
-	// Low energy (EnergyLevel <= 2)
+	// Energia baixa (EnergyLevel <= 2).
 	bus.Publish(contracts.DomainEvent{
 		Topic:  contracts.EvtHealthEnergyLogged,
 		Source: contracts.ModHealthPsi,
@@ -802,7 +856,7 @@ func TestEnergyAdaptationEvent(t *testing.T) {
 		t.Fatalf("expected low-energy suggestion in view:\n%s", plainLowE)
 	}
 
-	// Normal energy (EnergyLevel 4, SleepHours 7.5) clears warning
+	// Energia normal (EnergyLevel 4, SleepHours 7.5) limpa o alerta.
 	bus.Publish(contracts.DomainEvent{
 		Topic:  contracts.EvtHealthEnergyLogged,
 		Source: contracts.ModHealthPsi,
@@ -817,7 +871,7 @@ func TestEnergyAdaptationEvent(t *testing.T) {
 		t.Fatalf("expected low-energy warning to clear when energy/sleep normal:\n%s", plainNorm)
 	}
 
-	// Short sleep (SleepHours < 6) triggers warning even if EnergyLevel == 3
+	// Sono curto (SleepHours < 6) também aciona o aviso mesmo com EnergyLevel == 3.
 	bus.Publish(contracts.DomainEvent{
 		Topic:  contracts.EvtHealthEnergyLogged,
 		Source: contracts.ModHealthPsi,
@@ -833,6 +887,8 @@ func TestEnergyAdaptationEvent(t *testing.T) {
 	}
 }
 
+// TestInboxTriageAndQuickCaptureEvent valida a integração com EvtQuickCaptureCreated
+// (Ctrl+Space) e o fluxo do modal de triagem 'i' (Foco, TODO, Arquivar e limpeza de busca) (RF-TDAH-01).
 func TestInboxTriageAndQuickCaptureEvent(t *testing.T) {
 	bus := newMockBus()
 	store := &mockTaskStore{}
@@ -846,7 +902,7 @@ func TestInboxTriageAndQuickCaptureEvent(t *testing.T) {
 	})
 	drainCmds(t, m, m.Init())
 
-	// Simulate Ctrl+Space Quick Capture persisting to TaskStore and emitting EvtQuickCaptureCreated.
+	// Simula Captura Rápida Ctrl+Space persistindo na TaskStore e publicando EvtQuickCaptureCreated.
 	t1, _ := store.CreateTask(contracts.Task{Title: "Ideia A", Context: contracts.CtxDEV, Status: contracts.TaskStatusInbox})
 	t2, _ := store.CreateTask(contracts.Task{Title: "Ideia B", Context: contracts.CtxDOC, Status: contracts.TaskStatusInbox})
 	t3, _ := store.CreateTask(contracts.Task{Title: "Ideia C", Context: contracts.CtxTDAH, Status: contracts.TaskStatusInbox})
@@ -856,7 +912,7 @@ func TestInboxTriageAndQuickCaptureEvent(t *testing.T) {
 		Payload: contracts.QuickCapturePayload{TaskID: t1.ID, Title: t1.Title, Context: t1.Context},
 	})
 
-	// Open Inbox Triage with 'i'
+	// Abre a triagem da Inbox com 'i'.
 	sendKey(t, m, keyRunes("i"))
 	if m.mode != modeInboxTriage {
 		t.Fatalf("expected modeInboxTriage, got %v", m.mode)
@@ -867,21 +923,21 @@ func TestInboxTriageAndQuickCaptureEvent(t *testing.T) {
 		t.Fatalf("expected Ideia A in Inbox Triage modal:\n%s", ui.StripANSI(view))
 	}
 
-	// 'f' promotes Ideia A to FOCUS
+	// 'f' promove Ideia A para FOCUS.
 	sendKey(t, m, keyRunes("f"))
 	got1, _ := store.GetTask(t1.ID)
 	if got1.Status != contracts.TaskStatusFocus {
 		t.Fatalf("expected Ideia A status FOCUS, got %q", got1.Status)
 	}
 
-	// 't' moves Ideia B to TODO
+	// 't' move Ideia B para TODO.
 	sendKey(t, m, keyRunes("t"))
 	got2, _ := store.GetTask(t2.ID)
 	if got2.Status != contracts.TaskStatusTodo {
 		t.Fatalf("expected Ideia B status TODO, got %q", got2.Status)
 	}
 
-	// 'x' archives Ideia C
+	// 'x' arquiva Ideia C e remove do SearchRegistry.
 	sendKey(t, m, keyRunes("x"))
 	got3, _ := store.GetTask(t3.ID)
 	if got3.Status != contracts.TaskStatusArchived {
@@ -891,13 +947,15 @@ func TestInboxTriageAndQuickCaptureEvent(t *testing.T) {
 		t.Fatalf("expected archived task deleted from SearchRegistry")
 	}
 
-	// 'Esc' closes Inbox Triage
+	// 'Esc' fecha a triagem da Inbox.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 	if m.mode != modeNormal {
 		t.Fatalf("expected modeNormal after Esc")
 	}
 }
 
+// TestGuidedClosingRitualThreeSteps percorre as 3 etapas do Ritual Guiado de
+// Encerramento ('r'): revisar concluídas, triar Inbox e escolher focos de amanhã (RF-TDAH-08).
 func TestGuidedClosingRitualThreeSteps(t *testing.T) {
 	store := &mockTaskStore{
 		routines: []contracts.RoutineItem{
@@ -914,7 +972,7 @@ func TestGuidedClosingRitualThreeSteps(t *testing.T) {
 	})
 	drainCmds(t, m, m.Init())
 
-	// Open Ritual with 'r' -> Step 1: Review done
+	// Abre o Ritual com 'r' -> Etapa 1: revisar concluídas.
 	sendKey(t, m, keyRunes("r"))
 	if m.mode != modeRitual || m.ritualStep != ritualStepReviewDone {
 		t.Fatalf("expected ritualStepReviewDone, got mode=%v step=%v", m.mode, m.ritualStep)
@@ -925,7 +983,7 @@ func TestGuidedClosingRitualThreeSteps(t *testing.T) {
 		t.Fatalf("expected step 1 content in ritual view:\n%s", ui.StripANSI(v1))
 	}
 
-	// Advance to Step 2: Triage inbox
+	// Avança para a Etapa 2: triagem da Inbox.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.ritualStep != ritualStepTriageInbox {
 		t.Fatalf("expected ritualStepTriageInbox, got %v", m.ritualStep)
@@ -935,14 +993,14 @@ func TestGuidedClosingRitualThreeSteps(t *testing.T) {
 	if !strings.Contains(ui.StripANSI(v2), "2. Triar Inbox pendente") || !strings.Contains(ui.StripANSI(v2), "Inbox pendente") {
 		t.Fatalf("expected step 2 content in ritual view:\n%s", ui.StripANSI(v2))
 	}
-	// Triage inbox item to TODO with 't'
+	// Move item da Inbox para TODO com 't'.
 	sendKey(t, m, keyRunes("t"))
 	gotInb, _ := store.GetTask(inb.ID)
 	if gotInb.Status != contracts.TaskStatusTodo {
 		t.Fatalf("expected inbox item moved to TODO in ritual step 2, got %q", gotInb.Status)
 	}
 
-	// Advance to Step 3: Choose tomorrow's 3 focuses
+	// Avança para a Etapa 3: escolher os 3 focos de amanhã.
 	sendKey(t, m, keyRunes("n"))
 	if m.ritualStep != ritualStepTomorrowFocus {
 		t.Fatalf("expected ritualStepTomorrowFocus, got %v", m.ritualStep)
@@ -953,7 +1011,7 @@ func TestGuidedClosingRitualThreeSteps(t *testing.T) {
 		t.Fatalf("expected step 3 header in ritual view:\n%s", ui.StripANSI(v3))
 	}
 
-	// Move down to "Foco de amanha" (since triaged inbox item is first in TODO) and toggle into tomorrow's focus with Space
+	// Desce até "Foco de amanha" (após o item triado) e marca como foco com Space.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeySpace})
 	gotTodo, _ := store.GetTask(todo.ID)
@@ -961,13 +1019,15 @@ func TestGuidedClosingRitualThreeSteps(t *testing.T) {
 		t.Fatalf("expected tomorrow focus selected in step 3, got %q", gotTodo.Status)
 	}
 
-	// Finish ritual with Enter
+	// Conclui o ritual com Enter.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.mode != modeNormal {
 		t.Fatalf("expected modeNormal after finishing ritual")
 	}
 }
 
+// TestTunnelModeViewAndActions testa RenderTunnelView, controle de timer por Space,
+// conclusão da tarefa em foco com 'x' e saída do Modo Túnel com F11 (RF-TDAH-05, RNF-02).
 func TestTunnelModeViewAndActions(t *testing.T) {
 	store := &mockTaskStore{}
 	f1, _ := store.CreateTask(contracts.Task{
@@ -1010,7 +1070,7 @@ func TestTunnelModeViewAndActions(t *testing.T) {
 		}
 	}
 
-	// Space toggles timer in tunnel mode
+	// Space alterna início e pausa do timer no Modo Túnel.
 	_, tickCmd := m.Update(tea.KeyMsg{Type: tea.KeySpace})
 	if !m.timerRunning || tickCmd == nil {
 		t.Fatalf("expected Space in Tunnel Mode to start timer")
@@ -1020,20 +1080,22 @@ func TestTunnelModeViewAndActions(t *testing.T) {
 		t.Fatalf("expected second Space in Tunnel Mode to pause timer")
 	}
 
-	// 'x' concludes active focus in tunnel mode
+	// 'x' conclui o foco ativo no Modo Túnel.
 	sendKey(t, m, keyRunes("x"))
 	gotF1, _ := store.GetTask(f1.ID)
 	if gotF1.Status != contracts.TaskStatusDone {
 		t.Fatalf("expected 'x' in Tunnel Mode to conclude task, got %q", gotF1.Status)
 	}
 
-	// F11 exits tunnel mode when handled directly
+	// F11 encerra o Modo Túnel quando tratado diretamente pelo módulo.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyF11})
 	if m.IsTunnelMode() {
 		t.Fatalf("expected F11 to exit tunnel mode")
 	}
 }
 
+// TestResponsiveViewsAndRNF02AcrossThemes garante conformidade RNF-02 e dimensões
+// exatas em diferentes larguras e modais tanto em TrueColor quanto em ANSI 16 (RNF-01, RNF-04).
 func TestResponsiveViewsAndRNF02AcrossThemes(t *testing.T) {
 	store := &mockTaskStore{
 		routines: []contracts.RoutineItem{
@@ -1075,7 +1137,7 @@ func TestResponsiveViewsAndRNF02AcrossThemes(t *testing.T) {
 			assertExactDimensions(t, v, sz.w, sz.h)
 		}
 
-		// Also verify modals at 80x24 and 100x30
+		// Verifica também os modais v, i e r em 80x24 e 100x30.
 		for _, key := range []string{"v", "i", "r"} {
 			sendKey(t, m, keyRunes(key))
 			for _, sz := range []struct{ w, h int }{{80, 24}, {100, 30}} {
@@ -1088,6 +1150,8 @@ func TestResponsiveViewsAndRNF02AcrossThemes(t *testing.T) {
 	}
 }
 
+// TestConcurrentBusAndRenderRace exercita publicações concorrentes no EventBus em
+// paralelo com renderizações e redimensionamentos sob detector -race (RF-CORE-04, RNF-04).
 func TestConcurrentBusAndRenderRace(t *testing.T) {
 	bus := newMockBus()
 	store := &mockTaskStore{}

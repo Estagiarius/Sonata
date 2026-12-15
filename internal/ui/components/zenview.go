@@ -9,10 +9,17 @@ import (
 	"tui-workspace/internal/ui"
 )
 
+// defaultReadingWidth é a largura editorial máxima padrão (78 colunas) adotada
+// no Modo Zen para leitura confortável de textos longos (Seção 4.1 da especificação).
 const defaultReadingWidth = 78
 
-// RenderZen renders content centered inside a reading column capped at maxReadingWidth
-// (default 78), with word-wrapping, vertical scrollOffset slicing, and exact width x height output.
+// RenderZen renderiza content centralizado em uma coluna de leitura limitada a
+// maxReadingWidth colunas (usando Theme.Meta.MaxReadingWidth ou defaultReadingWidth = 78
+// quando não informado, conforme Seção 4.1), com quebra automática de palavras
+// via ansi.Wrap, recorte vertical a partir de scrollOffset e preenchimento exato
+// de width x height células para suportar redimensionamento (RNF-04) e textos
+// extensos como evoluções clínicas (RF-PSI-04), planos de aula (RF-DOC-02) e
+// manuais técnicos (RF-DEV-03).
 func RenderZen(styles *ui.Styles, content string, width, height, maxReadingWidth int, scrollOffset int) string {
 	styles = ensureStyles(styles)
 	if width <= 0 || height <= 0 {

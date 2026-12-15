@@ -10,6 +10,10 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// View renderiza a aba Saúde & Psicologia estritamente nas dimensões width x height,
+// alternando entre Minha Saúde Pessoal, Estado A (cofre desmontado/trancado em
+// modo fail-closed) e Estado B (cofre clínico aberto), conforme RF-PSI-01 a RF-PSI-05,
+// RNF-02 e RNF-04.
 func (m *Module) View(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -34,6 +38,9 @@ func (m *Module) View(width, height int) string {
 	return fitExactHeight(out, width, height)
 }
 
+// renderLockedView desenha o Estado A (acesso restrito), exibindo instruções para
+// montar /mnt/cofre_clinico quando VaultDiskMissing ou o campo mascarado de
+// senha mestre quando VaultLocked, além de atalho isolado para Minha Saúde Pessoal (RF-PSI-01, RF-PSI-02).
 func (m *Module) renderLockedView(width, height int, status contracts.VaultStatus) string {
 	m.mu.Lock()
 	passMasked := m.passwordInput.Masked()
@@ -156,6 +163,10 @@ func (m *Module) renderLockedView(width, height int, status contracts.VaultStatu
 	)
 }
 
+// renderUnlockedView desenha o Estado B (cofre aberto) dividindo a tela entre a
+// lista de pacientes por código + resumo diário de saúde pessoal à esquerda e o
+// leitor/editor de evolução clínica em Modo Zen à direita, com suporte a modal
+// de cadastro de paciente e fallback para terminais estreitos (RF-PSI-04, RNF-04).
 func (m *Module) renderUnlockedView(width, height int) string {
 	m.mu.Lock()
 	patients := append([]contracts.Patient(nil), m.patients...)
@@ -271,6 +282,8 @@ func (m *Module) renderUnlockedView(width, height int) string {
 	return base
 }
 
+// renderPatientsCard renderiza o cartão esquerdo de pacientes identificados
+// exclusivamente por código/iniciais e status clínico (RF-PSI-04).
 func (m *Module) renderPatientsCard(patients []contracts.Patient, selectedIdx int, width, height int, focused bool) string {
 	innerW := maxInt(1, width-4)
 	innerH := maxInt(1, height-2)
@@ -334,6 +347,8 @@ func (m *Module) renderPatientsCard(patients []contracts.Patient, selectedIdx in
 	)
 }
 
+// renderTodayHealthCard exibe o resumo compacto de sono (sparkline 7d), energia
+// e medicação pessoal do usuário no canto inferior esquerdo do Estado B (RF-PSI-05).
 func (m *Module) renderTodayHealthCard(logs []contracts.HealthPersonalLog, today *contracts.HealthPersonalLog, width, height int) string {
 	innerW := maxInt(1, width-4)
 	hoursText, spark, energy, medTaken := m.renderSleepSparklineAndStats(logs, today)
@@ -369,6 +384,8 @@ func (m *Module) renderTodayHealthCard(logs []contracts.HealthPersonalLog, today
 	)
 }
 
+// renderEvolutionCard renderiza o painel direito em Modo Zen (máximo 78 colunas)
+// para leitura e edição Markdown das evoluções clínicas da sessão selecionada (RF-PSI-04).
 func (m *Module) renderEvolutionCard(
 	patients []contracts.Patient,
 	selectedPatIdx int,
@@ -501,6 +518,10 @@ func (m *Module) renderEvolutionCard(
 	)
 }
 
+// renderPersonalHealthView desenha o submódulo Minha Saúde Pessoal (RF-PSI-05),
+// exibindo à esquerda os sparklines de 7 dias e o estado isolado do cofre e à
+// direita o formulário de registro diário (sono, energia, humor, medicação e notas),
+// acessível mesmo com o cofre desmontado ou trancado.
 func (m *Module) renderPersonalHealthView(width, height int, vaultStatus contracts.VaultStatus, vaultOpen bool) string {
 	leftHistW := 30
 	if width >= 96 {
@@ -650,6 +671,7 @@ func (m *Module) renderPersonalHealthView(width, height int, vaultStatus contrac
 	)
 }
 
+// renderScale15 formata uma escala discreta de 1 a 5 destacando o valor atual entre colchetes.
 func renderScale15(val int) string {
 	val = clampInt(val, 1, 5)
 	parts := make([]string, 5)
@@ -663,6 +685,8 @@ func renderScale15(val int) string {
 	return strings.Join(parts, "")
 }
 
+// computeSplitWidths calcula as larguras responsivas dos painéis esquerdo e direito
+// no Estado B, retornando leftW=0 em terminais estreitos para fallback em coluna única (RNF-04).
 func computeSplitWidths(totalWidth int) (leftW, rightW int) {
 	if totalWidth < 44 {
 		return 0, totalWidth
@@ -684,6 +708,7 @@ func computeSplitWidths(totalWidth int) (leftW, rightW int) {
 	return leftW, rightW
 }
 
+// minInt retorna o menor inteiro entre a e b.
 func minInt(a, b int) int {
 	if a < b {
 		return a
@@ -691,6 +716,7 @@ func minInt(a, b int) int {
 	return b
 }
 
+// maxInt retorna o maior inteiro entre a e b.
 func maxInt(a, b int) int {
 	if a > b {
 		return a

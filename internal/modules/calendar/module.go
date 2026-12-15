@@ -16,48 +16,75 @@ import (
 	"tui-workspace/internal/ui"
 )
 
+// Garantias em tempo de compilação dos contratos implementados por Module.
 var (
 	_ contracts.WorkspaceModule     = (*Module)(nil)
 	_ contracts.SubTabsProvider     = (*Module)(nil)
 	_ contracts.InputCaptureChecker = (*Module)(nil)
 )
 
+// viewMode identifica o modo de visualização ativo da agenda (RF-CAL-01).
 type viewMode int
 
+// Modos de renderização alternáveis via teclas d, s/w e m (RF-CAL-01).
 const (
+	// modeDaily exibe a timeline diária com blocos horários e painel lateral de detalhes.
 	modeDaily viewMode = iota
+	// modeWeekly exibe a grade semanal em 7 colunas de segunda a domingo.
 	modeWeekly
+	// modeMonthly exibe a grade mensal compacta acompanhada dos eventos do dia selecionado.
 	modeMonthly
 )
 
+// modalState identifica qual modal interativo está sobreposto à agenda.
 type modalState int
 
+// Modais suportados pelo módulo Calendário (RNF-03).
 const (
+	// modalNone indica ausência de modal ativo.
 	modalNone modalState = iota
+	// modalNewEvent exibe o formulário de criação de evento com contexto e duração (RF-CAL-02).
 	modalNewEvent
+	// modalImportICS solicita o caminho do arquivo .ics para importação RFC 5545 (RF-CAL-05).
 	modalImportICS
 )
 
+// Índices dos campos navegáveis por Tab/Shift+Tab no formulário de novo evento.
 const (
+	// fieldTitle seleciona o campo de título do evento.
 	fieldTitle = iota
+	// fieldContext seleciona o seletor de contexto semântico (RF-CAL-02).
 	fieldContext
+	// fieldStart seleciona o horário inicial no formato HH:MM.
 	fieldStart
+	// fieldDuration seleciona a duração em minutos.
 	fieldDuration
+	// fieldCount representa o total de campos do formulário.
 	fieldCount
 )
 
-// Config configures the Calendar module dependencies and behavior thresholds.
+// Config agrupa as dependências, diretório de exportação e limiares do módulo Calendário (RF-CAL-01 a RF-CAL-05).
 type Config struct {
-	Styles            *ui.Styles
-	Bus               contracts.EventBus
-	Calendar          contracts.CalendarStore
-	Links             contracts.LinkGraph
-	ICSExportDir      string
-	DailyLimitHours   float64
+	// Styles define os estilos visuais e cores semânticas por contexto (RF-CAL-02).
+	Styles *ui.Styles
+	// Bus recebe eventos agendados por outros módulos e publica aulas concluídas (RF-CORE-04).
+	Bus contracts.EventBus
+	// Calendar persiste eventos e alterações de agenda (degrada para cache em memória se nil).
+	Calendar contracts.CalendarStore
+	// Links consulta vínculos cruzados entre eventos e outros domínios (RF-CORE-03).
+	Links contracts.LinkGraph
+	// ICSExportDir especifica o diretório padrão para exportar e importar arquivos .ics (RF-CAL-05).
+	ICSExportDir string
+	// DailyLimitHours define o limite diário de carga cognitiva em horas antes do alerta (padrão 8.0, RF-CAL-04).
+	DailyLimitHours float64
+	// TransitionMinutes define a duração padrão da margem de transição entre contextos (padrão 15, RF-CAL-03).
 	TransitionMinutes int
 }
 
-// Module implements the Calendar WorkspaceModule (Alt+2).
+// Module implementa o módulo Calendário (Alt+2) satisfazendo contracts.WorkspaceModule,
+// contracts.SubTabsProvider e contracts.InputCaptureChecker. Gerencia eventos por
+// tea.Cmd assíncronos (RNF-05), detecta transições e sobrecarga cognitiva (RF-CAL-03,
+// RF-CAL-04) e comunica-se com outros módulos apenas via EventBus e LinkGraph.
 type Module struct {
 	styles            *ui.Styles
 	bus               contracts.EventBus
@@ -96,6 +123,7 @@ type Module struct {
 	reloadPending atomic.Bool
 }
 
+// newEventForm mantém o estado dos campos e erro de validação do modal de novo evento.
 type newEventForm struct {
 	field    int
 	title    textInput
@@ -105,33 +133,39 @@ type newEventForm struct {
 	errText  string
 }
 
+// eventsLoadedMsg entrega a lista mensal de eventos carregada assincronamente por loadEventsCmd (RNF-05).
 type eventsLoadedMsg struct {
 	events []contracts.CalendarEvent
 	err    error
 }
 
+// eventCreatedMsg confirma a criação de um evento (persistido ou em memória) e informa se é transição (RF-CAL-03).
 type eventCreatedMsg struct {
 	event        contracts.CalendarEvent
 	isTransition bool
 	persisted    bool
 }
 
+// eventDeletedMsg confirma a remoção de um evento na store ou apenas em memória.
 type eventDeletedMsg struct {
 	id        int64
 	persisted bool
 }
 
+// linksLoadedMsg entrega os vínculos cruzados consultados no LinkGraph para um evento (RF-CORE-03).
 type linksLoadedMsg struct {
 	eventID int64
 	items   []contracts.SearchItem
 	err     error
 }
 
+// icsExportedMsg confirma a gravação assíncrona do arquivo .ics no diretório configurado (RF-CAL-05).
 type icsExportedMsg struct {
 	path  string
 	count int
 }
 
+// icsImportedMsg reporta a importação assíncrona de arquivo .ics com contagem de novos e atualizados (RF-CAL-05).
 type icsImportedMsg struct {
 	path     string
 	events   []contracts.CalendarEvent
@@ -139,16 +173,19 @@ type icsImportedMsg struct {
 	updated  int
 }
 
+// lessonCompletedMsg confirma que um evento [DOC] teve conclusão publicada em EvtLessonCompleted (RF-CORE-04).
 type lessonCompletedMsg struct {
 	eventID int64
 	title   string
 }
 
+// calendarErrMsg encapsula falhas ocorridas em operações assíncronas de calendário ou .ics (RNF-06).
 type calendarErrMsg struct {
 	err error
 }
 
-// New constructs a new Calendar module instance from cfg.
+// New constrói um Module de Calendário aplicando padrões seguros (teto de 8h, margem de 15m)
+// e assinando contracts.EvtTaskScheduled para recarregar bloqueios vindos de outros módulos (RF-CORE-04).
 func New(cfg Config) *Module {
 	styles := cfg.Styles
 	if styles == nil {
@@ -193,22 +230,22 @@ func New(cfg Config) *Module {
 	return m
 }
 
-// ID returns contracts.ModCalendar.
+// ID retorna o identificador único do módulo Calendário (contracts.ModCalendar).
 func (m *Module) ID() contracts.ModuleID {
 	return contracts.ModCalendar
 }
 
-// Title returns the module header title.
+// Title retorna o título do módulo exibido no cabeçalho global em ASCII (RNF-02).
 func (m *Module) Title() string {
 	return "CALENDARIO"
 }
 
-// ContextColorToken returns the semantic context token for the module.
+// ContextColorToken retorna o token de cor semântica do módulo ("ctx_doc").
 func (m *Module) ContextColorToken() string {
 	return "ctx_doc"
 }
 
-// SubTabsHeader returns the RNF-02 compliant mode indicator for the top header bar.
+// SubTabsHeader retorna o indicador das visões Diário/Semanal/Mensal compatível com RNF-02 (RF-CAL-01).
 func (m *Module) SubTabsHeader() string {
 	switch m.mode {
 	case modeWeekly:
@@ -220,28 +257,28 @@ func (m *Module) SubTabsHeader() string {
 	}
 }
 
-// IsCapturingText reports whether a modal text input is currently active.
+// IsCapturingText informa ao roteador global se há modal digitando texto para não interceptar atalhos simples (RNF-03).
 func (m *Module) IsCapturingText() bool {
 	return m.modal != modalNone
 }
 
-// Init implements contracts.WorkspaceModule.
+// Init inicia o módulo carregando assincronamente os eventos do período via tea.Cmd (RNF-05).
 func (m *Module) Init() tea.Cmd {
 	return m.loadEventsCmd()
 }
 
-// OnFocus implements contracts.WorkspaceModule.
+// OnFocus limpa pendências de recarga e dispara atualização assíncrona ao entrar na aba (RF-CORE-01, RNF-05).
 func (m *Module) OnFocus() tea.Cmd {
 	m.reloadPending.Store(false)
 	return m.loadEventsCmd()
 }
 
-// OnBlur implements contracts.WorkspaceModule.
+// OnBlur preserva data selecionada, modo e cursores ao alternar de aba (RF-CORE-01).
 func (m *Module) OnBlur() tea.Cmd {
 	return nil
 }
 
-// ContextualHints returns 4-5 primary shortcuts for the dynamic footer.
+// ContextualHints retorna de 4 a 5 atalhos principais para o rodapé dinâmico conforme o modal ativo (RNF-02, RNF-03).
 func (m *Module) ContextualHints() []contracts.KeyHint {
 	switch m.modal {
 	case modalNewEvent:
@@ -267,7 +304,8 @@ func (m *Module) ContextualHints() []contracts.KeyHint {
 	}
 }
 
-// Update implements contracts.WorkspaceModule.
+// Update processa eventos TEA (SIGWINCH, DomainEvent, respostas assíncronas de store/ICS/links e teclas),
+// disparando novos tea.Cmd quando necessário sem bloquear a UI (RNF-04, RNF-05).
 func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	var cmds []tea.Cmd
 
@@ -391,7 +429,7 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-// View implements contracts.WorkspaceModule.
+// View implementa contracts.WorkspaceModule renderizando o modo selecionado e sobrepondo modais ativos (RF-CAL-01, RNF-02, RNF-04).
 func (m *Module) View(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -407,6 +445,7 @@ func (m *Module) View(width, height int) string {
 	}
 }
 
+// handleKey direciona atalhos de teclado 100% sem mouse para modais, modos de exibição e ações (RNF-03).
 func (m *Module) handleKey(msg tea.KeyMsg) tea.Cmd {
 	switch m.modal {
 	case modalNewEvent:
@@ -470,6 +509,8 @@ func (m *Module) handleKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// moveVertical move o cursor vertical na timeline diária, nos eventos do dia (semanal) ou entre semanas (mensal),
+// carregando vínculos cruzados sob demanda via LinkGraph (RF-CORE-03, RNF-03, RNF-05).
 func (m *Module) moveVertical(delta int) tea.Cmd {
 	switch m.mode {
 	case modeDaily:
@@ -514,6 +555,7 @@ func (m *Module) moveVertical(delta int) tea.Cmd {
 	return nil
 }
 
+// moveDay avança ou recua selectedDate em deltaDays e recarrega do banco ao mudar de mês/ano (RF-CAL-01, RNF-05).
 func (m *Module) moveDay(deltaDays int) tea.Cmd {
 	prevMonth := m.selectedDate.Month()
 	prevYear := m.selectedDate.Year()
@@ -539,6 +581,7 @@ func (m *Module) moveDay(deltaDays int) tea.Cmd {
 	return nil
 }
 
+// openNewEventModal inicializa o formulário de criação pré-preenchendo o horário a partir do slot ou fim do evento selecionado.
 func (m *Module) openNewEventModal() {
 	m.modal = modalNewEvent
 	m.form = newEventForm{
@@ -561,6 +604,7 @@ func (m *Module) openNewEventModal() {
 	}
 }
 
+// handleNewEventModalKey gerencia navegação de campos, seleção de contexto e submissão do modal de novo evento (RNF-03).
 func (m *Module) handleNewEventModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -598,6 +642,7 @@ func (m *Module) handleNewEventModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// submitNewEventForm valida título, horário HH:MM e duração positiva, fechando o modal e disparando createEventCmd (RNF-05).
 func (m *Module) submitNewEventForm() tea.Cmd {
 	title := strings.TrimSpace(m.form.title.Value())
 	if title == "" {
@@ -638,6 +683,7 @@ func (m *Module) submitNewEventForm() tea.Cmd {
 	return m.createEventCmd(ev, false)
 }
 
+// openImportICSModal abre o modal de importação .ics sugerindo o último arquivo exportado ou o nome mensal padrão (RF-CAL-05).
 func (m *Module) openImportICSModal() {
 	m.modal = modalImportICS
 	m.importErr = ""
@@ -648,6 +694,7 @@ func (m *Module) openImportICSModal() {
 	m.importInput = newTextInput(defaultPath)
 }
 
+// handleImportModalKey captura o caminho do arquivo .ics e dispara importICSCmd ao pressionar Enter (RF-CAL-05, RNF-05).
 func (m *Module) handleImportModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -669,6 +716,8 @@ func (m *Module) handleImportModalKey(msg tea.KeyMsg) tea.Cmd {
 	}
 }
 
+// insertTransitionBuffer cria uma margem de descompressão (padrão 15m, IsTransitionBuffer=true)
+// logo após o evento selecionado, evitando duplicar margens adjacentes (RF-CAL-03).
 func (m *Module) insertTransitionBuffer() tea.Cmd {
 	sel := m.selectedEvent()
 	if sel == nil {
@@ -702,6 +751,8 @@ func (m *Module) insertTransitionBuffer() tea.Cmd {
 	return m.createEventCmd(trans, true)
 }
 
+// completeSelectedDOCLesson publica contracts.EvtLessonCompleted para aulas [DOC] via tea.Cmd,
+// consultando o LinkGraph para resolver PlanID quando disponível (RF-CORE-03, RF-CORE-04, RNF-05).
 func (m *Module) completeSelectedDOCLesson() tea.Cmd {
 	sel := m.selectedEvent()
 	if sel == nil {
@@ -753,6 +804,7 @@ func (m *Module) completeSelectedDOCLesson() tea.Cmd {
 	}
 }
 
+// deleteSelectedEvent remove assincronamente o evento selecionado na CalendarStore (ou em memória quando nil) (RNF-05, RNF-06).
 func (m *Module) deleteSelectedEvent() tea.Cmd {
 	sel := m.selectedEvent()
 	if sel == nil {
@@ -771,6 +823,8 @@ func (m *Module) deleteSelectedEvent() tea.Cmd {
 	}
 }
 
+// loadEventsCmd consulta assincronamente via tea.Cmd os eventos do mês atual com margem de 7 dias
+// para cobrir as bordas das grades semanal e mensal (RF-CAL-01, RNF-05).
 func (m *Module) loadEventsCmd() tea.Cmd {
 	store := m.calendar
 	d := normalizeDate(m.selectedDate)
@@ -790,6 +844,8 @@ func (m *Module) loadEventsCmd() tea.Cmd {
 	}
 }
 
+// createEventCmd persiste assincronamente um novo evento (ou margem de transição) via tea.Cmd,
+// degradando para ID sequencial em memória se m.calendar for nulo (RF-CAL-03, RNF-05, RNF-06).
 func (m *Module) createEventCmd(ev contracts.CalendarEvent, isTransition bool) tea.Cmd {
 	store := m.calendar
 	if store == nil {
@@ -817,6 +873,7 @@ func (m *Module) createEventCmd(ev contracts.CalendarEvent, isTransition bool) t
 	}
 }
 
+// loadLinksCmd busca assincronamente os vínculos cruzados de eventID no LinkGraph (RF-CORE-03, RNF-05).
 func loadLinksCmd(graph contracts.LinkGraph, eventID int64) tea.Cmd {
 	return func() tea.Msg {
 		if graph == nil {
@@ -831,6 +888,7 @@ func loadLinksCmd(graph contracts.LinkGraph, eventID int64) tea.Cmd {
 	}
 }
 
+// syncSelectionAfterLoad reposiciona dailyCursor após recarga de eventos e dispara loadLinksCmd para o item focado (RF-CORE-03).
 func (m *Module) syncSelectionAfterLoad(cmds *[]tea.Cmd) {
 	rows := buildDailyRows(m.selectedDate, m.events, m.transitionMinutes)
 	if len(rows) == 0 {
@@ -873,6 +931,7 @@ func (m *Module) syncSelectionAfterLoad(cmds *[]tea.Cmd) {
 	}
 }
 
+// selectedEvent retorna uma cópia do evento atualmente sob o cursor no modo ativo, ou nil se for lacuna livre.
 func (m *Module) selectedEvent() *contracts.CalendarEvent {
 	if m.mode == modeDaily {
 		rows := buildDailyRows(m.selectedDate, m.events, m.transitionMinutes)
@@ -893,6 +952,7 @@ func (m *Module) selectedEvent() *contracts.CalendarEvent {
 	return &ev
 }
 
+// clampDailyCursor restringe dailyCursor aos limites válidos de rows.
 func (m *Module) clampDailyCursor(rows []timelineRow) int {
 	if len(rows) == 0 {
 		return 0
@@ -907,6 +967,7 @@ func (m *Module) clampDailyCursor(rows []timelineRow) int {
 	return c
 }
 
+// clampDayEventCursor restringe dayEventCursor aos limites da lista de eventos do dia.
 func (m *Module) clampDayEventCursor(evs []contracts.CalendarEvent) int {
 	if len(evs) == 0 {
 		return 0
@@ -921,6 +982,7 @@ func (m *Module) clampDayEventCursor(evs []contracts.CalendarEvent) int {
 	return c
 }
 
+// parseHHMM valida e extrai hora (0..23) e minuto (0..59) do formato "HH:MM".
 func parseHHMM(raw string) (int, int, error) {
 	s := strings.TrimSpace(raw)
 	parts := strings.Split(s, ":")
@@ -935,6 +997,7 @@ func parseHHMM(raw string) (int, int, error) {
 	return hh, mm, nil
 }
 
+// parseTrailingInt64 extrai o sufixo numérico de identificadores compostos como "lesson:12".
 func parseTrailingInt64(raw string) (int64, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -950,26 +1013,30 @@ func parseTrailingInt64(raw string) (int64, bool) {
 	return v, true
 }
 
-// textInput is an RNF-02 compliant single-line input buffer.
+// textInput implementa um buffer de entrada de texto de linha única compatível com RNF-02 e edição por teclado (RNF-03).
 type textInput struct {
 	runes []rune
 	pos   int
 }
 
+// newTextInput cria um textInput inicializado com initial e cursor posicionado ao final.
 func newTextInput(initial string) textInput {
 	r := []rune(initial)
 	return textInput{runes: r, pos: len(r)}
 }
 
+// Value retorna o texto atual armazenado no buffer.
 func (ti *textInput) Value() string {
 	return string(ti.runes)
 }
 
+// SetValue substitui o conteúdo do buffer e move o cursor para o fim.
 func (ti *textInput) SetValue(s string) {
 	ti.runes = []rune(s)
 	ti.pos = len(ti.runes)
 }
 
+// Update processa teclas de edição e atalhos estilo Readline (setas, Home/End, Backspace, Delete, Ctrl+U, Ctrl+W) (RNF-03).
 func (ti *textInput) Update(msg tea.KeyMsg) {
 	switch msg.Type {
 	case tea.KeyLeft, tea.KeyCtrlB:
@@ -1019,6 +1086,7 @@ func (ti *textInput) Update(msg tea.KeyMsg) {
 	}
 }
 
+// insert insere runas filtrando caracteres de controle na posição atual do cursor.
 func (ti *textInput) insert(in []rune) {
 	var clean []rune
 	for _, r := range in {
@@ -1042,6 +1110,7 @@ func (ti *textInput) insert(in []rune) {
 	ti.pos += len(clean)
 }
 
+// ViewText renderiza o conteúdo sanitizado do campo com cursor ASCII '|' ou placeholder quando vazio (RNF-02).
 func (ti *textInput) ViewText(placeholder string, focused bool) string {
 	val := sanitizeRNF02(string(ti.runes))
 	if val == "" {

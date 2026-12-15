@@ -18,36 +18,57 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
-// Config holds dependencies required by the Programacao module (Alt+6).
+// Config reúne as dependências e raízes de repositórios injetadas no módulo
+// de Programação (Alt+6) para operar Kanban, snapshots, manuais, snippets e
+// inspeção Git sem acoplamento direto a outros módulos (RF-DEV-01 a RF-DEV-05).
 type Config struct {
-	Styles    *ui.Styles
-	Bus       contracts.EventBus
-	Coding    contracts.CodingStore
-	Search    contracts.SearchRegistry
-	Links     contracts.LinkGraph
+	// Styles define os tokens visuais e estilos Lipgloss adaptados a TrueColor ou ANSI 16 (RNF-01).
+	Styles *ui.Styles
+	// Bus recebe eventos de captura rápida (EvtQuickCaptureCreated) e navegação (RF-CORE-04).
+	Bus contracts.EventBus
+	// Coding persiste os cards Kanban e os snippets do cofre técnico no SQLite (RF-DEV-01, RF-DEV-04).
+	Coding contracts.CodingStore
+	// Search indexa cards e snippets na busca global Ctrl+K (RF-CORE-02).
+	Search contracts.SearchRegistry
+	// Links consulta vínculos cruzados entre cards técnicos e outras entidades (RF-CORE-03).
+	Links contracts.LinkGraph
+	// RepoRoots lista os diretórios raiz escaneados pelo painel de repositórios Git (RF-DEV-05).
 	RepoRoots []string
 }
 
+// subTabKind identifica a sub-aba ativa dentro do módulo de Programação.
 type subTabKind int
 
+// Sub-abas navegáveis por teclas 1, 2 e 3 quando não há captura de texto (RNF-03).
 const (
+	// subTabBoard exibe o quadro Kanban, o Context Snapshot e a busca rápida de manuais (RF-DEV-01 a RF-DEV-03).
 	subTabBoard subTabKind = iota
+	// subTabManuals exibe os manuais offline (cheat sheets, tldr/man) e o cofre de snippets (RF-DEV-03, RF-DEV-04).
 	subTabManuals
+	// subTabRepos exibe o scanner de repositórios Git locais com status detalhado (RF-DEV-05).
 	subTabRepos
 )
 
+// modalKind identifica qual modal interativo está sobreposto ao módulo.
 type modalKind int
 
+// Modais suportados pelo módulo de Programação para edição sem mouse (RNF-03).
 const (
+	// modalNone indica ausência de modal aberto.
 	modalNone modalKind = iota
+	// modalNewCard exibe o formulário de criação de cartão Kanban (RF-DEV-01).
 	modalNewCard
+	// modalSnapshot exibe o formulário de captura do Context Snapshot para retomada rápida (RF-DEV-02).
 	modalSnapshot
+	// modalConfirmDelete solicita confirmação antes de remover o cartão Kanban selecionado (RF-DEV-01).
 	modalConfirmDelete
+	// modalNewSnippet exibe o formulário de criação de novo snippet no cofre técnico (RF-DEV-04).
 	modalNewSnippet
 )
 
-// Module implements contracts.WorkspaceModule, contracts.SubTabsProvider,
-// and contracts.InputCaptureChecker for the coding/development domain.
+// Module implementa contracts.WorkspaceModule, contracts.SubTabsProvider e
+// contracts.InputCaptureChecker para o domínio de Programação (Alt+6),
+// preservando estado entre trocas de aba (RF-CORE-01) e executando I/O via tea.Cmd (RNF-05).
 type Module struct {
 	styles       *ui.Styles
 	bus          contracts.EventBus
@@ -66,7 +87,7 @@ type Module struct {
 	statusErr   bool
 	tempSeq     int64
 
-	// Sub-tab 1: Kanban + Context Snapshot + Quick Lookup
+	// Estado da sub-aba 1: Kanban, Context Snapshot e consulta rápida (RF-DEV-01 a RF-DEV-03).
 	cards              []contracts.DevCard
 	activeCol          int
 	colRow             [4]int
@@ -77,7 +98,7 @@ type Module struct {
 	quickLookupLoading bool
 	quickLookupResult  manualLookupMsg
 
-	// New Card modal
+	// Estado do modal de criação de card Kanban (RF-DEV-01).
 	newCardField     int
 	newCardTargetCol string
 	newCardTitle     textInput
@@ -85,7 +106,7 @@ type Module struct {
 	newCardBranch    textInput
 	newCardPriority  textInput
 
-	// Context Snapshot modal
+	// Estado do modal de Context Snapshot para retomada rápida (RF-DEV-02).
 	snapCardID       int64
 	snapField        int
 	snapBranchEdited bool
@@ -95,7 +116,7 @@ type Module struct {
 	snapLine         textInput
 	snapNextStep     textInput
 
-	// Sub-tab 2: Manuals / TLDR & Snippets
+	// Estado da sub-aba 2: Manuais/TLDR e Cofre de Snippets em ZenView (RF-DEV-03, RF-DEV-04).
 	manualTabMode       manualsTabMode
 	manualFilterActive  bool
 	manualFilterInput   textInput
@@ -107,7 +128,7 @@ type Module struct {
 	zenScroll           int
 	zenFullWidth        bool
 
-	// New Snippet modal
+	// Estado do modal de criação de snippet técnico (RF-DEV-04).
 	snippetField int
 	snipTitle    textInput
 	snipLang     textInput
@@ -115,18 +136,20 @@ type Module struct {
 	snipSummary  textInput
 	snipCode     string
 
-	// Sub-tab 3: Repos
+	// Estado da sub-aba 3: scanner de repositórios Git locais (RF-DEV-05).
 	repos        []RepoStatus
 	repoIdx      int
 	reposLoading bool
 
-	// EventBus bridge (protected by busMu)
+	// Ponte assíncrona do EventBus protegida por busMu (RF-CORE-04).
 	busMu           sync.Mutex
 	pendingCaptures []contracts.QuickCapturePayload
 	pendingNavs     []contracts.NavigateModulePayload
 }
 
-// New constructs a new Programacao module from cfg.
+// New constrói um módulo de Programação a partir de cfg, configurando estilos
+// padrão, raízes de repositórios ('.' por padrão) e assinaturas no EventBus
+// para capturas rápidas [DEV] e navegação direcionada (RF-CORE-04, RF-DEV-01).
 func New(cfg Config) *Module {
 	styles := cfg.Styles
 	if styles == nil {
@@ -182,32 +205,34 @@ func New(cfg Config) *Module {
 	return m
 }
 
-// ID returns contracts.ModCoding.
+// ID retorna contracts.ModCoding, identificando o módulo no núcleo (RF-CORE-01).
 func (m *Module) ID() contracts.ModuleID {
 	return contracts.ModCoding
 }
 
-// Title returns the RNF-02 compliant module header title.
+// Title retorna o título ASCII do módulo exibido no cabeçalho em conformidade com RNF-02.
 func (m *Module) Title() string {
 	return "PROGRAMACAO"
 }
 
-// ContextColorToken returns the semantic color token for coding.
+// ContextColorToken retorna o token semântico "ctx_dev" definido no tema (Seção 4.2.B).
 func (m *Module) ContextColorToken() string {
 	return "ctx_dev"
 }
 
-// SubTabsHeader implements contracts.SubTabsProvider.
+// SubTabsHeader implementa contracts.SubTabsProvider exibindo as sub-abas do módulo.
 func (m *Module) SubTabsHeader() string {
 	return "[1]Board  [2]Manuais/TLDR  [3]Repos"
 }
 
-// IsCapturingText implements contracts.InputCaptureChecker.
+// IsCapturingText implementa contracts.InputCaptureChecker para impedir que atalhos
+// globais capturem texto enquanto um modal ou filtro inline estiver focado (RNF-03).
 func (m *Module) IsCapturingText() bool {
 	return m.modal != modalNone || m.quickSearchActive || m.manualFilterActive
 }
 
-// Init starts asynchronous loading of cards, snippets, and local git repositories.
+// Init inicia o carregamento assíncrono de cards Kanban, snippets e repositórios
+// Git locais via tea.Batch (RNF-05).
 func (m *Module) Init() tea.Cmd {
 	m.reposLoading = true
 	return tea.Batch(
@@ -217,7 +242,8 @@ func (m *Module) Init() tea.Cmd {
 	)
 }
 
-// OnFocus refreshes cards, snippets, and git repository statuses asynchronously.
+// OnFocus drena eventos pendentes do EventBus e revalida cards, snippets e
+// repositórios ao retornar à aba preservando seleções anteriores (RF-CORE-01, RNF-05).
 func (m *Module) OnFocus() tea.Cmd {
 	cmds := []tea.Cmd{
 		m.drainBusEvents(),
@@ -232,12 +258,13 @@ func (m *Module) OnFocus() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// OnBlur implements contracts.WorkspaceModule.
+// OnBlur implementa contracts.WorkspaceModule preservando o estado atual em memória (RF-CORE-01).
 func (m *Module) OnBlur() tea.Cmd {
 	return nil
 }
 
-// ContextualHints returns 4-5 primary shortcuts for the active state.
+// ContextualHints retorna de 4 a 5 atalhos principais para o rodapé dinâmico
+// conforme a sub-aba, modal ou campo de busca ativo (RNF-03, Seção 4.3).
 func (m *Module) ContextualHints() []contracts.KeyHint {
 	if m.modal != modalNone {
 		return []contracts.KeyHint{
@@ -303,7 +330,8 @@ func (m *Module) ContextualHints() []contracts.KeyHint {
 	}
 }
 
-// Update implements contracts.WorkspaceModule.
+// Update implementa contracts.WorkspaceModule processando redimensionamentos
+// (SIGWINCH), retornos assíncronos de banco/subprocessos e eventos de teclado (RNF-04, RNF-05).
 func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	var cmds []tea.Cmd
 	if busCmd := m.drainBusEvents(); busCmd != nil {
@@ -361,7 +389,7 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 			m.setStatus("[!] Erro ao carregar snippets: "+sanitizeRNF02(msg.err.Error()), true)
 		} else if m.coding != nil {
 			currFilter := strings.TrimSpace(m.manualFilterInput.Value())
-			// Ignore stale filter responses when user kept typing.
+			// Ignora respostas antigas de filtro caso o usuário tenha continuado digitando.
 			if strings.TrimSpace(msg.query) == currFilter || strings.TrimSpace(msg.query) == "" && currFilter == "" {
 				m.snippets = make([]contracts.CodeSnippet, len(msg.snippets))
 				copy(m.snippets, msg.snippets)
@@ -468,6 +496,8 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
+// handleKeyMsg direciona teclas para o modal ativo, troca de sub-abas (1..3)
+// quando não há captura de texto ou controlador específico da sub-aba (RNF-03).
 func (m *Module) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 	switch m.modal {
 	case modalNewCard:
@@ -508,6 +538,8 @@ func (m *Module) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 	}
 }
 
+// drainBusEvents consome de forma thread-safe capturas rápidas [DEV] (convertendo-as
+// em cards no Backlog) e pedidos de navegação vindos da Paleta ou Dashboard (RF-CORE-04).
 func (m *Module) drainBusEvents() tea.Cmd {
 	m.busMu.Lock()
 	captures := append([]contracts.QuickCapturePayload(nil), m.pendingCaptures...)
@@ -566,7 +598,8 @@ func (m *Module) drainBusEvents() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// View renders the active sub-tab and any active modal strictly within width x height and RNF-02.
+// View renderiza a sub-aba ativa e eventual modal sobreposto respeitando
+// exatamente width x height células e as restrições de RNF-02 e RNF-04.
 func (m *Module) View(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -590,16 +623,19 @@ func (m *Module) View(width, height int) string {
 	return base
 }
 
+// setStatus registra a mensagem de rodapé sanitizada conforme RNF-02 e marca se é alerta.
 func (m *Module) setStatus(msg string, isErr bool) {
 	m.statusMsg = sanitizeRNF02(msg)
 	m.statusErr = isErr
 }
 
+// clearStatus limpa a mensagem de status local exibida na parte inferior do módulo.
 func (m *Module) clearStatus() {
 	m.statusMsg = ""
 	m.statusErr = false
 }
 
+// renderStatusLine formata a linha de status truncada e preenchida exatamente até width.
 func (m *Module) renderStatusLine(width int) string {
 	txt := components.Truncate(sanitizeRNF02(m.statusMsg), width)
 	txt = padRightCells(txt, width)
@@ -609,6 +645,7 @@ func (m *Module) renderStatusLine(width int) string {
 	return m.styles.StateOK.Render(txt)
 }
 
+// blurAllModalInputs remove o foco de todos os buffers de entrada dos modais do módulo.
 func (m *Module) blurAllModalInputs() {
 	m.newCardTitle.Blur()
 	m.newCardRepo.Blur()
@@ -625,25 +662,36 @@ func (m *Module) blurAllModalInputs() {
 	m.snipSummary.Blur()
 }
 
-// textInput is an RNF-02-safe single-line input buffer.
+// textInput implementa um buffer de entrada textual de linha única compatível
+// estritamente com RNF-02 (transliterando acentos e descartando símbolos inválidos).
 type textInput struct {
 	runes   []rune
 	pos     int
 	focused bool
 }
 
+// Focus ativa o foco de digitação no campo de texto.
 func (ti *textInput) Focus() { ti.focused = true }
-func (ti *textInput) Blur()  { ti.focused = false }
+
+// Blur desativa o foco de digitação no campo de texto.
+func (ti *textInput) Blur() { ti.focused = false }
+
+// Reset esvazia o buffer textual e reposiciona o cursor no início.
 func (ti *textInput) Reset() {
 	ti.runes = nil
 	ti.pos = 0
 }
+
+// Value retorna o conteúdo textual atual do buffer.
 func (ti *textInput) Value() string { return string(ti.runes) }
+
+// SetValue substitui o conteúdo do buffer sanitizando s para RNF-02 e move o cursor ao final.
 func (ti *textInput) SetValue(s string) {
 	ti.runes = []rune(sanitizeRNF02(s))
 	ti.pos = len(ti.runes)
 }
 
+// Update processa eventos de teclado (setas, Home/End, Backspace, Delete, Ctrl+U/Ctrl+W e runas).
 func (ti *textInput) Update(msg tea.KeyMsg) {
 	if !ti.focused {
 		return
@@ -696,6 +744,7 @@ func (ti *textInput) Update(msg tea.KeyMsg) {
 	}
 }
 
+// insertRunes filtra e translitera runas recebidas antes de inseri-las na posição atual.
 func (ti *textInput) insertRunes(in []rune) {
 	cleaned := make([]rune, 0, len(in))
 	for _, r := range in {
@@ -720,6 +769,7 @@ func (ti *textInput) insertRunes(in []rune) {
 	ti.pos += len(cleaned)
 }
 
+// View renderiza o campo de texto dentro de maxWidth com janela deslizante de cursor e placeholder.
 func (ti *textInput) View(styles *ui.Styles, maxWidth int, placeholder string) string {
 	avail := maxWidth
 	if avail < 4 {
@@ -761,6 +811,8 @@ func (ti *textInput) View(styles *ui.Styles, maxWidth int, placeholder string) s
 	return b.String()
 }
 
+// fitExactBox garante que a saída final ocupe exatamente width x height células
+// sem estourar o viewport nem deixar linhas faltantes após SIGWINCH (RNF-04).
 func fitExactBox(s string, width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -779,6 +831,7 @@ func fitExactBox(s string, width, height int) string {
 	return strings.Join(lines, "\n")
 }
 
+// padRightCells trunca ou preenche s com espaços à direita até atingir targetWidth células visuais.
 func padRightCells(s string, targetWidth int) string {
 	if targetWidth <= 0 {
 		return ""
@@ -794,6 +847,9 @@ func padRightCells(s string, targetWidth int) string {
 	return s
 }
 
+// sanitizeRNF02 mantém apenas ASCII imprimível, Box-Drawing (U+2500..U+257F) e
+// Block Elements (U+2580..U+259F), transliterando acentos comuns e evitando
+// emojis/Nerd Fonts quebrados em TTYs puros (RNF-01, RNF-02).
 func sanitizeRNF02(s string) string {
 	if s == "" {
 		return ""
@@ -819,6 +875,7 @@ func sanitizeRNF02(s string) string {
 	return b.String()
 }
 
+// asciiTranslit mapeia acentos pt-BR e pontuações tipográficas comuns para equivalentes ASCII (RNF-02).
 var asciiTranslit = map[rune]string{
 	'á': "a", 'à': "a", 'â': "a", 'ã': "a", 'ä': "a",
 	'Á': "A", 'À': "A", 'Â': "A", 'Ã': "A", 'Ä': "A",
@@ -837,6 +894,7 @@ var asciiTranslit = map[rune]string{
 	'•': "*", '…': "...", '▸': ">", '▶': ">", '✓': "v",
 }
 
+// clampInt restringe v ao intervalo fechado [minVal, maxVal].
 func clampInt(v, minVal, maxVal int) int {
 	if v < minVal {
 		return minVal
@@ -847,6 +905,7 @@ func clampInt(v, minVal, maxVal int) int {
 	return v
 }
 
+// maxInt retorna o maior entre a e b.
 func maxInt(a, b int) int {
 	if a > b {
 		return a

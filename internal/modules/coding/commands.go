@@ -21,46 +21,54 @@ import (
 	"tui-workspace/internal/ui"
 )
 
+// cardsLoadedMsg entrega a lista de cards Kanban carregada assincronamente da CodingStore (RF-DEV-01, RNF-05).
 type cardsLoadedMsg struct {
 	cards []contracts.DevCard
 	err   error
 }
 
+// cardSavedMsg confirma a persistência de um card Kanban e permite reconciliar o ID temporário local (RF-DEV-01).
 type cardSavedMsg struct {
 	tempID int64
 	card   contracts.DevCard
 	err    error
 }
 
+// cardDeletedMsg reporta o resultado da remoção assíncrona de um card Kanban (RF-DEV-01).
 type cardDeletedMsg struct {
 	id  int64
 	err error
 }
 
+// snippetsLoadedMsg entrega os snippets retornados por ListSnippets para o termo consultado (RF-DEV-04, RNF-05).
 type snippetsLoadedMsg struct {
 	query    string
 	snippets []contracts.CodeSnippet
 	err      error
 }
 
+// snippetSavedMsg confirma a criação/atualização de um snippet no cofre técnico e reconcilia tempID (RF-DEV-04).
 type snippetSavedMsg struct {
 	tempID  int64
 	snippet contracts.CodeSnippet
 	err     error
 }
 
+// cardLinksLoadedMsg entrega os vínculos cruzados consultados no LinkGraph para um card (RF-CORE-03).
 type cardLinksLoadedMsg struct {
 	cardID int64
 	links  []contracts.SearchItem
 	err    error
 }
 
+// branchDetectedMsg transporta o branch Git detectado automaticamente ao abrir o Context Snapshot (RF-DEV-02).
 type branchDetectedMsg struct {
 	dir    string
 	branch string
 	err    error
 }
 
+// manualLookupMsg contém os textos extraídos de tldr e man (ou erro gracioso) para uma consulta (RF-DEV-03, RNF-06).
 type manualLookupMsg struct {
 	query         string
 	tldrAvailable bool
@@ -70,32 +78,39 @@ type manualLookupMsg struct {
 	errMsg        string
 }
 
+// clipboardCopiedMsg confirma o método usado na cópia de snippet/manual (wl-copy, xclip ou OSC 52, RF-DEV-04).
 type clipboardCopiedMsg struct {
 	method   string
 	osc52Seq string
 	err      error
 }
 
+// editorFeedbackMsg retorna feedback seguro quando o $EDITOR não está configurado ou falta no PATH (RF-DEV-02, RNF-06).
 type editorFeedbackMsg struct {
 	ok      bool
 	message string
 }
 
+// launchEditorMsg carrega os argumentos preparados para suspender a TUI e abrir o editor externo via tea.ExecProcess (RF-DEV-02).
 type launchEditorMsg struct {
 	args   []string
 	target string
 	line   int
 }
 
+// editorFinishedMsg sinaliza o retorno do processo externo $EDITOR para atualizar o status dos repositórios (RF-DEV-02).
 type editorFinishedMsg struct {
 	err error
 }
 
+// reposScannedMsg entrega a lista ordenada de repositórios Git locais inspecionados (RF-DEV-05, RNF-05).
 type reposScannedMsg struct {
 	repos []RepoStatus
 	err   error
 }
 
+// loadCardsCmd carrega os cards Kanban da CodingStore em background e os indexa
+// no SearchRegistry global para busca via Ctrl+K (RF-DEV-01, RF-CORE-02, RNF-05).
 func loadCardsCmd(store contracts.CodingStore, search contracts.SearchRegistry) tea.Cmd {
 	return func() tea.Msg {
 		if store == nil {
@@ -111,6 +126,8 @@ func loadCardsCmd(store contracts.CodingStore, search contracts.SearchRegistry) 
 	}
 }
 
+// saveCardCmd persiste card na CodingStore (convertendo ID negativo temporário em
+// novo registro) e atualiza o índice global de busca (RF-DEV-01, RNF-05).
 func saveCardCmd(store contracts.CodingStore, search contracts.SearchRegistry, card contracts.DevCard, tempID int64) tea.Cmd {
 	cardToSave := card
 	if cardToSave.ID < 0 {
@@ -128,6 +145,8 @@ func saveCardCmd(store contracts.CodingStore, search contracts.SearchRegistry, c
 	}
 }
 
+// deleteCardCmd remove assincronamente um card Kanban por id e limpa sua entrada
+// do SearchRegistry (RF-DEV-01, RNF-05).
 func deleteCardCmd(store contracts.CodingStore, search contracts.SearchRegistry, id int64) tea.Cmd {
 	return func() tea.Msg {
 		if store == nil {
@@ -141,6 +160,8 @@ func deleteCardCmd(store contracts.CodingStore, search contracts.SearchRegistry,
 	}
 }
 
+// loadSnippetsCmd consulta snippets do cofre técnico filtrando por query e
+// sincroniza o índice de busca global quando a consulta é vazia (RF-DEV-04, RNF-05).
 func loadSnippetsCmd(store contracts.CodingStore, search contracts.SearchRegistry, query string) tea.Cmd {
 	return func() tea.Msg {
 		if store == nil {
@@ -160,6 +181,8 @@ func loadSnippetsCmd(store contracts.CodingStore, search contracts.SearchRegistr
 	}
 }
 
+// saveSnippetCmd salva ou atualiza um snippet técnico na CodingStore (reconciliando
+// ID temporário negativo) e indexa-o no SearchRegistry (RF-DEV-04, RNF-05).
 func saveSnippetCmd(store contracts.CodingStore, search contracts.SearchRegistry, snip contracts.CodeSnippet, tempID int64) tea.Cmd {
 	snipCopy := snip
 	if snipCopy.ID < 0 {
@@ -180,6 +203,7 @@ func saveSnippetCmd(store contracts.CodingStore, search contracts.SearchRegistry
 	}
 }
 
+// loadLinksCmd busca no LinkGraph os vínculos cruzados ligados ao devcard informado (RF-CORE-03, RNF-05).
 func loadLinksCmd(links contracts.LinkGraph, cardID int64) tea.Cmd {
 	return func() tea.Msg {
 		if links == nil || cardID <= 0 {
@@ -190,6 +214,8 @@ func loadLinksCmd(links contracts.LinkGraph, cardID int64) tea.Cmd {
 	}
 }
 
+// detectBranchCmd descobre o branch Git atual de dir com timeout curto para
+// preencher automaticamente o Context Snapshot sem travar a UI (RF-DEV-02, RNF-05).
 func detectBranchCmd(dir string) tea.Cmd {
 	rawDir := strings.TrimSpace(dir)
 	return func() tea.Msg {
@@ -225,6 +251,8 @@ func detectBranchCmd(dir string) tea.Cmd {
 	}
 }
 
+// prepareEditorCmd valida $EDITOR no PATH e resolve o alvo (arquivo/diretório e
+// linha) antes de emitir launchEditorMsg ou feedback gracioso (RF-DEV-02, RNF-06).
 func prepareEditorCmd(projectDir, filePath string, line int) tea.Cmd {
 	return func() tea.Msg {
 		editorEnv := strings.TrimSpace(os.Getenv("EDITOR"))
@@ -258,6 +286,8 @@ func prepareEditorCmd(projectDir, filePath string, line int) tea.Cmd {
 	}
 }
 
+// resolveEditorTarget combina projectDir e filePath (expandindo ~) para obter
+// o caminho existente mais específico a passar ao editor externo (RF-DEV-02).
 func resolveEditorTarget(projectDir, filePath string) string {
 	dir := expandHome(strings.TrimSpace(projectDir))
 	fp := expandHome(strings.TrimSpace(filePath))
@@ -286,6 +316,8 @@ func resolveEditorTarget(projectDir, filePath string) string {
 	return "."
 }
 
+// buildEditorExecCmd monta o *exec.Cmd para tea.ExecProcess incluindo a flag
+// +<linha> quando o editor suporta posicionamento direto no arquivo (RF-DEV-02).
 func buildEditorExecCmd(msg launchEditorMsg) *exec.Cmd {
 	args := append([]string(nil), msg.args[1:]...)
 	base := strings.ToLower(filepath.Base(msg.args[0]))
@@ -300,6 +332,7 @@ func buildEditorExecCmd(msg launchEditorMsg) *exec.Cmd {
 	return exec.Command(msg.args[0], args...)
 }
 
+// isLineFlagEditor informa se o binário de editor aceita a sintaxe +N para ir à linha N.
 func isLineFlagEditor(base string) bool {
 	switch base {
 	case "vi", "vim", "nvim", "nano", "emacs", "hx", "helix", "micro":
@@ -309,6 +342,9 @@ func isLineFlagEditor(base string) bool {
 	}
 }
 
+// lookupSystemManualCmd consulta assincronamente páginas `tldr` e `man` do
+// sistema com timeout de 3s, limpeza de overstrikes/ANSI e degradação graciosa
+// quando os utilitários não estiverem instalados (RF-DEV-03, RNF-05, RNF-06).
 func lookupSystemManualCmd(query string) tea.Cmd {
 	q := strings.TrimSpace(query)
 	return func() tea.Msg {
@@ -369,6 +405,8 @@ func lookupSystemManualCmd(query string) tea.Cmd {
 	}
 }
 
+// sanitizeManualTopic extrai o primeiro token seguro de comando (impedindo flags
+// iniciadas por '-' ou caracteres arbitrários) antes de invocar man/tldr (RF-DEV-03).
 func sanitizeManualTopic(raw string) string {
 	fields := strings.Fields(strings.TrimSpace(raw))
 	if len(fields) == 0 {
@@ -388,6 +426,8 @@ func sanitizeManualTopic(raw string) string {
 	return b.String()
 }
 
+// cleanManualOutput remove overstrikes groff, sequências ANSI e normaliza quebras
+// de linha para garantir aderência estrita a RNF-02 na exibição de manuais (RF-DEV-03).
 func cleanManualOutput(raw string) string {
 	s := stripOverstrikes(raw)
 	s = ui.StripANSI(s)
@@ -397,6 +437,8 @@ func cleanManualOutput(raw string) string {
 	return strings.TrimRight(s, "\n")
 }
 
+// copyClipboardCmd copia text em background tentando `wl-copy`, depois `xclip` e,
+// por fim, emitindo sequência OSC 52 para terminais remotos via SSH (RF-DEV-04, RNF-05).
 func copyClipboardCmd(text string, out io.Writer) tea.Cmd {
 	payload := text
 	return func() tea.Msg {
@@ -411,7 +453,7 @@ func copyClipboardCmd(text string, out io.Writer) tea.Cmd {
 			return clipboardCopiedMsg{method: "xclip"}
 		}
 
-		// SSH fallback: emit OSC 52 sequence (\x1b]52;c;<base64>\x07)
+		// Fallback SSH: emite sequência OSC 52 (\x1b]52;c;<base64>\x07) para o terminal.
 		encoded := base64.StdEncoding.EncodeToString([]byte(payload))
 		osc52 := "\x1b]52;c;" + encoded + "\x07"
 		dest := out
@@ -426,6 +468,8 @@ func copyClipboardCmd(text string, out io.Writer) tea.Cmd {
 	}
 }
 
+// runClipboardTool executa um utilitário de clipboard local (wl-copy/xclip) com
+// timeout curto enviando payload pela entrada padrão (RF-DEV-04, RNF-05).
 func runClipboardTool(bin string, args []string, payload string) bool {
 	path, err := exec.LookPath(bin)
 	if err != nil {
@@ -440,6 +484,8 @@ func runClipboardTool(bin string, args []string, payload string) bool {
 	return cmd.Run() == nil
 }
 
+// scanReposCmd executa o escaneamento assíncrono de repositórios Git até 2 níveis
+// abaixo dos diretórios configurados em roots (RF-DEV-05, RNF-05).
 func scanReposCmd(roots []string) tea.Cmd {
 	copied := make([]string, len(roots))
 	copy(copied, roots)
@@ -452,6 +498,7 @@ func scanReposCmd(roots []string) tea.Cmd {
 	}
 }
 
+// expandHome expande o prefixo "~" para o diretório pessoal do usuário atual.
 func expandHome(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "~" || strings.HasPrefix(p, "~/") {
@@ -465,6 +512,7 @@ func expandHome(p string) string {
 	return p
 }
 
+// cardToSearchItem converte um DevCard em contracts.SearchItem indexável na busca global (RF-CORE-02).
 func cardToSearchItem(c contracts.DevCard) contracts.SearchItem {
 	snap, _ := parseSnapshot(c.ContextSnapshotJSON)
 	snippetParts := []string{"[" + normalizeColumn(c.Column) + "]"}
@@ -487,6 +535,7 @@ func cardToSearchItem(c contracts.DevCard) contracts.SearchItem {
 	}
 }
 
+// snippetToSearchItem converte um CodeSnippet em contracts.SearchItem para o SearchRegistry (RF-CORE-02, RF-DEV-04).
 func snippetToSearchItem(s contracts.CodeSnippet) contracts.SearchItem {
 	tags := append([]string(nil), s.Tags...)
 	if s.Language != "" {
@@ -506,6 +555,7 @@ func snippetToSearchItem(s contracts.CodeSnippet) contracts.SearchItem {
 	}
 }
 
+// firstNonEmptyLine devolve a primeira linha não vazia de s para compor resumos de busca.
 func firstNonEmptyLine(s string) string {
 	for _, line := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
 		t := strings.TrimSpace(line)
@@ -516,6 +566,8 @@ func firstNonEmptyLine(s string) string {
 	return ""
 }
 
+// parseCommaTags divide tags separadas por vírgula, normalizando em minúsculas,
+// removendo prefixo '#' e ordenando sem duplicatas (RF-DEV-04).
 func parseCommaTags(raw string) []string {
 	parts := strings.Split(raw, ",")
 	seen := make(map[string]bool)

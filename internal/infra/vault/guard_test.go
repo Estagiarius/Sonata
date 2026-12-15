@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+// writeMountsFile grava um arquivo de montagens falso (formato /proc/mounts) em
+// diretório temporário e devolve seu caminho.
 func writeMountsFile(t *testing.T, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "mounts")
@@ -17,6 +19,7 @@ func writeMountsFile(t *testing.T, content string) string {
 	return path
 }
 
+// TestMountGuardDefaults valida os valores padrão para entradas vazias/zero.
 func TestMountGuardDefaults(t *testing.T) {
 	g := NewMountGuard("", 0, "")
 	if g.MountPoint() != DefaultMountPoint {
@@ -30,6 +33,9 @@ func TestMountGuardDefaults(t *testing.T) {
 	}
 }
 
+// TestMountGuardProcMountsScenarios cobre os cenários da barreira de
+// isolamento físico (RF-PSI-01): dispositivo separado, mesmo da raiz, ausente,
+// escapes octais e erros (fail-closed).
 func TestMountGuardProcMountsScenarios(t *testing.T) {
 	t.Run("separate device mounted", func(t *testing.T) {
 		mounts := writeMountsFile(t, ""+
@@ -116,6 +122,8 @@ func TestMountGuardProcMountsScenarios(t *testing.T) {
 	})
 }
 
+// TestMountGuardAutoLockAndConcurrency valida o auto-lock por inatividade
+// (RF-PSI-03) com relógio simulado e exercita acesso concorrente sob -race.
 func TestMountGuardAutoLockAndConcurrency(t *testing.T) {
 	mounts := writeMountsFile(t, "/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /mnt/cofre_clinico ext4 rw 0 0\n")
 	g := NewMountGuard("/mnt/cofre_clinico", 5*time.Minute, mounts)
@@ -133,7 +141,7 @@ func TestMountGuardAutoLockAndConcurrency(t *testing.T) {
 		clockMu.Unlock()
 	}
 
-	// Initially locked.
+	// Inicialmente trancada.
 	if g.IsAutoLockExpired() {
 		t.Fatalf("expected locked guard not to report expired")
 	}
@@ -141,13 +149,13 @@ func TestMountGuardAutoLockAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 0 remaining seconds when locked, got %d", secs)
 	}
 
-	// TouchActivity while locked is a no-op.
+	// TouchActivity com a sessão trancada é no-op.
 	g.TouchActivity()
 	if g.RemainingLockSeconds() != 0 {
 		t.Fatalf("expected 0 remaining seconds after TouchActivity while locked")
 	}
 
-	// Unlock -> 300s remaining.
+	// Destranca -> 300s restantes.
 	g.MarkUnlocked()
 	if g.IsAutoLockExpired() {
 		t.Fatalf("expected not expired right after MarkUnlocked")
@@ -156,7 +164,7 @@ func TestMountGuardAutoLockAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 300 remaining seconds, got %d", secs)
 	}
 
-	// Advance 4m, TouchActivity resets back to 300s.
+	// Avança 4min; TouchActivity restaura para 300s.
 	advance(4 * time.Minute)
 	if g.IsAutoLockExpired() {
 		t.Fatalf("expected not expired at 4m")
@@ -169,7 +177,7 @@ func TestMountGuardAutoLockAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 300 remaining seconds after TouchActivity, got %d", secs)
 	}
 
-	// Advance 5m -> expired.
+	// Avança 5min -> expirada.
 	advance(5 * time.Minute)
 	if !g.IsAutoLockExpired() {
 		t.Fatalf("expected auto-lock expired after 5m")
@@ -178,19 +186,19 @@ func TestMountGuardAutoLockAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 0 remaining seconds when expired, got %d", secs)
 	}
 
-	// TouchActivity after expiry must NOT revive expired session.
+	// TouchActivity após a expiração NÃO pode reviver a sessão expirada.
 	g.TouchActivity()
 	if !g.IsAutoLockExpired() {
 		t.Fatalf("TouchActivity must not un-expire already expired session")
 	}
 
-	// MarkLocked resets.
+	// MarkLocked zera o estado.
 	g.MarkLocked()
 	if g.IsAutoLockExpired() || g.RemainingLockSeconds() != 0 {
 		t.Fatalf("expected clean state after MarkLocked")
 	}
 
-	// Concurrent stress test for -race.
+	// Teste de estresse concorrente para o detector -race.
 	g.MarkUnlocked()
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {

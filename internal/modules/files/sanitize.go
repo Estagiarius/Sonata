@@ -7,6 +7,7 @@ import (
 	"tui-workspace/internal/ui"
 )
 
+// rnf02Translit mapeia diacríticos e símbolos tipográficos comuns para equivalentes ASCII seguros (RNF-02).
 var rnf02Translit = map[rune]string{
 	'á': "a", 'à': "a", 'â': "a", 'ã': "a", 'ä': "a", 'å': "a",
 	'Á': "A", 'À': "A", 'Â': "A", 'Ã': "A", 'Ä': "A", 'Å': "A",
@@ -30,9 +31,10 @@ var rnf02Translit = map[rune]string{
 	'\u00a0': " ",
 }
 
-// sanitizeRNF02 strips untrusted ANSI escape codes and ensures every rune belongs strictly
-// to RNF-02 allowed sets: printable ASCII (0x20..0x7E), '\n', '\t',
-// Box-Drawing (U+2500..U+257F), and Block Elements (U+2580..U+259F).
+// sanitizeRNF02 remove sequências de escape ANSI não confiáveis e garante que toda runa
+// pertença estritamente aos conjuntos permitidos pela RNF-02: ASCII imprimível (0x20..0x7E),
+// '\n', '\t', Box-Drawing (U+2500..U+257F) e Block Elements (U+2580..U+259F).
+// Caracteres de controle e zero-width são descartados; acentos e símbolos são transliterados.
 func sanitizeRNF02(s string) string {
 	if s == "" {
 		return ""
@@ -65,9 +67,9 @@ func sanitizeRNF02(s string) string {
 		case r >= 0x2500 && r <= 0x259F:
 			b.WriteRune(r)
 		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F):
-			// Drop non-printable control characters.
+			// Descarta caracteres de controle não imprimíveis.
 		case r == 0x200B || r == 0x200C || r == 0x200D || r == 0xFEFF:
-			// Drop zero-width formatting runes.
+			// Descarta runas invisíveis de largura zero.
 		default:
 			if repl, ok := rnf02Translit[r]; ok {
 				b.WriteString(repl)
@@ -80,7 +82,8 @@ func sanitizeRNF02(s string) string {
 	return b.String()
 }
 
-// sanitizeSingleLine cleans s for single-line labels, replacing newlines/tabs with spaces.
+// sanitizeSingleLine limpa nomes de arquivos, mensagens e rótulos para exibição em linha única,
+// substituindo quebras de linha e tabulações por espaços após sanitização RNF-02.
 func sanitizeSingleLine(s string) string {
 	s = sanitizeRNF02(s)
 	s = strings.ReplaceAll(s, "\n", " ")

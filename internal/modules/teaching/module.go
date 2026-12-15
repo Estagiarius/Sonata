@@ -14,22 +14,31 @@ import (
 )
 
 var (
+	// Garantias em tempo de compilação de que Module satisfaz os contratos necessários.
 	_ contracts.WorkspaceModule     = (*Module)(nil)
 	_ contracts.SubTabsProvider     = (*Module)(nil)
 	_ contracts.InputCaptureChecker = (*Module)(nil)
 )
 
-// Config wires dependencies required by the Teaching module (Alt+5).
+// Config agrupa as dependências e serviços opcionais injetados no módulo de Docência (Alt+5).
 type Config struct {
-	Styles   *ui.Styles
-	Bus      contracts.EventBus
+	// Styles define a paleta e os estilos compartilhados da TUI (fallback para ui.NewStyles(nil) se nil).
+	Styles *ui.Styles
+	// Bus permite publicar e assinar contracts.EvtLessonCompleted no barramento global (RF-CORE-04).
+	Bus contracts.EventBus
+	// Teaching persiste hierarquia acadêmica, planos, diário, notas e materiais em core.db (RF-DOC-01 a RF-DOC-05).
 	Teaching contracts.TeachingStore
-	AI       contracts.AIService
-	Search   contracts.SearchRegistry
-	Links    contracts.LinkGraph
+	// AI integra o assistente pedagógico local Ollama com degradação graciosa se nil/offline (RF-DOC-06, RNF-06).
+	AI contracts.AIService
+	// Search indexa planos de aula e materiais didáticos na busca global Ctrl+K (RF-CORE-02).
+	Search contracts.SearchRegistry
+	// Links permite registrar vínculos cruzados entre entidades do módulo (RF-CORE-03).
+	Links contracts.LinkGraph
 }
 
-// Module implements the Docencia & Planejamento Academico workspace module (RF-DOC-01..06).
+// Module implementa o módulo Docência & Planejamento Acadêmico (RF-DOC-01 a RF-DOC-06),
+// mantendo em memória o estado da árvore acadêmica, sub-abas [1..4], célula da
+// planilha de notas (RF-CORE-01) e filas seguras de eventos/respostas assíncronas (RNF-05).
 type Module struct {
 	styles   *ui.Styles
 	bus      contracts.EventBus
@@ -46,7 +55,7 @@ type Module struct {
 	modal        modalKind
 	modalField   int
 
-	// Academic hierarchy (RF-DOC-01)
+	// Hierarquia acadêmica na barra lateral (RF-DOC-01).
 	academicNodes   []contracts.AcademicNode
 	treeRows        []treeRow
 	treeCursor      int
@@ -57,13 +66,13 @@ type Module struct {
 	dataLoadedOnce  bool
 	localSeq        int64
 
-	// Add node modal state
+	// Estado do modal de criação de nó acadêmico.
 	nodeTargetLevel   string
 	nodeParentID      *int64
 	nodeNameInput     lineInput
 	nodeSemesterInput lineInput
 
-	// Lesson plans & Diary (RF-DOC-02, RF-DOC-03)
+	// Estado de planos de aula e diário pós-aula (RF-DOC-02, RF-DOC-03).
 	plans                  []contracts.LessonPlan
 	planCursor             int
 	planScroll             int
@@ -83,7 +92,7 @@ type Module struct {
 	diaryPendingInput      lineInput
 	pendingDiaryTarget     *contracts.LessonCompletedPayload
 
-	// Grades spreadsheet (RF-DOC-04)
+	// Estado da planilha TUI de notas e frequência (RF-DOC-04).
 	grades                []contracts.StudentGrade
 	gradeCols             []gradeEvalCol
 	gradeRows             []gradeRowData
@@ -98,14 +107,14 @@ type Module struct {
 	addGradeScoreInput    lineInput
 	addGradeAbsencesInput lineInput
 
-	// Materials repository (RF-DOC-05)
+	// Estado do repositório de materiais didáticos (RF-DOC-05).
 	materials      []contracts.TeachingMaterial
 	materialCursor int
 	matTitleInput  lineInput
 	matPathInput   lineInput
 	matTagsInput   lineInput
 
-	// Ollama local assistant & RAG (RF-DOC-06)
+	// Estado do assistente local Ollama e busca RAG híbrida/lexical (RF-DOC-06).
 	ollamaOnline          bool
 	ollamaModels          []string
 	selectedModelIdx      int
@@ -128,7 +137,9 @@ type Module struct {
 	pendingLessonEvts []contracts.LessonCompletedPayload
 }
 
-// New constructs a new Teaching Module instance.
+// New constrói uma instância do módulo de Docência com valores iniciais seguros,
+// inicializa todos os campos de entrada ASCII e assina contracts.EvtLessonCompleted
+// no EventBus para abrir o Diário de Classe ao concluir aulas (RF-CORE-04, RF-DOC-03).
 func New(cfg Config) *Module {
 	styles := cfg.Styles
 	if styles == nil {
@@ -185,18 +196,22 @@ func New(cfg Config) *Module {
 	return m
 }
 
+// ID retorna o identificador único do módulo de Docência (contracts.ModTeaching).
 func (m *Module) ID() contracts.ModuleID {
 	return contracts.ModTeaching
 }
 
+// Title retorna o título do módulo exibido no cabeçalho em ASCII compatível com RNF-02.
 func (m *Module) Title() string {
 	return "DOCENCIA"
 }
 
+// ContextColorToken retorna o token semântico de cor deste domínio ("ctx_doc").
 func (m *Module) ContextColorToken() string {
 	return "ctx_doc"
 }
 
+// SubTabsHeader retorna a barra textual das sub-abas [1..4] destacando a sub-aba ativa (RNF-02).
 func (m *Module) SubTabsHeader() string {
 	tabs := []struct {
 		id    subTab
@@ -219,6 +234,8 @@ func (m *Module) SubTabsHeader() string {
 	return strings.Join(parts, "  ")
 }
 
+// IsCapturingText retorna true quando há modal de entrada textual aberto ou edição
+// ativa no Diário de Classe, protegendo teclas como 1..4 e '?' de atalhos globais (RNF-03).
 func (m *Module) IsCapturingText() bool {
 	if m.modal != modalNone && m.modal != modalAIResult {
 		return true
@@ -229,6 +246,8 @@ func (m *Module) IsCapturingText() bool {
 	return false
 }
 
+// Init dispara de forma assíncrona o carregamento da hierarquia acadêmica e a
+// sondagem inicial do serviço local Ollama com degradação graciosa (RNF-05, RNF-06).
 func (m *Module) Init() tea.Cmd {
 	return tea.Batch(
 		m.loadAcademicNodesCmd(),
@@ -236,6 +255,8 @@ func (m *Module) Init() tea.Cmd {
 	)
 }
 
+// OnFocus drena eventos pendentes de aulas concluídas (EvtLessonCompleted) e garante
+// carga inicial da hierarquia sem perder a posição de cursor ou célula em memória (RF-CORE-01).
 func (m *Module) OnFocus() tea.Cmd {
 	var cmds []tea.Cmd
 	if cmd := m.drainPendingLessonEvents(); cmd != nil {
@@ -247,10 +268,14 @@ func (m *Module) OnFocus() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+// OnBlur preserva integralmente o estado da árvore, sub-aba ativa, planilha de notas
+// e inputs em andamento ao alternar abas ou abrir Captura Rápida Ctrl+Space (RF-CORE-01).
 func (m *Module) OnBlur() tea.Cmd {
 	return nil
 }
 
+// ContextualHints retorna de 4 a 5 atalhos principais adequados ao painel focado,
+// sub-aba ativa ou modal aberto para exibição no rodapé estilo which-key (RNF-03).
 func (m *Module) ContextualHints() []contracts.KeyHint {
 	if m.IsCapturingText() {
 		return []contracts.KeyHint{
@@ -321,6 +346,8 @@ func (m *Module) ContextualHints() []contracts.KeyHint {
 	}
 }
 
+// Update processa eventos pendentes do EventBus, redimensionamento SIGWINCH (RNF-04),
+// respostas assíncronas de TeachingStore/AIService (RNF-05) e entrada de teclado.
 func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	var cmds []tea.Cmd
 
@@ -511,6 +538,8 @@ func (m *Module) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
+// drainPendingLessonEvents consome eventos EvtLessonCompleted acumulados fora da UI
+// e abre o Diário de Classe na turma/aula correspondente sem sobrescrever edições em curso (RF-CORE-04, RF-DOC-03).
 func (m *Module) drainPendingLessonEvents() tea.Cmd {
 	m.evMu.Lock()
 	if len(m.pendingLessonEvts) == 0 {
@@ -523,7 +552,7 @@ func (m *Module) drainPendingLessonEvents() tea.Cmd {
 	m.evMu.Unlock()
 
 	latest := evts[len(evts)-1]
-	// Avoid overwriting active user edits if already editing this exact plan.
+	// Evita sobrescrever edições ativas do usuário se o mesmo plano já estiver em edição.
 	if m.hasDiaryPlan && m.diaryEditing && m.diaryActivePlan.ID == latest.PlanID && latest.PlanID != 0 {
 		return nil
 	}
@@ -544,6 +573,7 @@ func (m *Module) drainPendingLessonEvents() tea.Cmd {
 	return nil
 }
 
+// clearPendingDiaryEventForPlan descarta eventos redundantes publicados pelo próprio módulo ao concluir um plano (RF-DOC-03).
 func (m *Module) clearPendingDiaryEventForPlan(planID int64) {
 	if planID == 0 {
 		return
@@ -559,6 +589,7 @@ func (m *Module) clearPendingDiaryEventForPlan(planID int64) {
 	m.pendingLessonEvts = kept
 }
 
+// closeModal fecha qualquer modal ativo e remove o foco de todos os inputs de texto.
 func (m *Module) closeModal() {
 	m.modal = modalNone
 	m.modalField = 0
@@ -582,6 +613,8 @@ func (m *Module) closeModal() {
 	m.ragQueryInput.Blur()
 }
 
+// handleKeyMsg direciona teclas para modais, edição ativa do Diário, atalhos
+// globais do módulo (Tab, 1..4, g, r, M, a) ou painel/sub-aba focado (RNF-03).
 func (m *Module) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 	switch m.modal {
 	case modalAddNode:
@@ -602,12 +635,12 @@ func (m *Module) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 		return m.handleAIResultModalKey(msg)
 	}
 
-	// If editing post-class diary, keep keys inside Diario editor so digits 1..4 / shortcuts don't hijack text input.
+	// Mantém teclas dentro do editor do Diário para que dígitos 1..4 e atalhos não capturem digitação livre.
 	if m.activeSubTab == subTabDiario && m.diaryEditing {
 		return m.handleDiarioKey(msg)
 	}
 
-	// Global module-level shortcuts (when not typing text).
+	// Atalhos globais internos do módulo quando não há captura de texto.
 	switch msg.String() {
 	case "tab":
 		if m.focusPane == paneSidebar {
@@ -662,6 +695,8 @@ func (m *Module) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// View renderiza a barra lateral (hierarquia + Ollama) e o painel principal com
+// suas sub-abas em width x height, sobrepondo o modal ativo quando houver (RNF-02, RNF-04).
 func (m *Module) View(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -729,6 +764,8 @@ func (m *Module) View(width, height int) string {
 	return components.OverlayModal(m.styles, base, modalTitle, modalBody, width, height, modalW)
 }
 
+// renderMainPanel renderiza o cartão principal à direita com o título da turma/disciplina,
+// a barra inline das sub-abas [1..4] e o conteúdo da sub-aba ativa (RF-DOC-01 a RF-DOC-05).
 func (m *Module) renderMainPanel(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -773,6 +810,7 @@ func (m *Module) renderMainPanel(width, height int) string {
 	)
 }
 
+// renderInlineSubTabs renderiza a barra horizontal de navegação entre as sub-abas [1..4] em ASCII (RNF-02).
 func (m *Module) renderInlineSubTabs(width int) string {
 	tabs := []struct {
 		id    subTab
@@ -795,6 +833,7 @@ func (m *Module) renderInlineSubTabs(width int) string {
 	return components.Truncate(strings.Join(parts, " "), width)
 }
 
+// renderSubTabBody delega a renderização do corpo à sub-aba atualmente selecionada.
 func (m *Module) renderSubTabBody(width, height int) string {
 	switch m.activeSubTab {
 	case subTabPlanos:

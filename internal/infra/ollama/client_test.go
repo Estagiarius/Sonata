@@ -13,6 +13,7 @@ import (
 	"tui-workspace/internal/contracts"
 )
 
+// TestOllamaClientDefaultsAndClinicalBarrier valida os padroes de NewClient e a barreira de privacidade clinica (RF-PSI-01 a RF-PSI-06).
 func TestOllamaClientDefaultsAndClinicalBarrier(t *testing.T) {
 	def := NewClient("", nil)
 	if def.baseURL != DefaultBaseURL {
@@ -28,7 +29,7 @@ func TestOllamaClientDefaultsAndClinicalBarrier(t *testing.T) {
 
 	client := NewClient(srv.URL, srv.Client())
 
-	// ModHealthPsi MUST be blocked prior to any HTTP request.
+	// ModHealthPsi DEVE ser bloqueado antes de qualquer requisicao HTTP (RF-PSI-01 a RF-PSI-06).
 	out, err := client.Generate(context.Background(), contracts.AIRequest{
 		CallerModule: contracts.ModHealthPsi,
 		Model:        "llama3",
@@ -44,12 +45,13 @@ func TestOllamaClientDefaultsAndClinicalBarrier(t *testing.T) {
 		t.Fatalf("expected ErrClinicalPrivacyViolation and nil embedding, got emb=%v err=%v", emb, err)
 	}
 
-	// Zero HTTP calls may leave the process when CallerModule == ModHealthPsi.
+	// Nenhuma chamada HTTP pode sair do processo quando CallerModule == ModHealthPsi.
 	if got := hits.Load(); got != 0 {
 		t.Fatalf("expected 0 HTTP requests for ModHealthPsi, got %d", got)
 	}
 }
 
+// TestOllamaClientSuccessEndpoints valida o caminho feliz de IsAvailable, ListModels, Generate e Embed contra um servidor httptest.
 func TestOllamaClientSuccessEndpoints(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -129,8 +131,9 @@ func TestOllamaClientSuccessEndpoints(t *testing.T) {
 	}
 }
 
+// TestOllamaClientGracefulOfflineAndTimeout valida a degradacao graciosa quando o Ollama esta offline ou lento (RNF-03, RNF-05).
 func TestOllamaClientGracefulOfflineAndTimeout(t *testing.T) {
-	// Closed server simulates offline Ollama daemon.
+	// Servidor fechado simula o daemon Ollama offline (degradacao graciosa, RNF-05).
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	offlineURL := srv.URL
 	srv.Close()
@@ -152,7 +155,7 @@ func TestOllamaClientGracefulOfflineAndTimeout(t *testing.T) {
 		t.Fatalf("expected error from Embed when offline")
 	}
 
-	// Slow server verifies short timeout (<= 600ms) on IsAvailable.
+	// Servidor lento verifica o timeout curto (<= 600ms) de IsAvailable.
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(1500 * time.Millisecond)
 		w.WriteHeader(http.StatusOK)

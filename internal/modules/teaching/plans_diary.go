@@ -11,8 +11,11 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// lessonStatuses define os estados válidos de um plano de aula na UI e persistência (RF-DOC-02).
 var lessonStatuses = []string{"Planejada", "Ministrada", "Reagendada"}
 
+// saveLessonPlanCmd persiste assincronamente um plano de aula no TeachingStore
+// e atualiza o índice global SearchRegistry (RF-DOC-02, RNF-05).
 func (m *Module) saveLessonPlanCmd(plan contracts.LessonPlan) tea.Cmd {
 	store := m.teaching
 	search := m.search
@@ -43,6 +46,8 @@ func (m *Module) saveLessonPlanCmd(plan contracts.LessonPlan) tea.Cmd {
 	}
 }
 
+// markLessonCompletedCmd marca uma aula como "Ministrada", atualiza o SearchRegistry
+// e publica contracts.EvtLessonCompleted no EventBus para abertura do Diário (RF-DOC-02, RF-DOC-03, RF-CORE-04).
 func (m *Module) markLessonCompletedCmd(plan contracts.LessonPlan) tea.Cmd {
 	store := m.teaching
 	bus := m.bus
@@ -94,6 +99,7 @@ func (m *Module) markLessonCompletedCmd(plan contracts.LessonPlan) tea.Cmd {
 	}
 }
 
+// upsertPlanInMemory insere ou atualiza um plano na lista em cache e posiciona o cursor nele.
 func (m *Module) upsertPlanInMemory(saved contracts.LessonPlan) {
 	for i := range m.plans {
 		if m.plans[i].ID == saved.ID && saved.ID != 0 {
@@ -106,6 +112,7 @@ func (m *Module) upsertPlanInMemory(saved contracts.LessonPlan) {
 	m.planCursor = len(m.plans) - 1
 }
 
+// selectedPlan retorna o plano atualmente focado na sub-aba [1] Planos.
 func (m *Module) selectedPlan() (contracts.LessonPlan, bool) {
 	if m.planCursor < 0 || m.planCursor >= len(m.plans) {
 		return contracts.LessonPlan{}, false
@@ -113,6 +120,7 @@ func (m *Module) selectedPlan() (contracts.LessonPlan, bool) {
 	return m.plans[m.planCursor], true
 }
 
+// openPlanInDiary alterna para a sub-aba [2] Diário carregando o plano informado (RF-DOC-03).
 func (m *Module) openPlanInDiary(plan contracts.LessonPlan) {
 	m.activeSubTab = subTabDiario
 	m.diaryEditing = false
@@ -123,6 +131,7 @@ func (m *Module) openPlanInDiary(plan contracts.LessonPlan) {
 	m.statusMsg = fmt.Sprintf("Diario aberto: %s", sanitizeRNF02(plan.Topic))
 }
 
+// syncDiaryInputsFromPlan sincroniza os campos de edição do Diário com os valores do plano e remove o foco.
 func (m *Module) syncDiaryInputsFromPlan(plan contracts.LessonPlan) {
 	m.diaryDeliveredInput.SetValue(plan.DeliveredNotes)
 	m.diaryStopInput.SetValue(plan.StopPoint)
@@ -132,6 +141,8 @@ func (m *Module) syncDiaryInputsFromPlan(plan contracts.LessonPlan) {
 	m.diaryPendingInput.Blur()
 }
 
+// applyPendingDiaryTarget localiza e abre no Diário o plano referenciado por um
+// evento EvtLessonCompleted pendente, criando rascunho em memória caso ainda não exista (RF-DOC-03, RF-CORE-04).
 func (m *Module) applyPendingDiaryTarget() {
 	if m.pendingDiaryTarget == nil {
 		return
@@ -183,6 +194,8 @@ func (m *Module) applyPendingDiaryTarget() {
 	m.openPlanInDiary(fallbackPlan)
 }
 
+// handlePlansKey gerencia navegação na lista de planos, rolagem no Modo Zen,
+// criação (n), edição (e) e conclusão de aula (m) na sub-aba [1] Planos (RF-DOC-02).
 func (m *Module) handlePlansKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.String() {
 	case "j", "down":
@@ -217,6 +230,7 @@ func (m *Module) handlePlansKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// openLessonFormModal abre o modal de criação ou edição de plano de aula (RF-DOC-02).
 func (m *Module) openLessonFormModal(existing *contracts.LessonPlan) {
 	m.modal = modalLessonForm
 	m.modalField = 0
@@ -247,6 +261,7 @@ func (m *Module) openLessonFormModal(existing *contracts.LessonPlan) {
 	m.focusLessonFormField(0)
 }
 
+// focusLessonFormField alterna o foco circularmente entre os 5 campos textuais e o seletor de status do plano.
 func (m *Module) focusLessonFormField(idx int) {
 	m.modalField = ((idx % 6) + 6) % 6
 	inputs := []*lineInput{
@@ -265,6 +280,7 @@ func (m *Module) focusLessonFormField(idx int) {
 	}
 }
 
+// handleLessonFormModalKey controla a navegação e submissão do modal de plano de aula (RF-DOC-02, RNF-03).
 func (m *Module) handleLessonFormModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -311,6 +327,8 @@ func (m *Module) handleLessonFormModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// submitLessonForm valida o tema obrigatório, preserva notas de Diário já existentes
+// em edições e agenda o salvamento assíncrono via saveLessonPlanCmd (RF-DOC-02).
 func (m *Module) submitLessonForm() tea.Cmd {
 	topic := strings.TrimSpace(m.lessonTopicInput.Value())
 	if topic == "" {
@@ -348,6 +366,7 @@ func (m *Module) submitLessonForm() tea.Cmd {
 	return m.saveLessonPlanCmd(plan)
 }
 
+// renderLessonFormModalBody renderiza os campos do formulário de plano de aula conforme RNF-02.
 func (m *Module) renderLessonFormModalBody(contentWidth int) string {
 	statusVal := lessonStatuses[m.lessonStatusIdx]
 	statusMarker := "  "
@@ -376,6 +395,8 @@ func (m *Module) renderLessonFormModalBody(contentWidth int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderPlanosView renderiza a sub-aba [1] Planos com lista de planos por status e
+// pré-visualização editorial em Modo Zen de até 78 colunas (RF-DOC-02, RNF-02).
 func (m *Module) renderPlanosView(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -437,6 +458,8 @@ func (m *Module) renderPlanosView(width, height int) string {
 	return strings.Join(listLines, "\n") + "\n" + sep + "\n" + zenRendered
 }
 
+// formatPlanForZen formata os detalhes do plano de aula e eventual registro de Diário
+// para leitura em Modo Zen dentro do padrão RNF-02 (RF-DOC-02, RF-DOC-03).
 func formatPlanForZen(p contracts.LessonPlan) string {
 	status := sanitizeRNF02(p.Status)
 	if status == "" {
@@ -467,6 +490,7 @@ func formatPlanForZen(p contracts.LessonPlan) string {
 	return strings.Join(lines, "\n")
 }
 
+// valueOrDash sanitiza s para RNF-02 e devolve "-" quando vazio após aparar espaços.
 func valueOrDash(s string) string {
 	clean := strings.TrimSpace(sanitizeRNF02(s))
 	if clean == "" {
@@ -475,8 +499,10 @@ func valueOrDash(s string) string {
 	return clean
 }
 
-// --- [2] Diario (RF-DOC-03) ---
+// --- [2] Diário de Conteúdos Ministrados (RF-DOC-03) ---
 
+// ensureDiaryPlan resolve o plano ativo para edição no Diário a partir do último
+// plano aberto ou do item selecionado em Planos, sincronizando os campos (RF-DOC-03).
 func (m *Module) ensureDiaryPlan() (contracts.LessonPlan, bool) {
 	if m.hasDiaryPlan {
 		for _, p := range m.plans {
@@ -495,6 +521,8 @@ func (m *Module) ensureDiaryPlan() (contracts.LessonPlan, bool) {
 	return contracts.LessonPlan{}, false
 }
 
+// handleDiarioKey controla navegação de campos, troca de aula ([/]), ativação de
+// edição (Enter/e) e salvamento pós-aula (DeliveredNotes, StopPoint, NextPending) na sub-aba [2] Diário (RF-DOC-03).
 func (m *Module) handleDiarioKey(msg tea.KeyMsg) tea.Cmd {
 	plan, ok := m.ensureDiaryPlan()
 	if !ok {
@@ -562,6 +590,7 @@ func (m *Module) handleDiarioKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// focusDiaryField alterna o foco entre os três campos do Diário (conteúdo ministrado, ponto de parada e pendências).
 func (m *Module) focusDiaryField(idx int) {
 	m.diaryField = ((idx % 3) + 3) % 3
 	inputs := []*lineInput{
@@ -578,6 +607,8 @@ func (m *Module) focusDiaryField(idx int) {
 	}
 }
 
+// saveCurrentDiary coleta os valores editados no Diário, promove aulas "Planejada"
+// para "Ministrada" e dispara saveLessonPlanCmd assincronamente (RF-DOC-03, RNF-05).
 func (m *Module) saveCurrentDiary(plan contracts.LessonPlan) tea.Cmd {
 	plan.DeliveredNotes = sanitizeRNF02(strings.TrimSpace(m.diaryDeliveredInput.Value()))
 	plan.StopPoint = sanitizeRNF02(strings.TrimSpace(m.diaryStopInput.Value()))
@@ -596,6 +627,8 @@ func (m *Module) saveCurrentDiary(plan contracts.LessonPlan) tea.Cmd {
 	return m.saveLessonPlanCmd(plan)
 }
 
+// renderDiarioView renderiza a sub-aba [2] Diário com cabeçalho da aula, campos
+// de registro pós-aula e dicas de teclado conforme RNF-02 (RF-DOC-03).
 func (m *Module) renderDiarioView(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""

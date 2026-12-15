@@ -14,7 +14,15 @@ import (
 	"tui-workspace/internal/contracts"
 )
 
+// Constantes de configuracao do cliente Ollama. Todos os limites existem para
+// manter a TUI responsiva (RNF-03, RNF-05) e protegida contra respostas abusivas.
 const (
+	// DefaultBaseURL e o endereco padrao do daemon Ollama local; nenhum host remoto e usado por padrao.
+	// DefaultModel e o modelo de geracao usado quando AIRequest.Model vem vazio.
+	// DefaultEmbedModel e o modelo fixo usado para embeddings.
+	// availabilityTimeout e o prazo curto de IsAvailable, para nao travar a interface.
+	// defaultHTTPTimeout e o timeout do http.Client criado quando nenhum e injetado.
+	// maxResponseBodyBytes limita (8 MiB) o corpo lido de qualquer resposta.
 	DefaultBaseURL       = "http://localhost:11434"
 	DefaultModel         = "llama3"
 	DefaultEmbedModel    = "nomic-embed-text"
@@ -23,16 +31,23 @@ const (
 	maxResponseBodyBytes = 8 << 20 // 8 MiB safety cap
 )
 
+// Garantia em tempo de compilacao de que Client satisfaz contracts.AIService.
 var _ contracts.AIService = (*Client)(nil)
 
-// Client is an HTTP client for a local Ollama instance implementing contracts.AIService.
+// Client e o cliente HTTP de uma instancia local do Ollama e implementa
+// contracts.AIService. Nao guarda estado mutavel apos NewClient (os campos sao
+// somente leitura), logo e seguro para uso concorrente por varias goroutines,
+// desde que o http.Client injetado tambem o seja (o padrao da biblioteca e).
+// Assegura a barreira de privacidade clinica (RF-PSI-01 a RF-PSI-06).
 type Client struct {
 	baseURL    string
 	httpClient *http.Client
 	embedModel string
 }
 
-// NewClient creates a local Ollama Client. Empty baseURL defaults to http://localhost:11434.
+// NewClient cria um Client para o Ollama local. Um baseURL vazio assume
+// http://localhost:11434; barras finais sao removidas. Um httpClient nil
+// resulta em http.Client com timeout padrao de 30s (RNF-05).
 func NewClient(baseURL string, httpClient *http.Client) *Client {
 	u := strings.TrimSpace(baseURL)
 	if u == "" {
@@ -52,6 +67,7 @@ func NewClient(baseURL string, httpClient *http.Client) *Client {
 	}
 }
 
+// tagsResponse e o formato JSON da resposta de GET /api/tags.
 type tagsResponse struct {
 	Models []struct {
 		Name  string `json:"name"`
@@ -59,6 +75,7 @@ type tagsResponse struct {
 	} `json:"models"`
 }
 
+// generateRequest e o corpo enviado a POST /api/generate (Stream sempre false).
 type generateRequest struct {
 	Model  string `json:"model"`
 	Prompt string `json:"prompt"`
@@ -66,21 +83,27 @@ type generateRequest struct {
 	Stream bool   `json:"stream"`
 }
 
+// generateResponse e o corpo retornado por /api/generate; Error preenchido indica falha logica.
 type generateResponse struct {
 	Response string `json:"response"`
 	Error    string `json:"error,omitempty"`
 }
 
+// embedRequest e o corpo enviado a POST /api/embeddings.
 type embedRequest struct {
 	Model  string `json:"model"`
 	Prompt string `json:"prompt"`
 }
 
+// embedResponse e o corpo retornado por /api/embeddings; Error indica falha logica.
 type embedResponse struct {
 	Embedding []float32 `json:"embedding"`
 	Error     string    `json:"error,omitempty"`
 }
 
+// isClinicalCaller informa se o modulo chamador e o clinico (ModHealthPsi),
+// ignorando espacos e caixa para impedir burla da barreira de privacidade
+// (RF-PSI-01 a RF-PSI-06).
 func isClinicalCaller(caller contracts.ModuleID) bool {
 	if caller == contracts.ModHealthPsi {
 		return true
@@ -88,7 +111,10 @@ func isClinicalCaller(caller contracts.ModuleID) bool {
 	return strings.EqualFold(strings.TrimSpace(string(caller)), string(contracts.ModHealthPsi))
 }
 
-// IsAvailable checks whether the local Ollama server responds to /api/tags within a short timeout.
+// IsAvailable verifica se o servidor Ollama local responde a /api/tags dentro
+// de um timeout curto (500ms). Nunca retorna erro: qualquer falha significa
+// indisponivel, permitindo degradacao graciosa da IA (RNF-03, RNF-05). Um ctx
+// nil e tratado como context.Background().
 func (c *Client) IsAvailable(ctx context.Context) bool {
 	if ctx == nil {
 		ctx = context.Background()
@@ -111,7 +137,9 @@ func (c *Client) IsAvailable(ctx context.Context) bool {
 	return resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
 }
 
-// ListModels queries GET /api/tags and returns the available model names.
+// ListModels consulta GET /api/tags e devolve os nomes dos modelos instalados
+// (usa Name e, se vazio, Model; entradas vazias sao descartadas). Respeita o
+// cancelamento de ctx e limita o corpo lido a 8 MiB.
 func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -154,8 +182,11 @@ func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 	return models, nil
 }
 
-// Generate invokes POST /api/generate with stream=false.
-// Strictly rejects calls from ModHealthPsi before issuing any network request.
+// Generate invoca POST /api/generate com stream=false e retorna o texto gerado.
+// Barreira clinica: rejeita chamadas de ModHealthPsi com
+// contracts.ErrClinicalPrivacyViolation ANTES de qualquer requisicao de rede
+// (RF-PSI-01 a RF-PSI-06). Modelo vazio usa DefaultModel. Respeita ctx
+// (cancelamento/prazo, RNF-05) e e seguro para chamadas concorrentes.
 func (c *Client) Generate(ctx context.Context, req contracts.AIRequest) (string, error) {
 	if isClinicalCaller(req.CallerModule) {
 		return "", contracts.ErrClinicalPrivacyViolation
@@ -210,8 +241,11 @@ func (c *Client) Generate(ctx context.Context, req contracts.AIRequest) (string,
 	return parsed.Response, nil
 }
 
-// Embed invokes POST /api/embeddings.
-// Strictly rejects calls from ModHealthPsi before issuing any network request.
+// Embed invoca POST /api/embeddings e retorna o vetor de embedding do texto.
+// Barreira clinica: rejeita chamadas de ModHealthPsi com
+// contracts.ErrClinicalPrivacyViolation ANTES de qualquer requisicao de rede
+// (RF-PSI-01 a RF-PSI-06). Usa sempre o modelo de embedding do cliente e e
+// seguro para chamadas concorrentes.
 func (c *Client) Embed(ctx context.Context, caller contracts.ModuleID, text string) ([]float32, error) {
 	if isClinicalCaller(caller) {
 		return nil, contracts.ErrClinicalPrivacyViolation

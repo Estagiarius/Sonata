@@ -2,14 +2,19 @@ package core
 
 import "tui-workspace/internal/contracts"
 
-// Registry maintains the ordered list of workspace modules in memory across tab switches.
+// Registry mantém a lista ordenada dos módulos do workspace sempre viva em
+// memória durante toda a execução, garantindo alternância instantânea de abas
+// sem perda de estado de rolagem, filtros ou edição (RF-CORE-01).
 type Registry struct {
-	modules   []contracts.WorkspaceModule
+	// modules guarda os módulos registrados na ordem das abas (1..N).
+	modules []contracts.WorkspaceModule
+	// activeIdx armazena o índice base-0 do módulo atualmente focado (-1 se vazio).
 	activeIdx int
 }
 
-// NewRegistry creates a Registry initialized with the provided ordered modules.
-// Nil modules are ignored. If at least one module is present, index 0 is active.
+// NewRegistry cria um Registry inicializado com a sequência ordenada de
+// módulos informada. Entradas nil são descartadas; havendo ao menos um módulo,
+// o índice 0 inicia ativo (normalmente ModDashboard em Alt+1, RF-CORE-05).
 func NewRegistry(modules ...contracts.WorkspaceModule) *Registry {
 	list := make([]contracts.WorkspaceModule, 0, len(modules))
 	for _, m := range modules {
@@ -27,12 +32,13 @@ func NewRegistry(modules ...contracts.WorkspaceModule) *Registry {
 	}
 }
 
-// Count returns the total number of registered modules.
+// Count retorna a quantidade total de módulos registrados.
 func (r *Registry) Count() int {
 	return len(r.modules)
 }
 
-// ActiveIndex returns the index of the currently active module, or -1 if empty.
+// ActiveIndex retorna o índice base-0 do módulo ativo no momento, ou -1 se o
+// registro estiver vazio ou fora dos limites.
 func (r *Registry) ActiveIndex() int {
 	if len(r.modules) == 0 || r.activeIdx < 0 || r.activeIdx >= len(r.modules) {
 		return -1
@@ -40,7 +46,8 @@ func (r *Registry) ActiveIndex() int {
 	return r.activeIdx
 }
 
-// Active returns the currently active module, or nil if no modules are registered.
+// Active retorna a instância do módulo atualmente ativo, ou nil se não houver
+// módulos registrados.
 func (r *Registry) Active() contracts.WorkspaceModule {
 	idx := r.ActiveIndex()
 	if idx < 0 {
@@ -49,8 +56,10 @@ func (r *Registry) Active() contracts.WorkspaceModule {
 	return r.modules[idx]
 }
 
-// SwitchToIndex switches the active module to idx, returning previous and next modules
-// and whether the active module actually changed.
+// SwitchToIndex altera o módulo ativo para idx, devolvendo o módulo anterior,
+// o novo módulo e um booleano indicando se houve troca efetiva (RF-CORE-01).
+// Quando idx é inválido retorna (nil, nil, false); quando já está ativo retorna
+// changed=false para evitar reexecutar OnBlur/OnFocus desnecessariamente.
 func (r *Registry) SwitchToIndex(idx int) (prev, next contracts.WorkspaceModule, changed bool) {
 	if idx < 0 || idx >= len(r.modules) {
 		return nil, nil, false
@@ -63,7 +72,9 @@ func (r *Registry) SwitchToIndex(idx int) (prev, next contracts.WorkspaceModule,
 	return cur, r.modules[idx], true
 }
 
-// SwitchToID switches the active module to the first module matching id.
+// SwitchToID ativa o primeiro módulo cujo ID corresponda ao identificador
+// informado, usado por navegações programáticas como EvtNavigateModule e pela
+// Paleta de Comandos (RF-CORE-01, RF-CORE-02, RF-CORE-04).
 func (r *Registry) SwitchToID(id contracts.ModuleID) (prev, next contracts.WorkspaceModule, changed bool) {
 	idx := r.IndexByID(id)
 	if idx < 0 {
@@ -72,14 +83,16 @@ func (r *Registry) SwitchToID(id contracts.ModuleID) (prev, next contracts.Works
 	return r.SwitchToIndex(idx)
 }
 
-// All returns a shallow copy of the ordered module slice.
+// All devolve uma cópia rasa da fatia ordenada de módulos para evitar mutação
+// acidental da lista interna durante iterações em App.Update.
 func (r *Registry) All() []contracts.WorkspaceModule {
 	out := make([]contracts.WorkspaceModule, len(r.modules))
 	copy(out, r.modules)
 	return out
 }
 
-// IndexByID returns the 0-based index of the module matching id, or -1 if not found.
+// IndexByID busca o índice base-0 do módulo correspondente a id, ou retorna -1
+// caso não esteja registrado.
 func (r *Registry) IndexByID(id contracts.ModuleID) int {
 	for i, m := range r.modules {
 		if m.ID() == id {
@@ -89,7 +102,9 @@ func (r *Registry) IndexByID(id contracts.ModuleID) int {
 	return -1
 }
 
-// UpdateModule updates the stored module instance at idx in place.
+// UpdateModule substitui in-place a instância do módulo no índice idx após uma
+// transição de estado Update no ciclo TEA. Entradas nil ou índices inválidos são
+// ignorados com segurança.
 func (r *Registry) UpdateModule(idx int, mod contracts.WorkspaceModule) {
 	if mod == nil || idx < 0 || idx >= len(r.modules) {
 		return

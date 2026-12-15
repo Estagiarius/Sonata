@@ -15,20 +15,24 @@ import (
 	"tui-workspace/internal/ui"
 )
 
-// --- Thread-safe Mocks (strictly using contracts only) ---
+// --- Mocks thread-safe (utilizando exclusivamente contratos de internal/contracts) ---
 
+// testBus simula contracts.EventBus em memória com proteção de mutex para validar
+// publicação e assinatura de EvtVaultLocked e EvtHealthEnergyLogged.
 type testBus struct {
 	mu       sync.RWMutex
 	handlers map[contracts.EventTopic][]contracts.EventHandler
 	events   []contracts.DomainEvent
 }
 
+// newTestBus instancia um testBus vazio para testes unitários.
 func newTestBus() *testBus {
 	return &testBus{
 		handlers: make(map[contracts.EventTopic][]contracts.EventHandler),
 	}
 }
 
+// Subscribe registra um handler para o tópico informado sob proteção de mutex.
 func (b *testBus) Subscribe(topic contracts.EventTopic, handler contracts.EventHandler) {
 	if handler == nil {
 		return
@@ -38,6 +42,7 @@ func (b *testBus) Subscribe(topic contracts.EventTopic, handler contracts.EventH
 	b.mu.Unlock()
 }
 
+// Publish registra o evento emitido e dispara os handlers inscritos fora da seção crítica.
 func (b *testBus) Publish(event contracts.DomainEvent) {
 	if event.Timestamp.IsZero() {
 		event.Timestamp = time.Now()
@@ -56,6 +61,7 @@ func (b *testBus) Publish(event contracts.DomainEvent) {
 	}
 }
 
+// Events devolve uma cópia segura dos eventos publicados no barramento de teste.
 func (b *testBus) Events() []contracts.DomainEvent {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -64,6 +70,8 @@ func (b *testBus) Events() []contracts.DomainEvent {
 	return out
 }
 
+// mockVault simula contracts.ClinicalVault em memória com controle de disco,
+// senha mestre, auto-lock e contadores de chamadas para verificar isolamento.
 type mockVault struct {
 	mu           sync.Mutex
 	status       contracts.VaultStatus
@@ -80,6 +88,7 @@ type mockVault struct {
 	nextSessID   int64
 }
 
+// newMockVault cria um mockVault com pacientes e sessões fictícias no estado inicial informado.
 func newMockVault(status contracts.VaultStatus) *mockVault {
 	return &mockVault{
 		status:       status,
@@ -116,24 +125,28 @@ func newMockVault(status contracts.VaultStatus) *mockVault {
 	}
 }
 
+// Status retorna o estado atual simulado do cofre (VaultDiskMissing, VaultLocked ou VaultUnlocked).
 func (v *mockVault) Status() contracts.VaultStatus {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.status
 }
 
+// SetStatus altera o estado do mockVault para simular desmontagem ou auto-lock externo.
 func (v *mockVault) SetStatus(st contracts.VaultStatus) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.status = st
 }
 
+// MountPoint retorna o ponto de montagem simulado (/mnt/cofre_clinico).
 func (v *mockVault) MountPoint() string {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.mountPoint
 }
 
+// DeviceStatus retorna o rótulo do dispositivo de bloco ou "DESMONTADO" quando ausente.
 func (v *mockVault) DeviceStatus() string {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -143,12 +156,14 @@ func (v *mockVault) DeviceStatus() string {
 	return v.deviceStatus
 }
 
+// RemainingLockSeconds retorna os segundos simulados restantes até o auto-lock.
 func (v *mockVault) RemainingLockSeconds() int {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.lockSecs
 }
 
+// Unlock valida a senha mestre simulada e transita o cofre para VaultUnlocked.
 func (v *mockVault) Unlock(passphrase string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -162,6 +177,7 @@ func (v *mockVault) Unlock(passphrase string) error {
 	return nil
 }
 
+// Lock tranca o cofre simulado (quando montado) e incrementa lockCount.
 func (v *mockVault) Lock() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -171,30 +187,35 @@ func (v *mockVault) Lock() {
 	v.lockCount++
 }
 
+// TouchActivity contabiliza chamadas de renovação do temporizador de inatividade.
 func (v *mockVault) TouchActivity() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.touchCount++
 }
 
+// TouchCount informa quantas vezes TouchActivity foi invocado nos testes.
 func (v *mockVault) TouchCount() int {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.touchCount
 }
 
+// LockCount informa quantas vezes Lock foi invocado nos testes.
 func (v *mockVault) LockCount() int {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.lockCount
 }
 
+// ListPatCalls informa quantas vezes ListPatients foi consultado (deve ser 0 se bloqueado).
 func (v *mockVault) ListPatCalls() int {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.listPatCalls
 }
 
+// ListPatients retorna os pacientes apenas quando VaultUnlocked, falhando caso contrário.
 func (v *mockVault) ListPatients() ([]contracts.Patient, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -207,6 +228,7 @@ func (v *mockVault) ListPatients() ([]contracts.Patient, error) {
 	return out, nil
 }
 
+// CreatePatient cria um novo paciente por código quando o cofre simulado está aberto.
 func (v *mockVault) CreatePatient(codeAlias, status string) (contracts.Patient, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -224,6 +246,7 @@ func (v *mockVault) CreatePatient(codeAlias, status string) (contracts.Patient, 
 	return p, nil
 }
 
+// ListSessions retorna as sessões do paciente quando o cofre simulado está aberto.
 func (v *mockVault) ListSessions(patientID int64) ([]contracts.ClinicalSession, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -236,6 +259,7 @@ func (v *mockVault) ListSessions(patientID int64) ([]contracts.ClinicalSession, 
 	return out, nil
 }
 
+// SaveSession cria ou atualiza uma sessão clínica quando o cofre simulado está aberto.
 func (v *mockVault) SaveSession(s contracts.ClinicalSession) (contracts.ClinicalSession, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -262,12 +286,15 @@ func (v *mockVault) SaveSession(s contracts.ClinicalSession) (contracts.Clinical
 	return s, nil
 }
 
+// mockHealthStore simula contracts.PersonalHealthStore em memória para testes de
+// sparkline, energia e publicação de EvtHealthEnergyLogged (RF-PSI-05).
 type mockHealthStore struct {
 	mu     sync.Mutex
 	logs   []contracts.HealthPersonalLog
 	nextID int64
 }
 
+// newMockHealthStore inicializa o store simulado de saúde pessoal com histórico de 5 dias.
 func newMockHealthStore() *mockHealthStore {
 	return &mockHealthStore{
 		nextID: 10,
@@ -281,6 +308,7 @@ func newMockHealthStore() *mockHealthStore {
 	}
 }
 
+// UpsertHealthLog cria ou atualiza o registro diário correspondente à data informada.
 func (h *mockHealthStore) UpsertHealthLog(log contracts.HealthPersonalLog) (contracts.HealthPersonalLog, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -297,6 +325,7 @@ func (h *mockHealthStore) UpsertHealthLog(log contracts.HealthPersonalLog) (cont
 	return log, nil
 }
 
+// ListRecentHealthLogs retorna os últimos limit registros diários de saúde pessoal.
 func (h *mockHealthStore) ListRecentHealthLogs(limit int) ([]contracts.HealthPersonalLog, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -311,6 +340,7 @@ func (h *mockHealthStore) ListRecentHealthLogs(limit int) ([]contracts.HealthPer
 	return out, nil
 }
 
+// GetHealthLogByDate busca o registro de saúde pessoal para a data exata informada.
 func (h *mockHealthStore) GetHealthLogByDate(date string) (*contracts.HealthPersonalLog, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -323,8 +353,9 @@ func (h *mockHealthStore) GetHealthLogByDate(date string) (*contracts.HealthPers
 	return nil, nil
 }
 
-// --- Test Helpers ---
+// --- Helpers de Teste ---
 
+// newTestStyles carrega estilos TrueColor ou ANSI-16 isolados em diretório temporário.
 func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	t.Helper()
 	prev := lipgloss.ColorProfile()
@@ -346,10 +377,12 @@ func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	return ui.NewStyles(theme)
 }
 
+// fixedNow fornece data e hora fixas para tornar os testes determinísticos.
 func fixedNow() time.Time {
 	return time.Date(2026, 12, 14, 19, 25, 0, 0, time.UTC)
 }
 
+// runCmd executa recursivamente comandos e batches TEA gerados pelo módulo.
 func runCmd(t *testing.T, mod *Module, cmd tea.Cmd) {
 	t.Helper()
 	if cmd == nil {
@@ -373,12 +406,14 @@ func runCmd(t *testing.T, mod *Module, cmd tea.Cmd) {
 	}
 }
 
+// sendKey envia uma tecla ao módulo e processa integralmente os comandos retornados.
 func sendKey(t *testing.T, mod *Module, msg tea.KeyMsg) {
 	t.Helper()
 	_, cmd := mod.Update(msg)
 	runCmd(t, mod, cmd)
 }
 
+// typeRunes simula a digitação caractere a caractere de uma string no módulo.
 func typeRunes(t *testing.T, mod *Module, s string) {
 	t.Helper()
 	for _, r := range s {
@@ -390,6 +425,7 @@ func typeRunes(t *testing.T, mod *Module, s string) {
 	}
 }
 
+// assertViewContract verifica dimensões exatas, conformidade RNF-02 e quantidade de ContextualHints.
 func assertViewContract(t *testing.T, mod *Module, label string) {
 	t.Helper()
 	for _, dims := range [][2]int{{80, 24}, {100, 30}, {80, 22}, {100, 28}, {38, 12}} {
@@ -414,8 +450,10 @@ func assertViewContract(t *testing.T, mod *Module, label string) {
 	}
 }
 
-// --- Tests ---
+// --- Testes Unitários ---
 
+// TestContractsAndPrivacyBarrierConfig verifica por reflexão que Config omite
+// SearchRegistry e AIService (RF-PSI-06) e valida a identidade do módulo (Alt+4).
 func TestContractsAndPrivacyBarrierConfig(t *testing.T) {
 	cfgType := reflect.TypeOf(Config{})
 	for i := 0; i < cfgType.NumField(); i++ {
@@ -442,6 +480,8 @@ func TestContractsAndPrivacyBarrierConfig(t *testing.T) {
 	}
 }
 
+// TestEstadoADiskMissingAndPersonalOnlyIsolation valida modo fail-closed com disco
+// /mnt/cofre_clinico desmontado e acesso isolado a Minha Saúde Pessoal via 's' (RF-PSI-01, RF-PSI-05).
 func TestEstadoADiskMissingAndPersonalOnlyIsolation(t *testing.T) {
 	vault := newMockVault(contracts.VaultDiskMissing)
 	health := newMockHealthStore()
@@ -501,6 +541,8 @@ func TestEstadoADiskMissingAndPersonalOnlyIsolation(t *testing.T) {
 	}
 }
 
+// TestEstadoAUnlockTransitionToEstadoBAndPasswordZeroing valida máscara da senha mestre,
+// zeragem imediata do buffer ao enviar e transição assíncrona do Estado A para o Estado B (RF-PSI-02, RF-PSI-03).
 func TestEstadoAUnlockTransitionToEstadoBAndPasswordZeroing(t *testing.T) {
 	vault := newMockVault(contracts.VaultLocked)
 	health := newMockHealthStore()
@@ -584,6 +626,9 @@ func TestEstadoAUnlockTransitionToEstadoBAndPasswordZeroing(t *testing.T) {
 	}
 }
 
+// TestEstadoBClinicalWorkflowsAndZenWrapping valida cadastro por código, criação de
+// sessões, alternância de comparecimento, edição Markdown com quebra editorial em
+// 78 colunas (Modo Zen) e renovação de TouchActivity durante o uso clínico (RF-PSI-03, RF-PSI-04).
 func TestEstadoBClinicalWorkflowsAndZenWrapping(t *testing.T) {
 	vault := newMockVault(contracts.VaultUnlocked)
 	health := newMockHealthStore()
@@ -689,6 +734,9 @@ func TestEstadoBClinicalWorkflowsAndZenWrapping(t *testing.T) {
 	}
 }
 
+// TestCtrlLAndEvtVaultLockedAndExternalLockWipeMemory verifica bloqueio manual via
+// Ctrl+L, reação thread-safe a EvtVaultLocked, detecção silenciosa de auto-lock
+// e descarte de mensagens assíncronas tardias sem vazar dados clínicos (RF-PSI-03).
 func TestCtrlLAndEvtVaultLockedAndExternalLockWipeMemory(t *testing.T) {
 	vault := newMockVault(contracts.VaultUnlocked)
 	health := newMockHealthStore()
@@ -786,6 +834,9 @@ func TestCtrlLAndEvtVaultLockedAndExternalLockWipeMemory(t *testing.T) {
 	}
 }
 
+// TestPersonalHealthFormPublishesEvtHealthEnergyLogged valida o submódulo Minha
+// Saúde Pessoal em perfil ANSI-16, captura de texto em Notas, persistência em
+// PersonalHealthStore, emissão de EvtHealthEnergyLogged e atualização de sparkline (RF-PSI-05, RNF-01).
 func TestPersonalHealthFormPublishesEvtHealthEnergyLogged(t *testing.T) {
 	vault := newMockVault(contracts.VaultUnlocked)
 	health := newMockHealthStore()

@@ -19,8 +19,10 @@ import (
 	"tui-workspace/internal/ui"
 )
 
-// --- Mocks ---
+// --- Mocks para testes unitários do módulo Programação ---
 
+// mockCodingStore simula contracts.CodingStore em memória protegida por mutex para
+// validar criação, movimentação, remoção de cards Kanban e busca/gravação de snippets (RF-DEV-01, RF-DEV-04).
 type mockCodingStore struct {
 	mu          sync.Mutex
 	nextCardID  int64
@@ -33,6 +35,7 @@ type mockCodingStore struct {
 	listQueries []string
 }
 
+// newMockCodingStore inicializa um mockCodingStore com contadores de ID separados para cards e snippets.
 func newMockCodingStore() *mockCodingStore {
 	return &mockCodingStore{
 		nextCardID: 100,
@@ -40,6 +43,7 @@ func newMockCodingStore() *mockCodingStore {
 	}
 }
 
+// ListDevCards devolve uma cópia segura dos cards armazenados em memória.
 func (s *mockCodingStore) ListDevCards() ([]contracts.DevCard, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -48,6 +52,7 @@ func (s *mockCodingStore) ListDevCards() ([]contracts.DevCard, error) {
 	return out, nil
 }
 
+// SaveDevCard insere ou atualiza um card no mock atribuindo ID quando necessário e registrando histórico.
 func (s *mockCodingStore) SaveDevCard(card contracts.DevCard) (contracts.DevCard, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -70,6 +75,7 @@ func (s *mockCodingStore) SaveDevCard(card contracts.DevCard) (contracts.DevCard
 	return card, nil
 }
 
+// DeleteDevCard registra o ID removido e exclui o card correspondente da fatia em memória.
 func (s *mockCodingStore) DeleteDevCard(id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -83,6 +89,7 @@ func (s *mockCodingStore) DeleteDevCard(id int64) error {
 	return nil
 }
 
+// ListSnippets filtra snippets por título, linguagem, código ou tags simulando busca lexical.
 func (s *mockCodingStore) ListSnippets(query string) ([]contracts.CodeSnippet, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -101,6 +108,7 @@ func (s *mockCodingStore) ListSnippets(query string) ([]contracts.CodeSnippet, e
 	return out, nil
 }
 
+// SaveSnippet insere no topo ou atualiza um snippet existente e guarda histórico de gravações.
 func (s *mockCodingStore) SaveSnippet(sn contracts.CodeSnippet) (contracts.CodeSnippet, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -123,6 +131,7 @@ func (s *mockCodingStore) SaveSnippet(sn contracts.CodeSnippet) (contracts.CodeS
 	return sn, nil
 }
 
+// DeleteSnippet remove o snippet pelo ID no repositório simulado.
 func (s *mockCodingStore) DeleteSnippet(id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -135,15 +144,18 @@ func (s *mockCodingStore) DeleteSnippet(id int64) error {
 	return nil
 }
 
+// mockSearchRegistry simula contracts.SearchRegistry em memória para validar indexação global (RF-CORE-02).
 type mockSearchRegistry struct {
 	mu    sync.Mutex
 	items map[string]contracts.SearchItem
 }
 
+// newMockSearchRegistry constrói um mockSearchRegistry com mapa inicializado.
 func newMockSearchRegistry() *mockSearchRegistry {
 	return &mockSearchRegistry{items: make(map[string]contracts.SearchItem)}
 }
 
+// Upsert insere ou atualiza item no índice de busca simulado.
 func (r *mockSearchRegistry) Upsert(item contracts.SearchItem) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -151,6 +163,7 @@ func (r *mockSearchRegistry) Upsert(item contracts.SearchItem) error {
 	return nil
 }
 
+// Delete remove um item indexado pelo identificador.
 func (r *mockSearchRegistry) Delete(id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -158,6 +171,7 @@ func (r *mockSearchRegistry) Delete(id string) error {
 	return nil
 }
 
+// Query busca por substring em título e snippet dentro do índice simulado.
 func (r *mockSearchRegistry) Query(text string, limit int) ([]contracts.SearchItem, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -170,33 +184,42 @@ func (r *mockSearchRegistry) Query(text string, limit int) ([]contracts.SearchIt
 	return out, nil
 }
 
+// mockLinkGraph simula contracts.LinkGraph em memória para vínculos cruzados (RF-CORE-03).
 type mockLinkGraph struct {
 	mu    sync.Mutex
 	links map[string][]contracts.SearchItem
 }
 
+// Link satisfaz contracts.LinkGraph sem persistência nos testes do módulo.
 func (g *mockLinkGraph) Link(sourceType, sourceID, targetType, targetID string) error {
 	return nil
 }
+
+// LinkWithRelation satisfaz vínculos rotulados no mock de grafo cruzado.
 func (g *mockLinkGraph) LinkWithRelation(sourceType, sourceID, targetType, targetID, relation string) error {
 	return nil
 }
+
+// GetLinks devolve os vínculos simulados para a chave entityType:entityID.
 func (g *mockLinkGraph) GetLinks(entityType, entityID string) ([]contracts.SearchItem, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.links[entityType+":"+entityID], nil
 }
 
+// mockEventBus simula contracts.EventBus com disparo síncrono de handlers para testes (RF-CORE-04).
 type mockEventBus struct {
 	mu       sync.Mutex
 	handlers map[contracts.EventTopic][]contracts.EventHandler
 	events   []contracts.DomainEvent
 }
 
+// newMockEventBus inicializa um mockEventBus pronto para assinaturas e publicações.
 func newMockEventBus() *mockEventBus {
 	return &mockEventBus{handlers: make(map[contracts.EventTopic][]contracts.EventHandler)}
 }
 
+// Publish registra ev e notifica os handlers inscritos fora da seção crítica.
 func (b *mockEventBus) Publish(ev contracts.DomainEvent) {
 	b.mu.Lock()
 	b.events = append(b.events, ev)
@@ -207,14 +230,16 @@ func (b *mockEventBus) Publish(ev contracts.DomainEvent) {
 	}
 }
 
+// Subscribe registra handler para o tópico informado no barramento simulado.
 func (b *mockEventBus) Subscribe(topic contracts.EventTopic, handler contracts.EventHandler) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.handlers[topic] = append(b.handlers[topic], handler)
 }
 
-// --- Test Helpers ---
+// --- Helpers de teste ---
 
+// newTestStyles cria estilos Lipgloss configurados para TrueColor ou fallback ANSI 16 (RNF-01).
 func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	t.Helper()
 	prev := lipgloss.ColorProfile()
@@ -234,6 +259,7 @@ func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	return ui.NewStyles(theme)
 }
 
+// runCmd executa comandos TEA (incluindo tea.BatchMsg e follow-up de profundidade limitada) sobre m.
 func runCmd(t *testing.T, m *Module, cmd tea.Cmd) {
 	t.Helper()
 	if cmd == nil {
@@ -251,7 +277,7 @@ func runCmd(t *testing.T, m *Module, cmd tea.Cmd) {
 	}
 	_, nextCmd := m.Update(msg)
 	if nextCmd != nil {
-		// Drain follow-up commands cleanly (avoiding infinite loops, bounded depth).
+		// Drena comandos encadeados com profundidade limitada para evitar loops infinitos.
 		follow := nextCmd()
 		if follow != nil {
 			if subBatch, ok := follow.(tea.BatchMsg); ok {
@@ -269,12 +295,14 @@ func runCmd(t *testing.T, m *Module, cmd tea.Cmd) {
 	}
 }
 
+// sendKey envia msg ao método Update de m e drena eventuais comandos assíncronos gerados.
 func sendKey(t *testing.T, m *Module, msg tea.KeyMsg) {
 	t.Helper()
 	_, cmd := m.Update(msg)
 	runCmd(t, m, cmd)
 }
 
+// typeString simula a digitação caractere por caractere de s no módulo m.
 func typeString(t *testing.T, m *Module, s string) {
 	t.Helper()
 	for _, r := range s {
@@ -288,6 +316,7 @@ func typeString(t *testing.T, m *Module, s string) {
 	}
 }
 
+// assertExactDimensionsAndRNF02 verifica conformidade estrita com RNF-02 e dimensões exatas wantW x wantH (RNF-04).
 func assertExactDimensionsAndRNF02(t *testing.T, rendered string, wantW, wantH int) {
 	t.Helper()
 	if err := ui.ValidateRNF02(rendered); err != nil {
@@ -304,8 +333,9 @@ func assertExactDimensionsAndRNF02(t *testing.T, rendered string, wantW, wantH i
 	}
 }
 
-// --- Tests ---
+// --- Suíte de testes ---
 
+// TestModuleInterfacesAndMetadata valida metadados, sub-abas, dicas iniciais e implementação das interfaces de contracts.
 func TestModuleInterfacesAndMetadata(t *testing.T) {
 	m := New(Config{Styles: newTestStyles(t, false)})
 
@@ -337,6 +367,9 @@ func TestModuleInterfacesAndMetadata(t *testing.T) {
 	}
 }
 
+// TestKanbanNavigationAndMoveHL valida carregamento, navegação j/k/h/l,
+// movimentação H/L/Shift+Setas, persistência na CodingStore, janela deslizante
+// em 80x24 e criação de card pelo modal 'n' (RF-DEV-01, RNF-02, RNF-04).
 func TestKanbanNavigationAndMoveHL(t *testing.T) {
 	store := newMockCodingStore()
 	store.cards = []contracts.DevCard{
@@ -357,15 +390,14 @@ func TestKanbanNavigationAndMoveHL(t *testing.T) {
 		t.Fatalf("expected 3 loaded cards, got %d", len(m.cards))
 	}
 
-	// Initially on column 0 (BACKLOG), row 0 ("Suporte .ics").
-	// Move down to row 1 ("Exportar PDF") with j.
+	// Inicialmente na coluna 0 (BACKLOG), linha 0 ("Suporte .ics"); desce para a linha 1 ("Exportar PDF") com j.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	sel, ok := m.selectedCard()
 	if !ok || sel.ID != 2 {
 		t.Fatalf("expected card ID 2 after 'j', got %+v (ok=%v)", sel, ok)
 	}
 
-	// Move card right with 'L' -> column 1 (FOCUS) and persist via CodingStore.
+	// Move o card para a direita com 'L' -> coluna 1 (FOCUS) e persiste via CodingStore.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'L'}})
 	if m.activeCol != 1 {
 		t.Fatalf("expected activeCol=1 after 'L', got %d", m.activeCol)
@@ -382,7 +414,7 @@ func TestKanbanNavigationAndMoveHL(t *testing.T) {
 	}
 	store.mu.Unlock()
 
-	// Move right again with shift+right -> REVIEW, then left with 'H' -> FOCUS.
+	// Move novamente à direita com Shift+Right -> REVIEW e retorna com 'H' -> FOCUS.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyShiftRight})
 	if m.activeCol != 2 {
 		t.Fatalf("expected activeCol=2 after Shift+Right, got %d", m.activeCol)
@@ -392,7 +424,7 @@ func TestKanbanNavigationAndMoveHL(t *testing.T) {
 		t.Fatalf("expected activeCol=1 after 'H', got %d", m.activeCol)
 	}
 
-	// Move right with 'L' twice to DONE (col 3), verify card appears in View(80, 24) sliding window.
+	// Move duas vezes com 'L' até DONE (col 3) e valida exibição na janela deslizante 80x24.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'L'}})
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'L'}})
 	if m.activeCol != 3 {
@@ -404,8 +436,8 @@ func TestKanbanNavigationAndMoveHL(t *testing.T) {
 		t.Fatalf("expected CONCLUIDO column visible on 80x24 when col 3 active:\n%s", ui.StripANSI(v80))
 	}
 
-	// Test creating new card via 'n' modal.
-	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}}) // col 2
+	// Testa criação de novo card via modal 'n'.
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}}) // coluna 2
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
 	if !m.IsCapturingText() || m.modal != modalNewCard {
 		t.Fatalf("expected modalNewCard to capture text")
@@ -426,6 +458,8 @@ func TestKanbanNavigationAndMoveHL(t *testing.T) {
 	}
 }
 
+// TestContextSnapshotSaveAndHeadlessEditor valida preenchimento e persistência JSON
+// do Context Snapshot ('s') além da degradação segura de 'o' quando $EDITOR está vazio (RF-DEV-02, RNF-06).
 func TestContextSnapshotSaveAndHeadlessEditor(t *testing.T) {
 	repoDir := t.TempDir()
 	store := newMockCodingStore()
@@ -439,19 +473,19 @@ func TestContextSnapshotSaveAndHeadlessEditor(t *testing.T) {
 	})
 	runCmd(t, m, m.Init())
 
-	// Select FOCUS column (col 1).
+	// Seleciona a coluna FOCUS (col 1).
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
-	// Open Context Snapshot modal with 's'.
+	// Abre o modal de Context Snapshot com 's'.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
 	if m.modal != modalSnapshot || !m.IsCapturingText() {
 		t.Fatalf("expected modalSnapshot open and capturing text")
 	}
 
-	// Validate modal RNF-02 and exact dimensions while open.
+	// Valida RNF-02 e dimensões exatas com o modal aberto.
 	modalView := m.View(80, 24)
 	assertExactDimensionsAndRNF02(t, modalView, 80, 24)
 
-	// Navigate fields with Tab: Dir(0) -> Branch(1) -> File(2) -> Line(3) -> NextStep(4).
+	// Navega pelos campos com Tab: Dir(0) -> Branch(1) -> File(2) -> Line(3) -> NextStep(4).
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
 	typeString(t, m, "feat/wal-mode")
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
@@ -466,7 +500,7 @@ func TestContextSnapshotSaveAndHeadlessEditor(t *testing.T) {
 		t.Fatalf("expected modalSnapshot to close on Enter from last field")
 	}
 
-	// Verify ContextSnapshotJSON saved in CodingStore.
+	// Verifica ContextSnapshotJSON persistido na CodingStore.
 	cards, _ := store.ListDevCards()
 	if len(cards) != 1 {
 		t.Fatalf("expected 1 card, got %d", len(cards))
@@ -482,7 +516,7 @@ func TestContextSnapshotSaveAndHeadlessEditor(t *testing.T) {
 		t.Fatalf("expected non-zero SavedAt")
 	}
 
-	// Verify rendered view shows Context Snapshot details.
+	// Verifica que a visão renderizada exibe os dados do Context Snapshot.
 	boardView := ui.StripANSI(m.View(100, 30))
 	for _, want := range []string{"CONTEXT SNAPSHOT (RETOMADA RAPIDA)", "feat/wal-mode", "internal/infra/db/sqlite.go:84", "Adicionar PRAGMA busy_timeout"} {
 		if !strings.Contains(boardView, want) {
@@ -490,7 +524,7 @@ func TestContextSnapshotSaveAndHeadlessEditor(t *testing.T) {
 		}
 	}
 
-	// Test 'o' in headless environment ($EDITOR empty) returns safe feedback without crash.
+	// Testa 'o' em ambiente headless ($EDITOR vazio) garantindo feedback seguro sem panic.
 	t.Setenv("EDITOR", "")
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'o'}})
 	if !strings.Contains(m.statusMsg, "$EDITOR") {
@@ -498,6 +532,9 @@ func TestContextSnapshotSaveAndHeadlessEditor(t *testing.T) {
 	}
 }
 
+// TestOfflineCheatSheetsAndGracefulManualsAndSnippets verifica consulta rápida '/',
+// os 5 cheat sheets embutidos, degradação quando man/tldr faltam no PATH, cópia OSC 52
+// e criação/leitura Zen de snippets (RF-DEV-03, RF-DEV-04, RNF-06).
 func TestOfflineCheatSheetsAndGracefulManualsAndSnippets(t *testing.T) {
 	store := newMockCodingStore()
 	store.snippets = []contracts.CodeSnippet{
@@ -522,7 +559,7 @@ func TestOfflineCheatSheetsAndGracefulManualsAndSnippets(t *testing.T) {
 	m.clipboardOut = &oscOut
 	runCmd(t, m, m.Init())
 
-	// Switch to Sub-tab 1 Quick Lookup via '/'.
+	// Ativa a busca rápida no Board via '/'.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 	if !m.IsCapturingText() {
 		t.Fatalf("expected IsCapturingText() true during Board quick lookup")
@@ -534,13 +571,13 @@ func TestOfflineCheatSheetsAndGracefulManualsAndSnippets(t *testing.T) {
 	}
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Switch to Sub-tab 2 [2] Manuais/TLDR & Snippets.
+	// Alterna para a sub-aba 2 [2] Manuais/TLDR & Snippets.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
 	if m.subTab != subTabManuals {
 		t.Fatalf("expected subTabManuals after '2', got %v", m.subTab)
 	}
 
-	// Verify all 5 required offline cheat sheet categories exist (Git, Linux/Bash, SQL/SQLite, Go, Python).
+	// Confirma presença das 5 categorias obrigatórias de cheat sheets offline (Git, Linux/Bash, SQL/SQLite, Go, Python).
 	for _, query := range []string{"rebase", "journalctl", "PRAGMA", "goroutine", "dataclass"} {
 		matches := m.filterCheatSheets(query)
 		if len(matches) == 0 {
@@ -548,7 +585,7 @@ func TestOfflineCheatSheetsAndGracefulManualsAndSnippets(t *testing.T) {
 		}
 	}
 
-	// Filter via '/' in Manuals mode.
+	// Filtra via '/' no modo Manuais.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 	typeString(t, m, "python")
 	vPy := ui.StripANSI(m.View(100, 30))
@@ -557,7 +594,7 @@ func TestOfflineCheatSheetsAndGracefulManualsAndSnippets(t *testing.T) {
 	}
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Test graceful degradation when 'man' and 'tldr' are missing from PATH.
+	// Testa degradação graciosa quando 'man' e 'tldr' não existem no PATH.
 	t.Setenv("PATH", t.TempDir())
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlU})
@@ -569,14 +606,14 @@ func TestOfflineCheatSheetsAndGracefulManualsAndSnippets(t *testing.T) {
 		t.Fatalf("expected graceful degradation message when man/tldr unavailable:\n%s", ui.StripANSI(vMissing))
 	}
 
-	// Clear filter with Esc and switch with Tab to Cofre de Snippets.
+	// Limpa filtro com Esc e alterna com Tab para o Cofre de Snippets.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
 	if m.manualTabMode != manualsModeSnippets {
 		t.Fatalf("expected manualsModeSnippets after Tab")
 	}
 
-	// Copy selected snippet with 'y' -> with empty PATH (no wl-copy/xclip), must emit OSC 52!
+	// Copia snippet selecionado com 'y' -> sem wl-copy/xclip no PATH, deve emitir sequência OSC 52.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	wantB64 := base64.StdEncoding.EncodeToString([]byte("PRAGMA journal_mode=WAL;\nPRAGMA busy_timeout=5000;"))
 	wantOSC := "\x1b]52;c;" + wantB64 + "\x07"
@@ -587,18 +624,18 @@ func TestOfflineCheatSheetsAndGracefulManualsAndSnippets(t *testing.T) {
 		t.Fatalf("expected OSC 52 confirmation in statusMsg, got %q", m.statusMsg)
 	}
 
-	// Create a new snippet via 'a' modal and verify CodingStore persistence.
+	// Cria um novo snippet pelo modal 'a' e valida persistência na CodingStore.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
 	if m.modal != modalNewSnippet {
 		t.Fatalf("expected modalNewSnippet")
 	}
 	typeString(t, m, "Go Timeout")
-	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab}) // Lang (default "go")
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab}) // Linguagem (padrão "go")
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab}) // Tags
 	typeString(t, m, "go, context")
-	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab}) // Summary
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab}) // Resumo
 	typeString(t, m, "Context com timeout")
-	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab}) // Code
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab}) // Código
 	typeString(t, m, "ctx, cancel := context.WithTimeout(ctx, time.Second)")
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlS})
 
@@ -612,14 +649,16 @@ func TestOfflineCheatSheetsAndGracefulManualsAndSnippets(t *testing.T) {
 		t.Fatalf("expected 1 saved snippet in store, got %d", savedCount)
 	}
 
-	// Toggle Zen full-width reader and verify dimensions.
+	// Alterna leitor Zen em largura total ('z') e verifica dimensões exatas.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
 	vZen := m.View(100, 30)
 	assertExactDimensionsAndRNF02(t, vZen, 100, 30)
 }
 
+// TestGitReposScanAndPorcelainParsing testa o parser porcelain v1 (branch, ahead/behind,
+// detached HEAD) e o escaneamento real de repositório Git aninhado até nível 2 (RF-DEV-05).
 func TestGitReposScanAndPorcelainParsing(t *testing.T) {
-	// Unit tests for porcelain v1 branch & ahead/behind parsing.
+	// Testes unitários do parseamento porcelain v1 de branch e ahead/behind.
 	sample := "## feat/bus...origin/feat/bus [ahead 3, behind 2]\n M a.go\nA  b.go\n?? c.txt\n"
 	parsed := parseGitStatusPorcelain(sample)
 	if parsed.Branch != "feat/bus" || parsed.Upstream != "origin/feat/bus" {
@@ -634,7 +673,7 @@ func TestGitReposScanAndPorcelainParsing(t *testing.T) {
 		t.Fatalf("expected detached branch, got %q", detached.Branch)
 	}
 
-	// Integration test with real temporary git repo nested 2 levels under root.
+	// Teste de integração com repositório Git temporário aninhado 2 níveis abaixo de root.
 	root := t.TempDir()
 	nestedRepo := filepath.Join(root, "org", "demo-repo")
 	if err := os.MkdirAll(nestedRepo, 0o755); err != nil {
@@ -675,6 +714,8 @@ func TestGitReposScanAndPorcelainParsing(t *testing.T) {
 	}
 }
 
+// TestViewsAllSizesAndModesRNF02 valida ingestão de captura rápida [DEV] via EventBus
+// e garante dimensões exatas e conformidade RNF-02 em TrueColor e ANSI 16 (RNF-01, RNF-04).
 func TestViewsAllSizesAndModesRNF02(t *testing.T) {
 	store := newMockCodingStore()
 	store.cards = []contracts.DevCard{
@@ -698,7 +739,7 @@ func TestViewsAllSizesAndModesRNF02(t *testing.T) {
 		})
 		runCmd(t, m, m.Init())
 
-		// Trigger EventBus quick capture for DEV to verify thread-safe bus ingestion.
+		// Dispara captura rápida para DEV no EventBus validando ingestão thread-safe.
 		bus.Publish(contracts.DomainEvent{
 			Topic:     contracts.EvtQuickCaptureCreated,
 			Source:    contracts.ModTDAH,
@@ -709,28 +750,28 @@ func TestViewsAllSizesAndModesRNF02(t *testing.T) {
 				Context: contracts.CtxDEV,
 			},
 		})
-		sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}}) // drains pending bus events
+		sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}}) // drena eventos pendentes do barramento
 
 		for _, size := range [][2]int{{80, 24}, {80, 22}, {100, 30}, {100, 28}} {
 			w, h := size[0], size[1]
 
-			// Sub-tab 1: Board
+			// Sub-aba 1: Board
 			sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
 			assertExactDimensionsAndRNF02(t, m.View(w, h), w, h)
 
-			// Sub-tab 2: Manuals & Snippets
+			// Sub-aba 2: Manuais e Snippets
 			sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
 			assertExactDimensionsAndRNF02(t, m.View(w, h), w, h)
 			sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
 			assertExactDimensionsAndRNF02(t, m.View(w, h), w, h)
 			sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
 
-			// Sub-tab 3: Repos
+			// Sub-aba 3: Repos
 			sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
 			assertExactDimensionsAndRNF02(t, m.View(w, h), w, h)
 		}
 
-		// Degenerate tiny / zero sizes must never panic.
+		// Dimensões mínimas ou nulas nunca devem causar panic.
 		if got := m.View(0, 0); got != "" {
 			t.Fatalf("expected empty view for 0x0, got %q", got)
 		}
@@ -738,18 +779,20 @@ func TestViewsAllSizesAndModesRNF02(t *testing.T) {
 	}
 }
 
+// TestClipboardToolsMockManualsAndSnapshotBranchAutoDetect valida detecção automática
+// de branch no Context Snapshot, limpeza de overstrikes groff em man simulado e cópia via wl-copy (RF-DEV-02 a RF-DEV-04).
 func TestClipboardToolsMockManualsAndSnapshotBranchAutoDetect(t *testing.T) {
 	binDir := t.TempDir()
 	copiedFile := filepath.Join(binDir, "copied.txt")
 
-	// Fake wl-copy that writes stdin to copiedFile.
+	// Binário simulado wl-copy que grava stdin em copiedFile.
 	wlCopyPath := filepath.Join(binDir, "wl-copy")
 	wlScript := "#!/bin/sh\ncat > " + copiedFile + "\n"
 	if err := os.WriteFile(wlCopyPath, []byte(wlScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	// Fake man that outputs groff overstrikes and non-ASCII punctuation.
+	// Binário simulado man que emite overstrikes groff e pontuação não ASCII.
 	manPath := filepath.Join(binDir, "man")
 	manScript := "#!/bin/sh\nprintf 'N\\bNA\\bAM\\bME\\bE\\n    sqlite3 ‐ CLI — test\\n'\n"
 	if err := os.WriteFile(manPath, []byte(manScript), 0o755); err != nil {
@@ -758,7 +801,7 @@ func TestClipboardToolsMockManualsAndSnapshotBranchAutoDetect(t *testing.T) {
 
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
-	// Create a real git repo on branch feat/snap-auto.
+	// Cria repositório Git real na branch feat/snap-auto.
 	repoDir := t.TempDir()
 	if out, err := exec.Command("git", "-C", repoDir, "init", "-b", "feat/snap-auto").CombinedOutput(); err != nil {
 		t.Fatalf("git init failed: %v (%s)", err, string(out))
@@ -779,14 +822,14 @@ func TestClipboardToolsMockManualsAndSnapshotBranchAutoDetect(t *testing.T) {
 	})
 	runCmd(t, m, m.Init())
 
-	// Press 's' -> async detectBranchCmd fills empty Branch in Snapshot modal!
+	// Pressiona 's' -> detectBranchCmd assíncrono preenche Branch vazia no modal de Snapshot.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
 	if m.snapBranch.Value() != "feat/snap-auto" {
 		t.Fatalf("expected auto-detected branch 'feat/snap-auto', got %q", m.snapBranch.Value())
 	}
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Switch to Sub-tab 2, test mock man output overstrike cleaning + RNF-02.
+	// Alterna para Sub-aba 2 e testa limpeza de overstrikes groff + conformidade RNF-02.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 	typeString(t, m, "sqlite3")
@@ -797,7 +840,7 @@ func TestClipboardToolsMockManualsAndSnapshotBranchAutoDetect(t *testing.T) {
 		t.Fatalf("expected cleaned groff overstrike 'NAME' in manual view:\n%s", ui.StripANSI(vMan))
 	}
 
-	// Switch to Snippets and copy via fake wl-copy.
+	// Alterna para Snippets e copia via wl-copy simulado.
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
 	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})

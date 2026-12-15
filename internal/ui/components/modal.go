@@ -9,8 +9,11 @@ import (
 	"tui-workspace/internal/ui"
 )
 
-// OverlayModal dims background across termWidth x termHeight and overlays a centered
-// double-bordered modal box of width modalWidth without corrupting layout alignment.
+// OverlayModal esmaece (Dimmed) o background ao longo de termWidth x termHeight
+// e sobrepõe uma caixa modal centralizada com borda dupla (╔═╗╚═╝, via RenderCard)
+// de largura modalWidth, preservando o alinhamento exato de colunas e linhas
+// (Seção 4.3, RNF-02, RNF-04). Utilizado pelos fluxos globais Paleta de Comandos
+// Ctrl+K (RF-CORE-02), Captura Rápida TDAH Ctrl+Space (RF-TDAH-01) e ajuda (?).
 func OverlayModal(styles *ui.Styles, background string, title string, body string, termWidth, termHeight, modalWidth int) string {
 	styles = ensureStyles(styles)
 	if termWidth <= 0 || termHeight <= 0 {
@@ -30,7 +33,7 @@ func OverlayModal(styles *ui.Styles, background string, title string, body strin
 		modalWidth = min(4, termWidth)
 	}
 
-	// Prepare dimmed plain background lines of exact width termWidth and count termHeight.
+	// Prepara as linhas de fundo sem escapes ANSI antigos, com largura exata termWidth e altura termHeight.
 	rawBg := normalizeLines(background)
 	bgPlain := make([]string, termHeight)
 	for y := 0; y < termHeight; y++ {
@@ -41,7 +44,7 @@ func OverlayModal(styles *ui.Styles, background string, title string, body strin
 		bgPlain[y] = padRightCells(plain, termWidth)
 	}
 
-	// Word-wrap modal body to fit inside modalWidth (1 border + 1 pad on each side = 4 cells).
+	// Quebra o corpo do modal respeitando a largura interna (1 borda + 1 padding de cada lado = 4 células).
 	innerModalWidth := modalWidth - 4
 	if innerModalWidth < 1 {
 		innerModalWidth = 1

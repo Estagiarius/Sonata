@@ -11,6 +11,8 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// saveMaterialCmd persiste um material didático no TeachingStore de forma assíncrona
+// e o indexa no SearchRegistry global para reuso entre semestres (RF-DOC-05, RNF-05).
 func (m *Module) saveMaterialCmd(mat contracts.TeachingMaterial) tea.Cmd {
 	store := m.teaching
 	search := m.search
@@ -48,6 +50,7 @@ func (m *Module) saveMaterialCmd(mat contracts.TeachingMaterial) tea.Cmd {
 	}
 }
 
+// handleMaterialsKey processa navegação vertical e abertura do modal de cadastro na sub-aba [4] Materiais (RF-DOC-05).
 func (m *Module) handleMaterialsKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.String() {
 	case "j", "down":
@@ -64,6 +67,7 @@ func (m *Module) handleMaterialsKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// openAddMaterialModal prepara e abre o modal de catalogação de novo material didático (RF-DOC-05).
 func (m *Module) openAddMaterialModal() {
 	m.modal = modalAddMaterial
 	m.modalField = 0
@@ -73,6 +77,7 @@ func (m *Module) openAddMaterialModal() {
 	m.focusAddMaterialField(0)
 }
 
+// focusAddMaterialField alterna o foco entre título, caminho e tags no modal de material.
 func (m *Module) focusAddMaterialField(idx int) {
 	m.modalField = ((idx % 3) + 3) % 3
 	inputs := []*lineInput{
@@ -89,6 +94,7 @@ func (m *Module) focusAddMaterialField(idx int) {
 	}
 }
 
+// handleAddMaterialModalKey gerencia a entrada por teclado no modal de novo material didático (RNF-03).
 func (m *Module) handleAddMaterialModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -115,6 +121,7 @@ func (m *Module) handleAddMaterialModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// submitAddMaterial valida o título, normaliza tags separadas por vírgula e agenda saveMaterialCmd (RF-DOC-05).
 func (m *Module) submitAddMaterial() tea.Cmd {
 	title := sanitizeRNF02(strings.TrimSpace(m.matTitleInput.Value()))
 	if title == "" {
@@ -143,6 +150,7 @@ func (m *Module) submitAddMaterial() tea.Cmd {
 	return m.saveMaterialCmd(mat)
 }
 
+// renderAddMaterialModalBody renderiza os campos do modal de cadastro de material didático conforme RNF-02.
 func (m *Module) renderAddMaterialModalBody(contentWidth int) string {
 	lines := []string{
 		m.styles.TextSecondary.Render(components.Truncate("Disciplina: "+m.selectedSubjectLabel(), contentWidth)),
@@ -156,6 +164,8 @@ func (m *Module) renderAddMaterialModalBody(contentWidth int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderMateriaisView renderiza a sub-aba [4] Materiais com lista paginada da disciplina ativa,
+// caminho do arquivo e tags do item selecionado (RF-DOC-05, RNF-02).
 func (m *Module) renderMateriaisView(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""

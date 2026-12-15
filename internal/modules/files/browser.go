@@ -15,6 +15,7 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// loadDirCmd executa a leitura assíncrona de diretório via tea.Cmd para não travar o loop da UI (RF-ARQ-01, RNF-05).
 func loadDirCmd(pane focusZone, dir string, seq uint64, pendingFocus string) tea.Cmd {
 	cleanDir := filepath.Clean(dir)
 	return func() tea.Msg {
@@ -34,6 +35,8 @@ func loadDirCmd(pane focusZone, dir string, seq uint64, pendingFocus string) tea
 	}
 }
 
+// readDirectoryEntries lista entradas do diretório ordenando diretórios antes de arquivos
+// (sem distinção de maiúsculas/minúsculas), incluindo ".." fora da raiz e resolvendo symlinks.
 func readDirectoryEntries(dir string) ([]fileEntry, error) {
 	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
@@ -106,6 +109,7 @@ func readDirectoryEntries(dir string) ([]fileEntry, error) {
 	return out, nil
 }
 
+// badgeForExtension mapeia a extensão do arquivo para o selo ASCII exibido na listagem (RNF-02).
 func badgeForExtension(ext string) string {
 	switch ext {
 	case ".md", ".markdown":
@@ -121,6 +125,7 @@ func badgeForExtension(ext string) string {
 	}
 }
 
+// formatFileSize formata o tamanho em bytes para unidades legíveis (B, KB, MB, GB).
 func formatFileSize(bytes int64) string {
 	if bytes < 0 {
 		bytes = 0
@@ -140,6 +145,9 @@ func formatFileSize(bytes int64) string {
 	return fmt.Sprintf("%.1f GB", gb)
 }
 
+// runFileOpStepCmd executa um passo da fila de background (cópia, movimentação ou remoção) via tea.Cmd,
+// emitindo progresso percentual até concluir e removendo do SearchRegistry itens movidos/apagados
+// fora do Cofre Clínico (RF-ARQ-05, RF-PSI-06, RNF-05).
 func runFileOpStepCmd(job fileOpJob, search contracts.SearchRegistry, vaultMount string) tea.Cmd {
 	return func() tea.Msg {
 		if job.nextIdx < 0 || job.nextIdx >= len(job.targets) {
@@ -212,6 +220,7 @@ func runFileOpStepCmd(job fileOpJob, search contracts.SearchRegistry, vaultMount
 	}
 }
 
+// executeCopyTarget copia recursivamente target para destDir impedindo autoinclusão de diretórios (RF-ARQ-01).
 func executeCopyTarget(target fileOpTarget, destDir string) error {
 	src := filepath.Clean(target.Path)
 	dst := filepath.Join(filepath.Clean(destDir), target.Name)
@@ -224,6 +233,7 @@ func executeCopyTarget(target fileOpTarget, destDir string) error {
 	return copyRecursive(src, dst)
 }
 
+// executeMoveTarget move target para destDir via os.Rename e usa cópia + remoção quando cruzar dispositivos (RF-ARQ-01).
 func executeMoveTarget(target fileOpTarget, destDir string) error {
 	src := filepath.Clean(target.Path)
 	dst := filepath.Join(filepath.Clean(destDir), target.Name)
@@ -239,13 +249,14 @@ func executeMoveTarget(target fileOpTarget, destDir string) error {
 	if err := os.Rename(src, dst); err == nil {
 		return nil
 	}
-	// Cross-device fallback: recursive copy then remove source.
+	// Fallback entre dispositivos distintos: copia recursivamente e remove a origem.
 	if err := copyRecursive(src, dst); err != nil {
 		return err
 	}
 	return os.RemoveAll(src)
 }
 
+// copyRecursive copia arquivos regulares, symlinks resolvidos e subdiretórios preservando permissões.
 func copyRecursive(src, dst string) error {
 	info, err := os.Lstat(src)
 	if err != nil {
@@ -298,6 +309,7 @@ func copyRecursive(src, dst string) error {
 	return out.Close()
 }
 
+// clampCursor ajusta cursor e scrollOffset de paneState para permanecerem dentro da janela visível.
 func (p *paneState) clampCursor(visibleRows int) {
 	if len(p.entries) == 0 {
 		p.cursor = 0
@@ -324,6 +336,7 @@ func (p *paneState) clampCursor(visibleRows int) {
 	}
 }
 
+// currentEntry retorna a entrada sob o cursor atual do painel, ou false se vazia.
 func (p *paneState) currentEntry() (fileEntry, bool) {
 	if len(p.entries) == 0 || p.cursor < 0 || p.cursor >= len(p.entries) {
 		return fileEntry{}, false
@@ -331,6 +344,7 @@ func (p *paneState) currentEntry() (fileEntry, bool) {
 	return p.entries[p.cursor], true
 }
 
+// actionTargets coleta os itens marcados via Space (ou o item sob o cursor), ignorando ".." (RF-ARQ-01).
 func (p *paneState) actionTargets() []fileOpTarget {
 	if len(p.selected) > 0 {
 		var out []fileOpTarget
@@ -360,6 +374,7 @@ func (p *paneState) actionTargets() []fileOpTarget {
 	return nil
 }
 
+// moveCursor desloca o cursor do painel em delta posições e informa se houve mudança efetiva.
 func (p *paneState) moveCursor(delta int) bool {
 	if len(p.entries) == 0 {
 		return false
@@ -375,6 +390,7 @@ func (p *paneState) moveCursor(delta int) bool {
 	return p.cursor != prev
 }
 
+// toggleSelection alterna a marcação múltipla (Space) do item atual, ignorando ".." (RF-ARQ-01).
 func (p *paneState) toggleSelection() bool {
 	cur, ok := p.currentEntry()
 	if !ok || cur.IsParent {
@@ -391,6 +407,7 @@ func (p *paneState) toggleSelection() bool {
 	return true
 }
 
+// renderPaneCard renderiza um painel navegador de diretório com título encurtado, rolagem e estados de erro/vazio (RF-ARQ-01, RNF-02).
 func (m *Module) renderPaneCard(p *paneState, focused bool, width, height int) string {
 	innerW := width - 4
 	if innerW < 8 {
@@ -429,6 +446,7 @@ func (m *Module) renderPaneCard(p *paneState, focused bool, width, height int) s
 	return components.RenderCard(m.styles, title, body, width, height, focused, "ctx_files")
 }
 
+// renderFileRow formata uma entrada de arquivo/diretório sanitizada para RNF-02 com cursor, marcador '*', selo e tamanho alinhado.
 func (m *Module) renderFileRow(e fileEntry, isCursor, isSelected, paneFocused bool, innerW int) string {
 	prefix := "  "
 	if isCursor {
@@ -503,7 +521,7 @@ func (m *Module) renderFileRow(e fileEntry, isCursor, isSelected, paneFocused bo
 		nameStyle = m.styles.CtxFiles
 	}
 
-	// Render styled segments while respecting exact innerW.
+	// Renderiza segmentos estilizados respeitando a largura exata innerW.
 	rest := strings.TrimPrefix(plainLine, prefix+badgeCol)
 	if showSize {
 		idx := strings.LastIndex(rest, sizeStr)
@@ -515,6 +533,7 @@ func (m *Module) renderFileRow(e fileEntry, isCursor, isSelected, paneFocused bo
 	return m.styles.TextMuted.Render(prefix) + badgeStyle.Render(badgeCol) + nameStyle.Render(rest)
 }
 
+// badgeStyle seleciona a cor semântica do selo de tipo de arquivo a partir dos tokens do tema (RNF-01).
 func (m *Module) badgeStyle(badge string) lipgloss.Style {
 	switch badge {
 	case "[DIR]":
@@ -532,6 +551,7 @@ func (m *Module) badgeStyle(badge string) lipgloss.Style {
 	}
 }
 
+// shortenPathForTitle encurta caminhos longos substituindo $HOME por "~" e aplicando reticências no início (RNF-02).
 func shortenPathForTitle(dir string, maxLen int) string {
 	clean := sanitizeSingleLine(filepath.Clean(dir))
 	if home, err := os.UserHomeDir(); err == nil && home != "" {

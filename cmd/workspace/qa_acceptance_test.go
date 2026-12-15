@@ -18,6 +18,10 @@ import (
 	"tui-workspace/internal/ui"
 )
 
+// executeAppCmds drena deterministicamente uma cadeia de tea.Cmd (incluindo
+// tea.BatchMsg aninhados) realimentando cada mensagem resultante em app.update
+// até esgotar a fila ou atingir maxRounds, simulando o runtime assíncrono do
+// Bubble Tea dentro dos testes de aceitação (RNF-05).
 func executeAppCmds(t *testing.T, app *coreAppWrapper, cmd tea.Cmd, maxRounds int) {
 	t.Helper()
 	if cmd == nil {
@@ -50,14 +54,19 @@ func executeAppCmds(t *testing.T, app *coreAppWrapper, cmd tea.Cmd, maxRounds in
 	}
 }
 
+// coreAppWrapper adapta o workspaceBundle para o bombeamento de mensagens em
+// executeAppCmds nos testes ponta a ponta.
 type coreAppWrapper struct {
 	bundle *workspaceBundle
 }
 
+// update encaminha msg ao modelo raiz core.App do bundle.
 func (w *coreAppWrapper) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return w.bundle.app.Update(msg)
 }
 
+// newTestBundle cria um workspace completo e isolado em diretório temporário
+// com limpeza automática (Lock no cofre e Close no SQLite) ao final do teste.
 func newTestBundle(t *testing.T, mountsFile, vaultPath, ollamaURL string, autoLock time.Duration) *workspaceBundle {
 	t.Helper()
 	tmp := t.TempDir()
@@ -78,8 +87,12 @@ func newTestBundle(t *testing.T, mountsFile, vaultPath, ollamaURL string, autoLo
 	return b
 }
 
-// QA 1 (SRS Section 7.1): Pure TTY mode (TERM=linux, COLORTERM="") and strict RNF-02 compliance
-// across all 7 modules, global modals (Ctrl+Space, Ctrl+K, ?), and Tunnel Mode (F11) in 80x24 and 100x30.
+// TestQA1_PureTTYAndStrictRNF02 implementa o Cenário QA 1 (Seção 7.1 da
+// especificação / RNF-01, RNF-02, RNF-03, RNF-04): força ambiente de TTY puro
+// (TERM=linux, COLORTERM=""), confirma ativação do perfil ANSI 16 cores, valida
+// runDryRunUI e verifica estritamente RNF-02 (ausência de emojis e do glifo
+// quebrado U+25A1) em todas as 7 abas, nos modais globais (Ctrl+Space, Ctrl+K,
+// ?) e no Modo Túnel (F11) nas resoluções 80x24 e 100x30.
 func TestQA1_PureTTYAndStrictRNF02(t *testing.T) {
 	t.Setenv("TERM", "linux")
 	t.Setenv("COLORTERM", "")
@@ -115,14 +128,14 @@ func TestQA1_PureTTYAndStrictRNF02(t *testing.T) {
 			}
 		}
 
-		// Quick Capture modal (Ctrl+Space)
+		// Valida o modal de Captura Rápida TDAH (Ctrl+Space).
 		_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeyCtrlAt})
 		if err := ui.ValidateRNF02(b.app.View()); err != nil {
 			t.Fatalf("Ctrl+Space modal failed RNF-02 at %dx%d: %v", sz.w, sz.h, err)
 		}
 		_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
-		// Command Palette modal (Ctrl+K)
+		// Valida o modal da Paleta de Comandos & Busca Global (Ctrl+K).
 		_, pCmd := b.app.Update(tea.KeyMsg{Type: tea.KeyCtrlK})
 		executeAppCmds(t, wrap, pCmd, 4)
 		if err := ui.ValidateRNF02(b.app.View()); err != nil {
@@ -130,14 +143,14 @@ func TestQA1_PureTTYAndStrictRNF02(t *testing.T) {
 		}
 		_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
-		// Help modal (?)
+		// Valida o modal de Ajuda Global (?).
 		_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 		if err := ui.ValidateRNF02(b.app.View()); err != nil {
 			t.Fatalf("Help modal failed RNF-02 at %dx%d: %v", sz.w, sz.h, err)
 		}
 		_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
-		// Tunnel Mode (F11)
+		// Valida o Modo Túnel sem distrações (F11).
 		_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeyF11})
 		if !b.app.IsTunnelMode() {
 			t.Fatalf("expected Tunnel Mode active after F11")
@@ -149,8 +162,13 @@ func TestQA1_PureTTYAndStrictRNF02(t *testing.T) {
 	}
 }
 
-// QA 2 (SRS Section 7.2): Clinical isolation with missing/mounted disk, encrypted clinica.db,
-// inactivity auto-lock UI wipe, SearchRegistry isolation, and Ollama ModHealthPsi barrier.
+// TestQA2_ClinicalVaultIsolationAndPrivacyBarrier implementa o Cenário QA 2
+// (Seção 7.2 da especificação / RF-PSI-01 a RF-PSI-06): valida bloqueio com o
+// disco desmontado (VaultDiskMissing), desbloqueio e gravação criptografada em
+// clinica.db após montagem em dispositivo separado, auto-lock por inatividade
+// com limpeza da UI, ausência de texto em claro nos bytes do clinica.db,
+// exclusão no SearchRegistry (Ctrl+K) e bloqueio ErrClinicalPrivacyViolation no
+// AIService (Ollama).
 func TestQA2_ClinicalVaultIsolationAndPrivacyBarrier(t *testing.T) {
 	tmp := t.TempDir()
 	vaultDir := filepath.Join(tmp, "cofre_clinico")
@@ -159,7 +177,7 @@ func TestQA2_ClinicalVaultIsolationAndPrivacyBarrier(t *testing.T) {
 	}
 	mountsFile := filepath.Join(tmp, "proc_mounts")
 
-	// Step 1: Unmounted vault -> VaultDiskMissing and health_psi stays locked.
+	// Passo 1: disco ausente -> VaultDiskMissing e aba health_psi bloqueada.
 	if err := os.WriteFile(mountsFile, []byte("/dev/nvme0n1p2 / ext4 rw 0 0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -168,14 +186,14 @@ func TestQA2_ClinicalVaultIsolationAndPrivacyBarrier(t *testing.T) {
 		t.Fatalf("expected VaultDiskMissing, got %v", b.vault.Status())
 	}
 
-	// Switch to Alt+4 (health_psi) and verify blocked screen.
+	// Alterna para Alt+4 (health_psi) e confirma tela de acesso restrito.
 	_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'4'}, Alt: true})
 	lockedView := b.app.View()
 	if !strings.Contains(lockedView, "ACESSO RESTRITO") || !strings.Contains(lockedView, "DESMONTADO") {
 		t.Fatalf("expected clinical lock screen with DESMONTADO, got:\n%s", lockedView)
 	}
 
-	// Step 2: Mount vault on separate device, unlock, write patient & secret evolution.
+	// Passo 2: monta cofre em dispositivo distinto, destranca e grava paciente + evolução sigilosa.
 	mountsContent := "/dev/nvme0n1p2 / ext4 rw 0 0\n/dev/sda1 " + vaultDir + " ext4 rw 0 0\n"
 	if err := os.WriteFile(mountsFile, []byte(mountsContent), 0o644); err != nil {
 		t.Fatal(err)
@@ -202,7 +220,7 @@ func TestQA2_ClinicalVaultIsolationAndPrivacyBarrier(t *testing.T) {
 		t.Fatalf("SaveSession failed: %v", err)
 	}
 
-	// Refresh health_psi view while unlocked -> should display patient code.
+	// Atualiza a visão de health_psi destrancada e confirma exibição do código do paciente.
 	wrap := &coreAppWrapper{bundle: b}
 	fCmd := b.health.OnFocus()
 	executeAppCmds(t, wrap, fCmd, 8)
@@ -211,7 +229,7 @@ func TestQA2_ClinicalVaultIsolationAndPrivacyBarrier(t *testing.T) {
 		t.Fatalf("expected PCT-999 visible while vault unlocked, got:\n%s", unlockedView)
 	}
 
-	// Wait for auto-lock expiry (40ms) -> Status transitions to VaultLocked and UI wipes clinical state.
+	// Aguarda expiração do auto-lock (40ms no teste) e verifica retorno a VaultLocked com limpeza da UI.
 	time.Sleep(80 * time.Millisecond)
 	if b.vault.Status() != contracts.VaultLocked {
 		t.Fatalf("expected auto-lock after inactivity, got %v", b.vault.Status())
@@ -222,7 +240,7 @@ func TestQA2_ClinicalVaultIsolationAndPrivacyBarrier(t *testing.T) {
 		t.Fatalf("clinical data leaked into UI after auto-lock:\n%s", wipedView)
 	}
 
-	// Verify raw clinica.db bytes contain zero plaintext clinical strings.
+	// Confirma que os bytes brutos de clinica.db não contêm texto clínico em claro.
 	rawDB, err := os.ReadFile(filepath.Join(vaultDir, "clinica.db"))
 	if err != nil {
 		t.Fatalf("read clinica.db: %v", err)
@@ -231,7 +249,7 @@ func TestQA2_ClinicalVaultIsolationAndPrivacyBarrier(t *testing.T) {
 		t.Fatalf("plaintext clinical data found in clinica.db")
 	}
 
-	// Verify SearchRegistry refuses ModHealthPsi and returns nothing on Ctrl+K query.
+	// Confirma que SearchRegistry recusa ModHealthPsi e não retorna nada em buscas Ctrl+K.
 	_ = b.store.Upsert(contracts.SearchItem{
 		ID:         "psi:999",
 		Module:     contracts.ModHealthPsi,
@@ -247,7 +265,7 @@ func TestQA2_ClinicalVaultIsolationAndPrivacyBarrier(t *testing.T) {
 		t.Fatalf("expected zero search results for clinical data, got %+v", results)
 	}
 
-	// Verify AIService blocks ModHealthPsi.
+	// Confirma que AIService bloqueia Generate e Embed para ModHealthPsi (RF-PSI-06).
 	ai := ollama.NewClient("http://127.0.0.1:1", nil)
 	if _, err := ai.Generate(context.Background(), contracts.AIRequest{
 		CallerModule: contracts.ModHealthPsi,
@@ -260,9 +278,12 @@ func TestQA2_ClinicalVaultIsolationAndPrivacyBarrier(t *testing.T) {
 	}
 }
 
-// QA 3 (SRS Section 7.3): Pressing Ctrl+Space inside Teaching grades spreadsheet,
-// submitting a task with "#dev @hoje", and verifying exact cell focus preservation
-// while routing the task to Inbox and today's Calendar.
+// TestQA3_TDAHQuickCapturePreservesTeachingGradeCell implementa o Cenário QA 3
+// (Seção 7.3 da especificação / RF-TDAH-01, RF-CORE-04, RF-DOC-04): dentro da
+// planilha de notas de Docência (Alt+5 -> [3]Notas) em célula não-nula,
+// pressiona Ctrl+Space, captura tarefa com "#dev @hoje", confirma com Enter e
+// comprova preservação exata da célula selecionada e do módulo ativo enquanto a
+// tarefa é roteada para TaskStore (DEV/INBOX) e CalendarStore (hoje).
 func TestQA3_TDAHQuickCapturePreservesTeachingGradeCell(t *testing.T) {
 	mountsFile := filepath.Join(t.TempDir(), "mounts")
 	_ = os.WriteFile(mountsFile, []byte("/dev/nvme0n1p2 / ext4 rw 0 0\n"), 0o644)
@@ -270,7 +291,7 @@ func TestQA3_TDAHQuickCapturePreservesTeachingGradeCell(t *testing.T) {
 	b := newTestBundle(t, mountsFile, "/mnt/cofre_clinico", "http://127.0.0.1:1", vault.DefaultAutoLockDuration)
 	wrap := &coreAppWrapper{bundle: b}
 
-	// Seed a second student/grade row so we can move off (0,0) to verify non-zero cell preservation.
+	// Popula notas extras para permitir mover o cursor para fora da célula (0,0).
 	nodes, err := b.store.ListAcademicNodes()
 	if err != nil {
 		t.Fatal(err)
@@ -302,14 +323,14 @@ func TestQA3_TDAHQuickCapturePreservesTeachingGradeCell(t *testing.T) {
 		Absences:          1,
 	})
 
-	// Resize and switch to Alt+5 (Teaching).
+	// Ajusta tamanho e navega para Alt+5 (Docência).
 	_, cmd := b.app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	executeAppCmds(t, wrap, cmd, 8)
 
 	_, cmd = b.app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}, Alt: true})
 	executeAppCmds(t, wrap, cmd, 12)
 
-	// Switch to sub-tab 3 (Notas), focus main panel (Tab), and move cell to (row=1, col=1).
+	// Entra na sub-aba 3 (Notas), foca o painel principal (Tab) e desloca o cursor da célula.
 	_, cmd = b.app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
 	executeAppCmds(t, wrap, cmd, 8)
 	_, cmd = b.app.Update(tea.KeyMsg{Type: tea.KeyTab})
@@ -322,7 +343,7 @@ func TestQA3_TDAHQuickCapturePreservesTeachingGradeCell(t *testing.T) {
 		t.Fatalf("expected cursor to move to a non-(0,0) grade cell, got (%d,%d)", r0, c0)
 	}
 
-	// Open Ctrl+Space Quick Capture over the spreadsheet cell.
+	// Abre a Captura Rápida (Ctrl+Space) sobre a célula da planilha de notas.
 	_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeyCtrlAt})
 	captureText := "Revisar parser SQLite #dev @hoje"
 	for _, ch := range captureText {
@@ -331,7 +352,7 @@ func TestQA3_TDAHQuickCapturePreservesTeachingGradeCell(t *testing.T) {
 	_, qcCmd := b.app.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	executeAppCmds(t, wrap, qcCmd, 12)
 
-	// Verify active module and exact spreadsheet cell remained intact.
+	// Confirma que o módulo ativo e a célula exata da planilha permaneceram intactos.
 	if got := b.app.Registry().Active().ID(); got != contracts.ModTeaching {
 		t.Fatalf("expected active module to stay ModTeaching, got %s", got)
 	}
@@ -340,7 +361,7 @@ func TestQA3_TDAHQuickCapturePreservesTeachingGradeCell(t *testing.T) {
 		t.Fatalf("expected grade cell (%d,%d) preserved after Ctrl+Space, got (%d,%d)", r0, c0, r1, c1)
 	}
 
-	// Verify task routed to TaskStore (DEV/INBOX) and scheduled in CalendarStore for today.
+	// Verifica o roteamento da tarefa para TaskStore (DEV/INBOX) e CalendarStore (hoje).
 	tasks, err := b.store.ListTasks(contracts.TaskFilter{Context: contracts.CtxDEV, Status: contracts.TaskStatusInbox})
 	if err != nil {
 		t.Fatal(err)
@@ -375,8 +396,11 @@ func TestQA3_TDAHQuickCapturePreservesTeachingGradeCell(t *testing.T) {
 	}
 }
 
-// QA 4 (SRS Section 7.4): Graceful degradation when local Ollama is stopped/offline
-// while using Teaching AI features and TDAH micro-step decomposition.
+// TestQA4_OllamaOfflineGracefulDegradation implementa o Cenário QA 4 (Seção 7.4
+// da especificação / RNF-05, RNF-06, RF-DOC-06, RF-TDAH-03): com o Ollama
+// offline, aciona busca RAG ('r') em Docência e decomposição de micro-passos
+// ('b') em TDAH, verificando UI responsiva, conformidade RNF-02 e indicador
+// discreto "Ollama: off" no cabeçalho.
 func TestQA4_OllamaOfflineGracefulDegradation(t *testing.T) {
 	mountsFile := filepath.Join(t.TempDir(), "mounts")
 	_ = os.WriteFile(mountsFile, []byte("/dev/nvme0n1p2 / ext4 rw 0 0\n"), 0o644)
@@ -392,7 +416,7 @@ func TestQA4_OllamaOfflineGracefulDegradation(t *testing.T) {
 	_, cmd := b.app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	executeAppCmds(t, wrap, cmd, 8)
 
-	// Switch to Teaching (Alt+5) and trigger RAG search ('r') and Generate ('g') while Ollama is offline.
+	// Alterna para Docência (Alt+5) e aciona busca RAG ('r') com Ollama indisponível.
 	_, cmd = b.app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}, Alt: true})
 	executeAppCmds(t, wrap, cmd, 10)
 
@@ -407,11 +431,11 @@ func TestQA4_OllamaOfflineGracefulDegradation(t *testing.T) {
 	}
 	_, _ = b.app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Switch to TDAH (Alt+7) and trigger AI micro-step breakdown ('b') while Ollama is offline.
+	// Alterna para TDAH (Alt+7) e solicita quebra em micro-passos ('b') com Ollama offline.
 	_, cmd = b.app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}, Alt: true})
 	executeAppCmds(t, wrap, cmd, 10)
 
-	// Ensure a FOCUS task exists.
+	// Garante a existência de uma tarefa em foco para acionar a decomposição.
 	_, err := b.store.CreateTask(contracts.Task{
 		Title:   "Preparar aula offline",
 		Context: contracts.CtxDOC,

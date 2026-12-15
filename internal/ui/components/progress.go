@@ -7,8 +7,12 @@ import (
 	"tui-workspace/internal/ui"
 )
 
-// RenderProgress renders a block-element progress bar using █ (filled) and ░ (empty),
-// treating percent in the [0, 100] range, followed by an optional label.
+// RenderProgress renderiza uma barra de progresso com elementos de bloco Unicode
+// compatíveis com RNF-02: █ (preenchido, estilizado com StateOK) e ░ (vazio, com
+// TextMuted), conforme Seção 4.3 da especificação. O valor de percent é limitado ao
+// intervalo [0, 100] (tratando NaN e infinitos com segurança, RNF-06) e pode ser
+// seguido por um rótulo opcional (usado no timer Pomodoro em RF-TDAH-04 e em barras
+// de disco/fila de operações em RF-ARQ-03 e RF-ARQ-05).
 func RenderProgress(styles *ui.Styles, percent float64, barWidth int, label string) string {
 	styles = ensureStyles(styles)
 

@@ -10,6 +10,8 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// treeRow representa uma linha achatada e visível da árvore hierárquica acadêmica
+// exibida na barra lateral esquerda (RF-DOC-01).
 type treeRow struct {
 	node        contracts.AcademicNode
 	depth       int
@@ -17,6 +19,7 @@ type treeRow struct {
 	expanded    bool
 }
 
+// loadAcademicNodesCmd carrega assincronamente todos os nós acadêmicos do TeachingStore (RF-DOC-01, RNF-05).
 func (m *Module) loadAcademicNodesCmd() tea.Cmd {
 	store := m.teaching
 	return func() tea.Msg {
@@ -28,6 +31,8 @@ func (m *Module) loadAcademicNodesCmd() tea.Cmd {
 	}
 }
 
+// loadClassDataCmd busca em background planos de aula, notas e materiais da turma
+// e disciplina selecionadas, carregando seq para descartar respostas obsoletas (RNF-05).
 func (m *Module) loadClassDataCmd(seq int, classID, subjectID int64) tea.Cmd {
 	store := m.teaching
 	return func() tea.Msg {
@@ -72,6 +77,8 @@ func (m *Module) loadClassDataCmd(seq int, classID, subjectID int64) tea.Cmd {
 	}
 }
 
+// createAcademicNodeCmd persiste um novo nó acadêmico via TeachingStore ou gera ID local
+// quando executado sem persistência acoplada (RF-DOC-01, RNF-05, RNF-06).
 func (m *Module) createAcademicNodeCmd(node contracts.AcademicNode) tea.Cmd {
 	store := m.teaching
 	m.localSeq++
@@ -86,6 +93,8 @@ func (m *Module) createAcademicNodeCmd(node contracts.AcademicNode) tea.Cmd {
 	}
 }
 
+// rebuildTreeRows reconstrói a lista linearizada da árvore Instituição -> Curso ->
+// Disciplina -> Turma respeitando nós recolhidos e evitando ciclos (RF-DOC-01).
 func (m *Module) rebuildTreeRows() {
 	m.treeRows = nil
 	if len(m.academicNodes) == 0 {
@@ -144,6 +153,7 @@ func (m *Module) rebuildTreeRows() {
 	}
 }
 
+// selectedTreeNode retorna o nó acadêmico atualmente selecionado pelo cursor na barra lateral.
 func (m *Module) selectedTreeNode() (contracts.AcademicNode, bool) {
 	if m.treeCursor < 0 || m.treeCursor >= len(m.treeRows) {
 		return contracts.AcademicNode{}, false
@@ -151,6 +161,7 @@ func (m *Module) selectedTreeNode() (contracts.AcademicNode, bool) {
 	return m.treeRows[m.treeCursor].node, true
 }
 
+// selectNodeByID posiciona treeCursor no nó visível com o ID especificado.
 func (m *Module) selectNodeByID(id int64) {
 	for i, r := range m.treeRows {
 		if r.node.ID == id {
@@ -160,6 +171,9 @@ func (m *Module) selectNodeByID(id int64) {
 	}
 }
 
+// resolveEffectiveContext determina o par efetivo (classID, subjectID) a partir
+// do nó selecionado na árvore, descendo até a primeira turma/disciplina descendente
+// quando um nível superior (Instituição/Curso) estiver focado (RF-DOC-01).
 func (m *Module) resolveEffectiveContext() (classID int64, subjectID int64) {
 	node, ok := m.selectedTreeNode()
 	if !ok {
@@ -236,6 +250,8 @@ func (m *Module) resolveEffectiveContext() (classID int64, subjectID int64) {
 	return classID, subjectID
 }
 
+// triggerClassDataLoad atualiza o contexto efetivo de turma/disciplina e dispara
+// loadClassDataCmd com incremento de dataLoadSeq quando há mudança ou force == true (RNF-05).
 func (m *Module) triggerClassDataLoad(force bool) tea.Cmd {
 	cid, sid := m.resolveEffectiveContext()
 	if !force && cid == m.activeClassID && sid == m.activeSubjectID && m.dataLoadedOnce {
@@ -256,6 +272,7 @@ func (m *Module) triggerClassDataLoad(force bool) tea.Cmd {
 	return m.loadClassDataCmd(m.dataLoadSeq, cid, sid)
 }
 
+// selectedClassLabel devolve o rótulo amigável e sanitizado (RNF-02) da turma e semestre ativos.
 func (m *Module) selectedClassLabel() string {
 	byID := make(map[int64]contracts.AcademicNode, len(m.academicNodes))
 	for _, n := range m.academicNodes {
@@ -277,6 +294,7 @@ func (m *Module) selectedClassLabel() string {
 	return "Sem turma selecionada"
 }
 
+// selectedSubjectLabel devolve o nome sanitizado (RNF-02) da disciplina ativa.
 func (m *Module) selectedSubjectLabel() string {
 	for _, n := range m.academicNodes {
 		if n.ID == m.activeSubjectID {
@@ -286,6 +304,8 @@ func (m *Module) selectedSubjectLabel() string {
 	return "Disciplina"
 }
 
+// classLocationLabel formata o caminho hierárquico completo (Instituição / Curso /
+// Disciplina / Turma) usado nos resultados de busca RAG (RF-DOC-01, RF-DOC-06).
 func (m *Module) classLocationLabel(classID int64) string {
 	byID := make(map[int64]contracts.AcademicNode, len(m.academicNodes))
 	for _, n := range m.academicNodes {
@@ -318,6 +338,8 @@ func (m *Module) classLocationLabel(classID int64) string {
 	return strings.Join(parts, " / ")
 }
 
+// handleSidebarKey controla navegação vertical, expansão/recolhimento de ramos,
+// transferência de foco para o painel principal e abertura do modal de novo nó (RF-DOC-01, RNF-03).
 func (m *Module) handleSidebarKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.String() {
 	case "j", "down":
@@ -365,6 +387,8 @@ func (m *Module) handleSidebarKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// openAddNodeModal infere o próximo nível hierárquico (INST -> COURSE -> SUBJECT -> CLASS)
+// a partir do nó selecionado e abre o modal de criação correspondente (RF-DOC-01).
 func (m *Module) openAddNodeModal() {
 	m.modal = modalAddNode
 	m.modalField = 0
@@ -405,6 +429,7 @@ func (m *Module) openAddNodeModal() {
 	}
 }
 
+// handleAddNodeModalKey gerencia preenchimento e submissão do modal de criação de nó acadêmico (RF-DOC-01, RNF-03).
 func (m *Module) handleAddNodeModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -448,6 +473,7 @@ func (m *Module) handleAddNodeModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// renderAddNodeModalBody renderiza o nível alvo, o nó pai e os campos de nome e semestre (RNF-02).
 func (m *Module) renderAddNodeModalBody(contentWidth int) string {
 	levelDesc := map[string]string{
 		"INST":    "Instituicao (INST)",
@@ -483,6 +509,8 @@ func (m *Module) renderAddNodeModalBody(contentWidth int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderSidebar renderiza os dois cartões da barra lateral esquerda: a árvore
+// HIERARQUIA ACADEMICA (RF-DOC-01) e o cartão de status e atalhos ASSISTENTE OLLAMA (RF-DOC-06, RNF-06).
 func (m *Module) renderSidebar(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""

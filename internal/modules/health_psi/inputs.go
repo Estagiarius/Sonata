@@ -7,16 +7,20 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-// secretInput holds a passphrase in a mutable rune slice so it can be
-// explicitly zeroed in memory immediately after submission or cancellation.
+// secretInput armazena uma senha mestre em slice mutável de runas para
+// permitir zeragem explícita da memória imediatamente após envio,
+// cancelamento ou troca de aba (RF-PSI-02, RF-PSI-03).
 type secretInput struct {
 	runes []rune
 }
 
+// Len retorna a quantidade atual de runas digitadas no buffer secreto.
 func (s *secretInput) Len() int {
 	return len(s.runes)
 }
 
+// Masked devolve uma máscara com '*' no mesmo comprimento da senha para nunca
+// expor caracteres em texto claro na UI (RF-PSI-02).
 func (s *secretInput) Masked() string {
 	if len(s.runes) == 0 {
 		return ""
@@ -24,6 +28,8 @@ func (s *secretInput) Masked() string {
 	return strings.Repeat("*", len(s.runes))
 }
 
+// BytesAndZero converte o buffer de runas para []byte e zera imediatamente a
+// slice interna antes de retornar ao comando assíncrono de desbloqueio (RF-PSI-03).
 func (s *secretInput) BytesAndZero() []byte {
 	if len(s.runes) == 0 {
 		return nil
@@ -33,6 +39,7 @@ func (s *secretInput) BytesAndZero() []byte {
 	return b
 }
 
+// ZeroAndClear sobrescreve cada runa com zero e libera a slice interna de senha (RF-PSI-03).
 func (s *secretInput) ZeroAndClear() {
 	for i := range s.runes {
 		s.runes[i] = 0
@@ -40,6 +47,7 @@ func (s *secretInput) ZeroAndClear() {
 	s.runes = nil
 }
 
+// HandleKey processa teclas de edição do campo de senha (Backspace, Ctrl+U, espaço e runas).
 func (s *secretInput) HandleKey(msg tea.KeyMsg) bool {
 	switch msg.Type {
 	case tea.KeyBackspace, tea.KeyCtrlH:
@@ -68,16 +76,20 @@ func (s *secretInput) HandleKey(msg tea.KeyMsg) bool {
 	return false
 }
 
-// lineBuffer is an ASCII/RNF-02 safe single-line input buffer with explicit zeroing.
+// lineBuffer implementa um buffer de entrada de linha única seguro para RNF-02
+// com movimentação de cursor e zeragem explícita em RAM (RF-PSI-03).
 type lineBuffer struct {
 	runes []rune
 	pos   int
 }
 
+// Value retorna o conteúdo textual atual armazenado no lineBuffer.
 func (lb *lineBuffer) Value() string {
 	return string(lb.runes)
 }
 
+// SetValue substitui o texto do buffer, zerando primeiro o conteúdo anterior e
+// posicionando o cursor ao final.
 func (lb *lineBuffer) SetValue(val string) {
 	lb.ZeroAndClear()
 	if val == "" {
@@ -87,6 +99,7 @@ func (lb *lineBuffer) SetValue(val string) {
 	lb.pos = len(lb.runes)
 }
 
+// ZeroAndClear sobrescreve as runas armazenadas com zero e reinicia o cursor (RF-PSI-03).
 func (lb *lineBuffer) ZeroAndClear() {
 	for i := range lb.runes {
 		lb.runes[i] = 0
@@ -95,6 +108,7 @@ func (lb *lineBuffer) ZeroAndClear() {
 	lb.pos = 0
 }
 
+// HandleKey processa atalhos de edição de linha (setas, Home/End, Backspace, Delete, Ctrl+U/Ctrl+W e runas).
 func (lb *lineBuffer) HandleKey(msg tea.KeyMsg) bool {
 	switch msg.Type {
 	case tea.KeyLeft, tea.KeyCtrlB:
@@ -161,6 +175,8 @@ func (lb *lineBuffer) HandleKey(msg tea.KeyMsg) bool {
 	return false
 }
 
+// insert sanitiza caracteres de controle/quebra de linha, insere o texto na
+// posição atual do cursor e substitui o slice antigo após zerar suas runas.
 func (lb *lineBuffer) insert(in []rune) {
 	cleaned := make([]rune, 0, len(in))
 	for _, r := range in {
@@ -187,6 +203,8 @@ func (lb *lineBuffer) insert(in []rune) {
 	lb.pos += len(cleaned)
 }
 
+// RenderWithCursor renderiza o lineBuffer com cursor '_' visível quando focado,
+// respeitando maxWidth e sanitizando saída conforme RNF-02.
 func (lb *lineBuffer) RenderWithCursor(maxWidth int, focused bool, placeholder string) string {
 	if maxWidth < 1 {
 		return ""
@@ -249,13 +267,14 @@ func (lb *lineBuffer) RenderWithCursor(maxWidth int, focused bool, placeholder s
 	return string(withCursor[start:end])
 }
 
-// markdownEditor holds multi-line clinical evolution text in a mutable buffer
-// so it can be explicitly zeroed on lock, save, or cancel.
+// markdownEditor mantém o texto multi-linha da evolução clínica em slice mutável
+// de runas para permitir zeragem explícita ao trancar o cofre, salvar ou cancelar (RF-PSI-03, RF-PSI-04).
 type markdownEditor struct {
 	runes []rune
 	pos   int
 }
 
+// SetValue carrega um texto Markdown no editor após normalizar quebras de linha e zerar o conteúdo anterior.
 func (me *markdownEditor) SetValue(val string) {
 	me.ZeroAndClear()
 	val = strings.ReplaceAll(val, "\r\n", "\n")
@@ -267,10 +286,12 @@ func (me *markdownEditor) SetValue(val string) {
 	me.pos = len(me.runes)
 }
 
+// Value retorna o texto Markdown atualmente presente no editor.
 func (me *markdownEditor) Value() string {
 	return string(me.runes)
 }
 
+// ZeroAndClear sobrescreve todas as runas do editor com zero e libera a slice interna (RF-PSI-03).
 func (me *markdownEditor) ZeroAndClear() {
 	for i := range me.runes {
 		me.runes[i] = 0
@@ -279,6 +300,7 @@ func (me *markdownEditor) ZeroAndClear() {
 	me.pos = 0
 }
 
+// HandleKey processa navegação 2D (setas, Home/End, Ctrl+A/E), quebras de linha, Tab, remoção e inserção de texto.
 func (me *markdownEditor) HandleKey(msg tea.KeyMsg) bool {
 	switch msg.Type {
 	case tea.KeyLeft:
@@ -340,6 +362,7 @@ func (me *markdownEditor) HandleKey(msg tea.KeyMsg) bool {
 	return false
 }
 
+// moveVertical move o cursor uma linha acima ou abaixo preservando a coluna aproximada.
 func (me *markdownEditor) moveVertical(delta int) {
 	lineStart := me.pos
 	for lineStart > 0 && me.runes[lineStart-1] != '\n' {
@@ -383,6 +406,8 @@ func (me *markdownEditor) moveVertical(delta int) {
 	me.pos = nextStart + col
 }
 
+// insert normaliza tabulações e quebras de linha, insere novas runas no editor
+// e sobrescreve o slice anterior com zeros antes de descartá-lo (RF-PSI-03).
 func (me *markdownEditor) insert(in []rune) {
 	cleaned := make([]rune, 0, len(in))
 	for _, r := range in {
@@ -411,6 +436,8 @@ func (me *markdownEditor) insert(in []rune) {
 	me.pos += len(cleaned)
 }
 
+// CursorLine calcula o índice da linha atual (baseado em zero) do cursor para
+// ajustar automaticamente a rolagem vertical do editor em Modo Zen.
 func (me *markdownEditor) CursorLine() int {
 	pos := me.pos
 	if pos > len(me.runes) {
@@ -425,6 +452,8 @@ func (me *markdownEditor) CursorLine() int {
 	return line
 }
 
+// RenderWithCursor renderiza o conteúdo do editor com cursor '_' na posição atual
+// e sanitização estrita para compatibilidade RNF-02.
 func (me *markdownEditor) RenderWithCursor() string {
 	if len(me.runes) == 0 {
 		return "_"
@@ -443,9 +472,9 @@ func (me *markdownEditor) RenderWithCursor() string {
 	return sanitizeRNF02(string(withCursor))
 }
 
-// sanitizeRNF02 ensures every rendered string strictly satisfies RNF-02:
-// printable ASCII (0x20..0x7E), '\n', '\t', Box-Drawing (U+2500..U+257F),
-// and Block Elements (U+2580..U+259F).
+// sanitizeRNF02 garante que toda string renderizada obedeça estritamente a RNF-02:
+// ASCII imprimível (0x20..0x7E), '\n', '\t', Box-Drawing (U+2500..U+257F)
+// e Block Elements (U+2580..U+259F), transliterando acentos e substituindo ícones.
 func sanitizeRNF02(s string) string {
 	if s == "" {
 		return ""
@@ -471,6 +500,7 @@ func sanitizeRNF02(s string) string {
 	return b.String()
 }
 
+// asciiTranslit mapeia acentuação latina e símbolos comuns para equivalentes ASCII seguros (RNF-02).
 var asciiTranslit = map[rune]string{
 	'á': "a", 'à': "a", 'â': "a", 'ã': "a", 'ä': "a",
 	'Á': "A", 'À': "A", 'Â': "A", 'Ã': "A", 'Ä': "A",

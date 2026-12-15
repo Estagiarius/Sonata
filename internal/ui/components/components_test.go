@@ -13,6 +13,8 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// assertExactDimensions verifica que rendered possui exatamente wantHeight linhas e
+// que cada linha ocupa exatamente wantWidth células visuais (RNF-04).
 func assertExactDimensions(t *testing.T, rendered string, wantWidth, wantHeight int) {
 	t.Helper()
 	lines := strings.Split(rendered, "\n")
@@ -26,6 +28,8 @@ func assertExactDimensions(t *testing.T, rendered string, wantWidth, wantHeight 
 	}
 }
 
+// assertRNF02 garante nos testes de snapshot que rendered passa por ui.ValidateRNF02
+// sem conter emojis, Nerd Fonts ou caracteres fora de ASCII/Box-Drawing/Block Elements (RNF-02).
 func assertRNF02(t *testing.T, rendered string) {
 	t.Helper()
 	if err := ui.ValidateRNF02(rendered); err != nil {
@@ -33,6 +37,9 @@ func assertRNF02(t *testing.T, rendered string) {
 	}
 }
 
+// newTestStyles inicializa um *ui.Styles isolado em diretório temporário, alternando
+// entre modo TrueColor e modo ANSI16 (TERM=linux) e restaurando o perfil global do
+// lipgloss ao final do teste (RNF-01).
 func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	t.Helper()
 	prev := lipgloss.ColorProfile()
@@ -56,6 +63,10 @@ func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	return ui.NewStyles(theme)
 }
 
+// TestRenderCardWidths80And100 valida RenderCard em larguras 80 e 100 tanto em
+// TrueColor quanto em ANSI16 (RNF-01), conferindo bordas arredondadas (inativo) e
+// duplas (focado com ctx_tdah), conformidade com RNF-02 e composição lado a lado
+// sem estourar dimensões (RNF-04, Seção 4.1 e 4.3).
 func TestRenderCardWidths80And100(t *testing.T) {
 	for _, ansiMode := range []bool{false, true} {
 		styles := newTestStyles(t, ansiMode)
@@ -105,6 +116,10 @@ func TestRenderCardWidths80And100(t *testing.T) {
 	}
 }
 
+// TestOverlayModalPreservesLayoutAndDimsBackground valida que OverlayModal (usado
+// em Ctrl+Space de RF-TDAH-01 e Ctrl+K de RF-CORE-02) preserva dimensões exatas
+// 80x24 e 100x30 (RNF-04), cumpre RNF-02 e exibe borda dupla centralizada sobre
+// o fundo completo (RF-CORE-05, Seção 4.3).
 func TestOverlayModalPreservesLayoutAndDimsBackground(t *testing.T) {
 	for _, tc := range []struct {
 		width  int
@@ -152,6 +167,9 @@ func TestOverlayModalPreservesLayoutAndDimsBackground(t *testing.T) {
 	}
 }
 
+// TestRenderProgressAndSparkline valida RenderProgress (saturação 0..100, blocos █░,
+// RF-TDAH-04 e RF-ARQ-03) e RenderSparkline (escala explícita e autoescala com
+// blocos ▁..█, RF-PSI-05) sob ValidateRNF02 (RNF-02, Seção 4.3).
 func TestRenderProgressAndSparkline(t *testing.T) {
 	styles := newTestStyles(t, false)
 
@@ -189,6 +207,10 @@ func TestRenderProgressAndSparkline(t *testing.T) {
 	}
 }
 
+// TestRenderHeaderAndFooter valida RenderHeader e RenderFooter em TrueColor e ANSI16
+// (RNF-01) nas larguras 80 e 100 (RNF-04), cobrindo os três estados do Cofre Clínico
+// ([LOCK], [OPEN] com contagem regressiva, [NO-DISK], RF-PSI-01 e RF-PSI-03), Pomodoro
+// (RF-TDAH-04), status do Ollama (RNF-06), rodapé which-key (RNF-03) e RNF-02.
 func TestRenderHeaderAndFooter(t *testing.T) {
 	now := time.Date(2026, 12, 14, 19, 25, 0, 0, time.UTC)
 
@@ -254,6 +276,9 @@ func TestRenderHeaderAndFooter(t *testing.T) {
 	}
 }
 
+// TestRenderZenCenteringWrapAndScroll valida centralização na coluna editorial de 78
+// caracteres (Seção 4.1), quebra automática de linha, rolagem via scrollOffset,
+// conformidade com RNF-02 e dimensões exatas em 80x24 e 100x30 (RNF-04).
 func TestRenderZenCenteringWrapAndScroll(t *testing.T) {
 	styles := newTestStyles(t, false)
 	content := strings.Join([]string{
@@ -275,7 +300,7 @@ func TestRenderZenCenteringWrapAndScroll(t *testing.T) {
 		assertRNF02(t, zen)
 		assertExactDimensions(t, zen, tc.width, tc.height)
 
-		// Verify centered padding when width == 100 and default maxReadingWidth == 78: (100-78)/2 == 11 spaces on left.
+		// Verifica a margem de centralização para width == 100 e maxReadingWidth padrão == 78: (100-78)/2 == 11 espaços à esquerda.
 		if tc.width == 100 {
 			firstLine := ui.StripANSI(strings.Split(zen, "\n")[0])
 			if !strings.HasPrefix(firstLine, strings.Repeat(" ", 11)+"Linha 1:") {
@@ -292,6 +317,9 @@ func TestRenderZenCenteringWrapAndScroll(t *testing.T) {
 	}
 }
 
+// TestSpinnerFrameAndTruncate valida o ciclo ASCII do spinner (incluindo ticks
+// negativos) e o truncamento seguro quanto a sequências ANSI e limites reduzidos
+// em Truncate (RNF-02 e RNF-04).
 func TestSpinnerFrameAndTruncate(t *testing.T) {
 	frames := []string{"|", "/", "-", "\\"}
 	for i := 0; i < 8; i++ {

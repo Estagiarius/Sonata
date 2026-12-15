@@ -18,23 +18,40 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
-// RepoStatus summarizes a discovered local Git repository.
+// RepoStatus resume o estado Git de um repositório local descoberto pelo
+// scanner de diretórios do painel de repositórios (RF-DEV-05).
 type RepoStatus struct {
-	Name           string
-	Path           string
-	Branch         string
-	Upstream       string
-	Ahead          int
-	Behind         int
-	Gone           bool
-	DirtyCount     int
-	StagedCount    int
-	ModifiedCount  int
+	// Name é o nome do diretório do repositório sanitizado conforme RNF-02.
+	Name string
+	// Path é o caminho absoluto do repositório no sistema de arquivos local.
+	Path string
+	// Branch indica o branch atual ou estado detached HEAD.
+	Branch string
+	// Upstream indica o branch remoto rastreado quando configurado.
+	Upstream string
+	// Ahead contabiliza commits locais à frente do upstream.
+	Ahead int
+	// Behind contabiliza commits no upstream ainda não integrados localmente.
+	Behind int
+	// Gone indica que o branch remoto rastreado foi removido no servidor.
+	Gone bool
+	// DirtyCount soma total de alterações staged, modificadas e não rastreadas.
+	DirtyCount int
+	// StagedCount contabiliza arquivos preparados no índice Git.
+	StagedCount int
+	// ModifiedCount contabiliza arquivos rastreados com modificações locais na árvore de trabalho.
+	ModifiedCount int
+	// UntrackedCount contabiliza arquivos novos ainda não rastreados pelo Git.
 	UntrackedCount int
-	DirtyFiles     []string
-	Err            string
+	// DirtyFiles lista até 40 entradas de arquivos alterados no formato porcelain v1.
+	DirtyFiles []string
+	// Err registra eventual mensagem de erro ao inspecionar o repositório (RNF-06).
+	Err string
 }
 
+// scanGitRepos percorre roots até maxDepth níveis de profundidade em busca de
+// diretórios contendo .git, deduplicando symlinks e retornando os repositórios
+// inspecionados em ordem alfabética (RF-DEV-05, RNF-05).
 func scanGitRepos(roots []string, maxDepth int) ([]RepoStatus, error) {
 	if maxDepth < 0 {
 		maxDepth = 0
@@ -60,9 +77,7 @@ func scanGitRepos(roots []string, maxDepth int) ([]RepoStatus, error) {
 				seen[canon] = true
 				repoPaths = append(repoPaths, abs)
 			}
-			// Do not descend into a discovered repository's internals when scanning parent roots,
-			// unless maxDepth still allows sibling sub-projects? Usually stopping at .git avoids
-			// scanning vendor/build/subtrees inside large repositories.
+			// Evita descer para dentro de repositórios já descobertos (subtrees/vendor/build).
 			return
 		}
 
@@ -113,6 +128,8 @@ func scanGitRepos(roots []string, maxDepth int) ([]RepoStatus, error) {
 	return out, nil
 }
 
+// shouldSkipScanDir ignora diretórios ocultos e pastas pesadas de dependências
+// (node_modules, vendor, venv, target) para manter o scan rápido (RNF-05).
 func shouldSkipScanDir(name string) bool {
 	if name == "" || name == ".git" || name == "node_modules" || name == "vendor" ||
 		name == ".venv" || name == "venv" || name == "target" || name == ".cache" {
@@ -121,6 +138,8 @@ func shouldSkipScanDir(name string) bool {
 	return strings.HasPrefix(name, ".")
 }
 
+// inspectGitRepo executa `git status --porcelain=v1 --branch` com timeout de 3s
+// e prompts desabilitados para extrair o estado do repositório dir (RF-DEV-05, RNF-06).
 func inspectGitRepo(dir string) RepoStatus {
 	st := RepoStatus{
 		Name: sanitizeRNF02(filepath.Base(dir)),
@@ -152,6 +171,8 @@ func inspectGitRepo(dir string) RepoStatus {
 	return parsed
 }
 
+// parseGitStatusPorcelain interpreta a saída de `git status --porcelain=v1 --branch`,
+// contabilizando arquivos staged, modificados e untracked (RF-DEV-05).
 func parseGitStatusPorcelain(raw string) RepoStatus {
 	st := RepoStatus{Branch: "HEAD"}
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
@@ -187,6 +208,8 @@ func parseGitStatusPorcelain(raw string) RepoStatus {
 	return st
 }
 
+// parseBranchHeader extrai branch local, upstream, ahead, behind e estado [gone]
+// da linha de cabeçalho `## ...` do formato porcelain v1 (RF-DEV-05).
 func parseBranchHeader(header string, st *RepoStatus) {
 	h := strings.TrimSpace(header)
 	if strings.HasPrefix(h, "HEAD (no branch)") {
@@ -202,7 +225,7 @@ func parseBranchHeader(header string, st *RepoStatus) {
 		return
 	}
 
-	// Extract optional trailing bracket block: " [ahead 2, behind 1]" or " [gone]".
+	// Extrai o bloco opcional no sufixo: " [ahead 2, behind 1]" ou " [gone]".
 	if idx := strings.LastIndex(h, " ["); idx >= 0 && strings.HasSuffix(h, "]") {
 		meta := h[idx+2 : len(h)-1]
 		h = strings.TrimSpace(h[:idx])
@@ -234,6 +257,8 @@ func parseBranchHeader(header string, st *RepoStatus) {
 	}
 }
 
+// updateReposKey processa navegação, re-escaneamento (r), abertura no $EDITOR (o)
+// e criação de card Kanban pré-preenchido (n) na sub-aba de Repositórios (RF-DEV-05, RNF-03).
 func (m *Module) updateReposKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.String() {
 	case "j", "down":
@@ -266,7 +291,7 @@ func (m *Module) updateReposKey(msg tea.KeyMsg) tea.Cmd {
 		r := m.selectedRepo()
 		return prepareEditorCmd(r.Path, "", 0)
 	case "n":
-		// Open new Kanban card modal prefilled with selected repo and branch.
+		// Abre o modal de novo card Kanban preenchido com o repositório e branch selecionados.
 		var repoPath, branch string
 		if len(m.repos) > 0 {
 			r := m.selectedRepo()
@@ -279,6 +304,7 @@ func (m *Module) updateReposKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// selectedRepo retorna o RepoStatus atualmente destacado na lista mantendo índice válido.
 func (m *Module) selectedRepo() RepoStatus {
 	if len(m.repos) == 0 {
 		return RepoStatus{}
@@ -293,6 +319,8 @@ func (m *Module) selectedRepo() RepoStatus {
 	return m.repos[idx]
 }
 
+// viewRepos renderiza o painel dividido com a lista de repositórios locais e o
+// cartão lateral de detalhes Git e arquivos dirty (RF-DEV-05, RNF-04).
 func (m *Module) viewRepos(width, height int) string {
 	bodyH := height
 	statusLine := ""
@@ -333,6 +361,8 @@ func (m *Module) viewRepos(width, height int) string {
 	return mainView
 }
 
+// renderReposListBody constrói a lista rolável de repositórios encontrados com
+// marcação semântica de limpo, dirty/desatualizado ou erro (RF-DEV-05, RNF-02).
 func (m *Module) renderReposListBody(innerW, innerH int) string {
 	if innerW < 6 || innerH < 1 {
 		return ""
@@ -409,6 +439,8 @@ func (m *Module) renderReposListBody(innerW, innerH int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderRepoDetailBody exibe branch, upstream, contadores staged/modified/untracked
+// e a lista de arquivos alterados do repositório selecionado (RF-DEV-05).
 func (m *Module) renderRepoDetailBody(innerW, innerH int) string {
 	if innerW < 8 || innerH < 1 {
 		return ""

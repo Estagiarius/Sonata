@@ -13,6 +13,8 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// View renderiza o Modo Túnel (quando ativo) ou a grade principal de 3 painéis
+// com eventual modal sobreposto respeitando exatamente width x height e RNF-02/RNF-04.
 func (m *Module) View(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -143,6 +145,8 @@ func (m *Module) View(width, height int) string {
 	return fitExactBox(base, width, height)
 }
 
+// renderMainGrid organiza a tela normal em coluna esquerda (Os 3 Focos de Hoje)
+// e coluna direita dividida entre Rotinas Diárias e Tarefas Zumbis (RF-TDAH-02, RF-TDAH-06, RF-TDAH-07, RNF-04).
 func (m *Module) renderMainGrid(width, height int) string {
 	if width < 10 {
 		card := components.RenderCard(m.styles, "TDAH", m.renderFocusPanelBody(maxInt(1, width-4), maxInt(1, height-2)), width, height, true, "ctx_tdah")
@@ -229,6 +233,8 @@ func (m *Module) renderMainGrid(width, height int) string {
 	return strings.Join(rows, "\n")
 }
 
+// renderFocusPanelBody monta o painel principal com eventual alerta de baixa energia
+// (RF-PSI-05/RF-CORE-04), árvore dos 3 focos e micro-passos, barra Pomodoro e resumo da Inbox.
 func (m *Module) renderFocusPanelBody(innerW, innerH int) string {
 	if innerH <= 0 || innerW <= 0 {
 		return ""
@@ -326,6 +332,8 @@ func (m *Module) renderFocusPanelBody(innerW, innerH int) string {
 	return strings.Join(out, "\n")
 }
 
+// renderFocusRowLine formata uma tarefa principal (numerada 1..3 com badge de contexto)
+// ou um micro-passo filho com conector Box-Drawing (`└─ `) compatível com RNF-02 (RF-TDAH-02, RF-TDAH-03).
 func (m *Module) renderFocusRowLine(r focusRow, focusNum int, selected bool, innerW int) string {
 	prefix := "  "
 	if selected {
@@ -400,6 +408,8 @@ func (m *Module) renderFocusRowLine(r focusRow, focusNum int, selected bool, inn
 		ctxStyle.Render(badge)
 }
 
+// renderTimerLine renderiza a barra visual de progresso em blocos do Pomodoro com
+// tempo restante, fase [F]/[B] e estado ON/PAUSA (RF-TDAH-04, RNF-02).
 func (m *Module) renderTimerLine(innerW int) string {
 	total := m.totalSecs
 	if total <= 0 {
@@ -439,6 +449,8 @@ func (m *Module) renderTimerLine(innerW int) string {
 	return m.styles.TextSecondary.Render(prefix) + components.RenderProgress(m.styles, pct, barW, label)
 }
 
+// renderRoutinesPanelBody desenha o checklist diário de rotinas recorrentes com checkboxes
+// e rolagem automática ao cursor (RF-TDAH-06).
 func (m *Module) renderRoutinesPanelBody(innerW, innerH int) string {
 	if innerH <= 0 || innerW <= 0 {
 		return ""
@@ -503,6 +515,8 @@ func (m *Module) renderRoutinesPanelBody(innerW, innerH int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderZombiesPanelBody lista as tarefas adiadas >= 3 vezes com badge [!] e
+// contagem de adiamentos, oferecendo atalhos de quebra ou arquivamento (RF-TDAH-07).
 func (m *Module) renderZombiesPanelBody(innerW, innerH int) string {
 	if innerH <= 0 || innerW <= 0 {
 		return ""
@@ -563,7 +577,9 @@ func (m *Module) renderZombiesPanelBody(innerW, innerH int) string {
 	return strings.Join(lines, "\n")
 }
 
-// RenderTunnelView implements contracts.TunnelCapable (Wireframe 6B, strict RNF-02).
+// RenderTunnelView implementa contracts.TunnelCapable (Wireframe 6B, RNF-02)
+// ocultando painéis e menus secundários para centralizar apenas a tarefa em foco
+// e o cronômetro regressivo como visão minimalista equivalente ao ZenView (RF-TDAH-05).
 func (m *Module) RenderTunnelView(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -695,6 +711,8 @@ func (m *Module) RenderTunnelView(width, height int) string {
 	return fitExactBox(strings.Join(rows, "\n"), width, height)
 }
 
+// renderFocusPickerBody desenha o modal de escolha dos 3 focos diários, exibindo
+// a etapa 1 (candidatos TODO/INBOX) ou etapa 2 (substituição de foco existente) (RF-TDAH-02).
 func (m *Module) renderFocusPickerBody(innerW, maxBodyH int) string {
 	if innerW < 8 {
 		innerW = 8
@@ -763,6 +781,8 @@ func (m *Module) renderFocusPickerBody(innerW, maxBodyH int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderInboxTriageBody exibe os itens capturados via Ctrl+Space pendentes na Inbox
+// com ações de triagem imediata para Foco, TODO ou Arquivo (RF-TDAH-01).
 func (m *Module) renderInboxTriageBody(innerW, maxBodyH int) string {
 	if innerW < 8 {
 		innerW = 8
@@ -808,6 +828,8 @@ func (m *Module) renderInboxTriageBody(innerW, maxBodyH int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderRitualBody renderiza o conteúdo da etapa ativa (1/3 a 3/3) do Ritual
+// Guiado de Encerramento do dia (RF-TDAH-08).
 func (m *Module) renderRitualBody(innerW, maxBodyH int) string {
 	if innerW < 10 {
 		innerW = 10
@@ -923,8 +945,9 @@ func (m *Module) renderRitualBody(innerW, maxBodyH int) string {
 	return strings.Join(lines, "\n")
 }
 
-// --- RNF-02 Safe Input & Dimension Helpers ---
+// --- Entrada textual segura e utilitários de dimensão conforme RNF-02 ---
 
+// lineInput mantém um buffer de linha única com cursor para os modais de texto do módulo.
 type lineInput struct {
 	prompt  string
 	runes   []rune
@@ -932,18 +955,27 @@ type lineInput struct {
 	focused bool
 }
 
+// newLineInput constrói um lineInput com o prefixo visual prompt informado.
 func newLineInput(prompt string) lineInput {
 	return lineInput{prompt: prompt}
 }
 
+// Focus ativa a captura de teclado no lineInput.
 func (li *lineInput) Focus() { li.focused = true }
-func (li *lineInput) Blur()  { li.focused = false }
+
+// Blur desativa a captura de teclado no lineInput.
+func (li *lineInput) Blur() { li.focused = false }
+
+// Reset limpa as runas digitadas e reposiciona o cursor em 0.
 func (li *lineInput) Reset() {
 	li.runes = nil
 	li.pos = 0
 }
+
+// Value retorna o texto atual armazenado no buffer.
 func (li *lineInput) Value() string { return string(li.runes) }
 
+// Update trata teclas de navegação, exclusão (Backspace/Delete/Ctrl+U/Ctrl+W) e inserção de runas.
 func (li *lineInput) Update(msg tea.KeyMsg) {
 	if !li.focused {
 		return
@@ -996,6 +1028,7 @@ func (li *lineInput) Update(msg tea.KeyMsg) {
 	}
 }
 
+// insertRunes descarta caracteres de controle e insere runas imprimíveis na posição li.pos.
 func (li *lineInput) insertRunes(in []rune) {
 	cleaned := make([]rune, 0, len(in))
 	for _, r := range in {
@@ -1019,6 +1052,7 @@ func (li *lineInput) insertRunes(in []rune) {
 	li.pos += len(cleaned)
 }
 
+// View renderiza o campo com prompt, janela deslizante de cursor e placeholder sanitizados para RNF-02.
 func (li *lineInput) View(styles *ui.Styles, maxWidth int, placeholder string) string {
 	prompt := styles.StateAI.Render(li.prompt)
 	avail := maxWidth - len(li.prompt)
@@ -1062,6 +1096,8 @@ func (li *lineInput) View(styles *ui.Styles, maxWidth int, placeholder string) s
 	return b.String()
 }
 
+// fitExactBox ajusta s exatamente às dimensões width x height (truncando e
+// preenchendo com espaços) para impedir distorção em redimensionamentos SIGWINCH (RNF-04).
 func fitExactBox(s string, width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -1091,6 +1127,8 @@ func fitExactBox(s string, width, height int) string {
 	return strings.Join(lines, "\n")
 }
 
+// sanitizeRNF02 garante que textos dinâmicos usem apenas ASCII imprimível,
+// Box-Drawing (U+2500..U+257F) e Block Elements (U+2580..U+259F) (RNF-01, RNF-02).
 func sanitizeRNF02(s string) string {
 	if s == "" {
 		return ""
@@ -1116,6 +1154,7 @@ func sanitizeRNF02(s string) string {
 	return b.String()
 }
 
+// asciiTranslit mapeia acentos pt-BR e pontuações comuns para equivalentes ASCII (RNF-02).
 var asciiTranslit = map[rune]string{
 	'\u00e1': "a", '\u00e0': "a", '\u00e2': "a", '\u00e3': "a", '\u00e4': "a",
 	'\u00c1': "A", '\u00c0': "A", '\u00c2': "A", '\u00c3': "A", '\u00c4': "A",
@@ -1132,6 +1171,7 @@ var asciiTranslit = map[rune]string{
 	'\u2014': "-", '\u2013': "-", '\u2022': "*", '\u2026': "...",
 }
 
+// clampInt restringe v ao intervalo fechado [minVal, maxVal].
 func clampInt(v, minVal, maxVal int) int {
 	if v < minVal {
 		return minVal
@@ -1142,6 +1182,7 @@ func clampInt(v, minVal, maxVal int) int {
 	return v
 }
 
+// maxInt retorna o maior entre a e b.
 func maxInt(a, b int) int {
 	if a > b {
 		return a
@@ -1149,6 +1190,7 @@ func maxInt(a, b int) int {
 	return b
 }
 
+// minInt retorna o menor entre a e b.
 func minInt(a, b int) int {
 	if a < b {
 		return a

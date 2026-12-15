@@ -8,39 +8,70 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// Styles holds precompiled lipgloss styles derived from the active Theme palette.
+// Styles agrupa os estilos Lipgloss pré-compilados derivados da paleta ativa do Theme
+// (Seção 4.2). Compilar os estilos uma única vez na inicialização evita alocações a cada
+// quadro de renderização (RNF-05) e centraliza os tokens semânticos de superfície,
+// tipografia, contexto e estado para que widgets e módulos não dependam de cores literais (RNF-01).
 type Styles struct {
+	// Theme guarda a referência ao tema carregado (incluindo Meta, Borders e IsANSI16).
 	Theme *Theme
 
-	Base          lipgloss.Style
-	Surface       lipgloss.Style
-	TextPrimary   lipgloss.Style
+	// Base estiliza o fundo principal da aplicação com texto primário (bg_base + text_primary).
+	Base lipgloss.Style
+	// Surface estiliza superfícies elevadas como painéis e fundo de modais (bg_surface + text_primary).
+	Surface lipgloss.Style
+	// TextPrimary estiliza títulos e conteúdo principal de leitura (text_primary).
+	TextPrimary lipgloss.Style
+	// TextSecondary estiliza subtítulos, datas, rótulos e descrições (text_secondary).
 	TextSecondary lipgloss.Style
-	TextMuted     lipgloss.Style
-	BorderMuted   lipgloss.Style
-	BorderFocus   lipgloss.Style
+	// TextMuted estiliza placeholders, itens concluídos e separadores discretos, aplicando Faint em ANSI16 (text_muted).
+	TextMuted lipgloss.Style
+	// BorderMuted estiliza bordas de cards inativos e divisores, com atributo Dim/Faint em ANSI16 (border_muted).
+	BorderMuted lipgloss.Style
+	// BorderFocus estiliza bordas de elementos em foco ativo com negrito (border_focus, Bold).
+	BorderFocus lipgloss.Style
 
+	// TitleFocused estiliza o título em destaque de cards focados e do relógio no cabeçalho (text_primary, Bold).
 	TitleFocused lipgloss.Style
-	TitleMuted   lipgloss.Style
+	// TitleMuted estiliza o título de cards inativos sem foco (text_secondary).
+	TitleMuted lipgloss.Style
 
-	CtxPsi   lipgloss.Style
-	CtxDoc   lipgloss.Style
-	CtxDev   lipgloss.Style
-	CtxTDAH  lipgloss.Style
+	// CtxPsi aplica a cor semântica de Saúde & Psicologia (token ctx_psi, RF-CAL-02).
+	CtxPsi lipgloss.Style
+	// CtxDoc aplica a cor semântica de Docência & Aulas (token ctx_doc, RF-CAL-02).
+	CtxDoc lipgloss.Style
+	// CtxDev aplica a cor semântica de Programação & Código (token ctx_dev, RF-CAL-02).
+	CtxDev lipgloss.Style
+	// CtxTDAH aplica a cor semântica de Organização & TDAH (token ctx_tdah, RF-CAL-02).
+	CtxTDAH lipgloss.Style
+	// CtxFiles aplica a cor semântica de Arquivos & Sistema (token ctx_files, RF-CAL-02).
 	CtxFiles lipgloss.Style
 
-	StateOK   lipgloss.Style
+	// StateOK aplica a cor semântica de sucesso, concluído ou serviço online (token state_ok, Seção 4.2).
+	StateOK lipgloss.Style
+	// StateWarn aplica a cor semântica de alerta, sobrecarga ou tarefa zumbi (token state_warn, RF-CAL-04, RF-DOC-04, RF-TDAH-07).
 	StateWarn lipgloss.Style
-	StateErr  lipgloss.Style
-	StateAI   lipgloss.Style
+	// StateErr aplica a cor semântica de erro ou cofre clínico bloqueado (token state_err, RF-PSI-01).
+	StateErr lipgloss.Style
+	// StateAI aplica a cor semântica de processamento ou resposta do Ollama local (token state_ai, Seção 4.2).
+	StateAI lipgloss.Style
 
-	HeaderBar   lipgloss.Style
-	FooterBar   lipgloss.Style
+	// HeaderBar estiliza a barra de status superior fixa sobre bg_surface (Seção 4.3).
+	HeaderBar lipgloss.Style
+	// FooterBar estiliza a barra de atalhos inferior dinâmica sobre bg_base (Seção 4.3).
+	FooterBar lipgloss.Style
+	// SelectedRow destaca a linha selecionada em listas e tabelas com bg_surface e negrito (Seção 4.3).
 	SelectedRow lipgloss.Style
-	Dimmed      lipgloss.Style
+	// Dimmed aplica efeito esmaecido (Faint) no fundo da tela ao sobrepor modais (Seção 4.3).
+	Dimmed lipgloss.Style
 }
 
-// NewStyles compiles all lipgloss styles from t (creating an in-memory default Theme when t is nil).
+// NewStyles compila todos os estilos Lipgloss a partir de t (RNF-05).
+// Quando t é nil, instancia um Theme padrão em memória via defaultThemeInMemory
+// (derivado de configs.DefaultThemeTOML); quando t.ActivePalette está vazia,
+// preenche os tokens ausentes via mergePalette de acordo com t.IsANSI16.
+// Em modo ANSI16 (RNF-01), TextMuted e BorderMuted recebem Faint(true) para preservar
+// hierarquia visual nos 16 tons de TTYs Linux sem depender de TrueColor (RNF-06).
 func NewStyles(t *Theme) *Styles {
 	if t == nil {
 		t = defaultThemeInMemory()
@@ -93,7 +124,10 @@ func NewStyles(t *Theme) *Styles {
 	}
 }
 
-// ContextStyle returns the semantic lipgloss style for a context token or domain code.
+// ContextStyle devolve o estilo semântico de um token ou código de domínio de contexto
+// (ctx_psi, ctx_doc, ctx_dev, ctx_tdah/foco, ctx_files/arq e respectivos nomes de módulo,
+// conforme RF-CAL-02 e Seção 4.2). Tokens desconhecidos recaem em TextSecondary e um
+// receptor nil devolve um estilo vazio, garantindo degradação segura (RNF-06).
 func (s *Styles) ContextStyle(token string) lipgloss.Style {
 	if s == nil {
 		return lipgloss.NewStyle()
@@ -114,7 +148,10 @@ func (s *Styles) ContextStyle(token string) lipgloss.Style {
 	}
 }
 
-// ContextBadge returns the RNF-02 ASCII bracket badge for a given context identifier.
+// ContextBadge devolve o selo ASCII entre colchetes correspondente ao contexto ctx
+// ("[PSI]", "[DOC]", "[DEV]", "[FOCO]", "[ARQ]" ou "[PESSOAL]"; contextos desconhecidos
+// resultam em "[---]"). Usa estritamente ASCII para cumprir o RNF-02 e evitar dependência
+// exclusiva de cor na distinção semântica (RF-CAL-02 e acessibilidade cognitiva).
 func (s *Styles) ContextBadge(ctx string) string {
 	switch strings.ToUpper(strings.TrimSpace(ctx)) {
 	case "PSI", "CTX_PSI", "CTX.PSI", "HEALTH_PSI":
@@ -134,7 +171,10 @@ func (s *Styles) ContextBadge(ctx string) string {
 	}
 }
 
-// StripANSI removes ANSI escape sequences (CSI, OSC, DCS/PM/APC/SOS, and standard ESC sequences).
+// StripANSI remove sequências de escape ANSI (CSI, OSC, DCS/SOS/PM/APC e sequências ESC
+// padrão) de s. É necessária para medir a largura visual real da interface e validar o
+// texto visível sem interferência de códigos de cor, como em ValidateRNF02 e nos
+// testes de dimensões exatas dos widgets (RNF-02 e RNF-04).
 func StripANSI(s string) string {
 	if !strings.ContainsRune(s, '\x1b') {
 		return s
@@ -157,7 +197,7 @@ func StripANSI(s string) string {
 		}
 
 		switch s[i+1] {
-		case '[': // CSI: ESC [ ... final(0x40..0x7E)
+		case '[': // CSI: ESC [ ... byte final (0x40..0x7E)
 			i += 2
 			for i < len(s) {
 				c := s[i]
@@ -170,7 +210,7 @@ func StripANSI(s string) string {
 				}
 				i++
 			}
-		case ']': // OSC: ESC ] ... BEL(\x07) or ST(ESC \)
+		case ']': // OSC: ESC ] ... terminado por BEL (\x07) ou ST (ESC \)
 			i += 2
 			for i < len(s) {
 				if s[i] == '\x07' {
@@ -183,7 +223,7 @@ func StripANSI(s string) string {
 				}
 				i++
 			}
-		case 'P', 'X', '^', '_': // DCS, SOS, PM, APC terminated by ST or BEL
+		case 'P', 'X', '^', '_': // DCS, SOS, PM, APC terminados por ST ou BEL
 			i += 2
 			for i < len(s) {
 				if s[i] == '\x07' {
@@ -197,7 +237,7 @@ func StripANSI(s string) string {
 				i++
 			}
 		default:
-			// Standard ESC sequence: zero or more intermediates (0x20..0x2F) followed by final byte (0x30..0x7E)
+			// Sequência ESC padrão: zero ou mais bytes intermediários (0x20..0x2F) seguidos do byte final (0x30..0x7E).
 			i += 2
 			for i-1 < len(s) && s[i-1] >= 0x20 && s[i-1] <= 0x2F {
 				if i >= len(s) {
@@ -211,9 +251,13 @@ func StripANSI(s string) string {
 	return b.String()
 }
 
-// ValidateRNF02 verifies that s (after stripping ANSI escapes) contains strictly
-// printable ASCII (0x20..0x7E), '\n', '\t', Box-Drawing (U+2500..U+257F),
-// or Block Elements (U+2580..U+259F).
+// ValidateRNF02 garante a conformidade estrita com o RNF-02 (Zero Dependência de Fontes
+// Especiais): após remover sequências ANSI via StripANSI, inspeciona toda a string s
+// verificando que cada caractere pertence exclusivamente ao conjunto ASCII imprimível
+// (0x20..0x7E), '\n', '\t', Box-Drawing (U+2500..U+257F) ou Block Elements
+// (U+2580..U+259F). Ao encontrar UTF-8 inválido ou qualquer glifo proibido (emojis,
+// Nerd Fonts, spinners Braille, setas/círculos fora da faixa ou acentos na UI),
+// retorna erro apontando a posição exata em bytes/runes e o codepoint encontrado.
 func ValidateRNF02(s string) error {
 	clean := StripANSI(s)
 	runeIdx := 0
@@ -231,6 +275,8 @@ func ValidateRNF02(s string) error {
 	return nil
 }
 
+// isAllowedRNF02Rune informa se r pertence ao conjunto de runes permitido pelo RNF-02
+// ('\n', '\t', ASCII imprimível 0x20..0x7E e faixas Box-Drawing/Block Elements U+2500..U+259F).
 func isAllowedRNF02Rune(r rune) bool {
 	if r == '\n' || r == '\t' {
 		return true

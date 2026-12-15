@@ -16,11 +16,18 @@ Todos os agentes (Orquestrador e Subagentes) devem obedecer estritamente às seg
    * É **estritamente proibido** utilizar emojis, ícones de *Nerd Fonts* ou caracteres fora do padrão ASCII e Unicode *Box-Drawing* (`U+2500`–`U+257F`) / *Block Elements* (`U+2580`–`U+259F`).
    * Toda cor deve vir dos tokens do `theme.toml` via `internal/ui/styles.go` (nunca use códigos Hex fixos dentro dos módulos) para garantir fallback automático para 16 cores ANSI nos TTYs `1-7`.
 3. **Barreira de Privacidade Clínica (`RF-PSI-01` a `RF-PSI-06`):**
-   * Dados do módulo `health_psi` (parte clínica) residem **exclusivamente** em `/mnt/cofre_clinico/clinica.db` (SQLCipher).
+   * Dados do módulo `health_psi` (parte clínica) residem **exclusivamente** em `/mnt/cofre_clinico/clinica.db` (SQLite Pure-Go `modernc.org/sqlite` + cifragem por campo `AES-256-GCM` + `Argon2id`).
    * É **proibido** indexar dados clínicos no `SearchRegistry` (`Ctrl+K`) ou enviá-los ao `AIService` (Ollama). A implementação de `AIService` deve rejeitar qualquer chamada onde `CallerModule == ModHealthPsi`.
 4. **Operação 100% Teclado e Assincronicidade (`RNF-03` e `RNF-05`):**
    * Nenhum fluxo pode depender exclusivamente de mouse.
    * Chamadas de rede (Ollama) e I/O pesado (leitura de PDF, `lsblk`, cópia de arquivos) devem retornar um `tea.Cmd` assíncrono para nunca travar o loop de renderização da UI.
+
+5. **Regra 5 - Codigo Comentado e Documentacao Viva em Portugues (Humano e Maquina):**
+   * Todo pacote possui `doc.go` com comentario de pacote em pt-BR (visivel via `go doc <pacote>`).
+   * Todo simbolo (exportado ou nao), tipo, funcao e constante recebe comentario `//` em pt-BR (com acentos permitidos) iniciando pelo nome do simbolo e citando os `RF-*`/`RNF-*` atendidos.
+   * Strings literais de UI seguem `RNF-02` estritamente: apenas ASCII imprimivel (`0x20..0x7E`), `\n`, `\t`, Box-Drawing e Block Elements; sem acentos na UI, sem emojis e sem Nerd Fonts.
+   * Guias vivos (`docs/ARQUITETURA.md`, `docs/MODULOS-E-FLUXOS.md`, `docs/SEGURANCA-E-DADOS.md`, `docs/MAPA-DO-CODIGO.md`), `README.md`, `AGENTS.md` e `doc.go` sao atualizados na MESMA mudanca que altera o comportamento.
+   * Detalhes: `.agents/rules/documentacao-ptbr.md`.
 
 ---
 
@@ -33,13 +40,18 @@ O Orquestrador deve executar a validação após cada onda de implementação an
 go mod tidy && go mod verify
 
 # 2. Compilar binário estático (garantindo zero erro de tipo entre contratos)
-CGO_ENABLED=1 go build -o bin/tui-workspace ./cmd/workspace
+CGO_ENABLED=0 go build -o bin/tui-workspace ./cmd/workspace
+
+# 2b. Analise estatica e verificacao da documentacao
+go vet ./...
+for pkg in $(go list ./...); do go doc "$pkg" | head -n 5; done
 
 # 3. Executar suíte completa de testes unitários e detector de Race Condition
-go test -race -v ./...
+#    (-race exige CGO; use CGO_ENABLED=1 apenas neste passo)
+CGO_ENABLED=1 go test -race -v ./...
 
 # 4. Verificar proibição de imports cruzados entre módulos (deve retornar vazio)
-go list -f '{{.ImportPath}} -> {{.Imports}}' ./internal/modules/... | grep "internal/modules/" | grep -v -E '([^/]+).*internal/modules/'
+go list -f '{{.ImportPath}} -> {{.Imports}}' ./internal/modules/... | awk -F' -> ' '{split($2, arr, " "); for (i in arr) { gsub(/[\[\]]/, "", arr[i]); if (index(arr[i], "internal/modules/") > 0 && arr[i] != $1) print $1 " -> " arr[i] }}'
 
 # 5. Teste de degradação graciosa em modo 16 cores (simulando TTY puro)
 TERM=linux COLORTERM="" ./bin/tui-workspace --dry-run-ui
@@ -77,59 +89,68 @@ Atue como Engenheiro Go Sênior. Leia as Seções 2.1 e 5.2 de `especificacao-re
 Sua tarefa é implementar APENAS os pacotes `internal/contracts` e `internal/core`:
 1. Crie `module.go`, `events.go`, `storage.go`, `ai.go` e `search.go` em `internal/contracts/` exatamente conforme os contratos especificados.
 2. Em `internal/core/`, implemente:
-   - `bus.go`: EventBus thread-safe (sync.RWMutex) com Publish/Subscribe.
-   - `keymap.go`: Mapeamento global (Alt+1..6 para trocar abas, Ctrl+K para Paleta, Ctrl+Space para Captura Rápida TDAH, ? para Ajuda).
-   - `app.go`: Model raiz do Bubble Tea (`tea.Model`) que gerencia o módulo ativo, repassa `tea.WindowSizeMsg` (SIGWINCH), renderiza Header/Footer e sobrepõe modais globais.
-Regras: Não use emojis. Escreva testes unitários para o `EventBus` e troca de abas.
+   - `bus.go`: EventBus thread-safe (`sync.RWMutex`) com Publish/Subscribe e sinalização não bloqueante para a TUI.
+   - `keymap.go`: Mapeamento global (`Alt+1..7`, `Esc`+dígito, `F9`/`F10`, `Ctrl+K`, `Ctrl+Space`, `F11`/`Ctrl+F`, `?`).
+   - `app.go`: Model raiz do Bubble Tea (`tea.Model`) que gerencia os módulos, repassa `tea.WindowSizeMsg` (SIGWINCH), renderiza Header/Footer e sobrepõe modais globais.
+Regras: Cumpra a Regra 5 (`doc.go`, comentários pt-BR citando `RF`/`RNF`, UI estrita `RNF-02` e atualização de `docs/ARQUITETURA.md`, `docs/MODULOS-E-FLUXOS.md` e `docs/MAPA-DO-CODIGO.md`). Escreva testes unitários para `EventBus`, overlays e troca de abas.
 ```
 
 ### Prompt 2 — Subagente UI & Design System (Onda 1B)
 ```text
-Atue como Especialista em TUI/Lipgloss. Leia a Seção 4 de `especificacao-requisitos-tui-workspace-v2.md`.
+Atue como Especialista em TUI/Lipgloss. Leia a Seção 4 de `docs/especificacao-requisitos-tui-workspace-v2.md`.
 Sua tarefa é implementar APENAS `configs/theme.default.toml` e o pacote `internal/ui/`:
-1. `theme.go`: Carregue `~/.config/tui-workspace/theme.toml` (criando-o a partir do embed se não existir) e detecte se o terminal é TTY puro (`TERM=linux` ou ausência de TrueColor) para alternar automaticamente entre `[palette.truecolor]` e `[palette.ansi16]`.
+1. `theme.go`: Carregue `~/.config/tui-workspace/theme.toml` (criando-o a partir do embed se não existir) e detecte se o terminal é TTY puro (`TERM=linux`, `dumb` ou ausência de TrueColor) para alternar automaticamente entre `[palette.truecolor]` e `[palette.ansi16]`.
 2. `styles.go`: Exponha estilos Lipgloss prontos para os tokens `ctx_psi`, `ctx_doc`, `ctx_dev`, `ctx_tdah`, `ctx_files` e estados `state_ok`, `state_warn`, `state_err`, `state_ai`.
-3. `components/`: Crie widgets reutilizáveis usando apenas Box-Drawing (`╭─╮`, `╔═╗`) e blocos (`█░`, `▁▂▃▄▅▆▇█`):
+3. `components/`: Crie widgets reutilizáveis usando apenas ASCII, Box-Drawing (`╭─╮`, `╔═╗`) e Block Elements (`█░`, `▁▂▃▄▅▆▇█`):
    - `card.go` (borda arredondada se inativo, dupla se focado, padding 0 1).
    - `modal.go` (caixa centralizada com borda dupla).
    - `progress.go` e `sparkline.go`.
    - `statusbar.go` (Header fixo + Footer dinâmico estilo which-key).
    - `zenview.go` (viewport centralizado limitado a 78 colunas).
-Regras: Zero emojis ou Nerd Fonts. Escreva testes de snapshot de renderização para cada componente.
+Regras: Zero emojis, Nerd Fonts ou acentos na UI (`RNF-02`); cumpra a Regra 5 (`doc.go`, comentários pt-BR e atualização de `docs/ARQUITETURA.md` e `docs/MAPA-DO-CODIGO.md`). Escreva testes para `ValidateRNF02` e snapshot de cada componente.
 ```
 
 ### Prompt 3 — Subagente Infraestrutura & Segurança (Onda 2A)
 ```text
-Atue como Engenheiro de Backend e Segurança. Leia as Seções 2.4, 5.2 e 6 de `especificacao-requisitos-tui-workspace-v2.md`.
+Atue como Engenheiro de Backend e Segurança. Leia as Seções 2.4, 5.2 e 6 de `docs/especificacao-requisitos-tui-workspace-v2.md`.
 Implemente APENAS o pacote `internal/infra/` cumprindo as interfaces de `internal/contracts`:
-1. `db/sqlite.go`: Inicialize `core.db` em `~/.local/share/tui-workspace/` com todas as tabelas da Seção 6.1 e implemente `SearchRegistry` e `LinkGraph`.
-2. `vault/guard.go` e `db/sqlcipher.go`: Implemente `ClinicalVault`. Verifique via `/proc/mounts` se `/mnt/cofre_clinico` está montado em dispositivo distinto de `/`. Exija senha mestre para abrir `clinica.db` (SQLCipher), implemente `TouchActivity()` com auto-lock após 5 minutos e limpeza de buffer em memória ao executar `Lock()`.
-3. `ollama/client.go`: Implemente `AIService` via HTTP local (`localhost:11434`) com timeout curto para `IsAvailable()`. BLOQUEIE explicitamente qualquer requisição onde `req.CallerModule == contracts.ModHealthPsi`.
-Regras: Degradação graciosa obrigatória se Ollama ou disco externo estiverem offline. Inclua testes unitários.
+1. `db/sqlite.go`: Inicialize `core.db` (`modernc.org/sqlite`, WAL mode) em `$XDG_DATA_HOME/tui-workspace/` com todas as tabelas e implemente `SearchRegistry` (filtrando dados clínicos) e `LinkGraph`.
+2. `vault/guard.go` e `db/sqlcipher.go`: Implemente `ClinicalVault` em Pure-Go (`modernc.org/sqlite` + cifragem por campo `AES-256-GCM` + derivação `Argon2id` com verificador `"TUI_CLINICAL_VAULT_V1"`). Verifique via `/proc/mounts` se `/mnt/cofre_clinico` está montado em dispositivo distinto de `/`, exija senha mestre para abrir `clinica.db`, implemente `TouchActivity()` com auto-lock após 5 minutos e zeramento de chave/buffers em memória ao executar `Lock()`.
+3. `ollama/client.go`: Implemente `AIService` via HTTP local (`localhost:11434`) com timeout curto para `IsAvailable()`. BLOQUEIE explicitamente qualquer requisição onde `CallerModule == contracts.ModHealthPsi` com `contracts.ErrClinicalPrivacyViolation`.
+Regras: Degradação graciosa obrigatória se Ollama ou disco externo estiverem offline. Cumpra a Regra 5 (`doc.go`, comentários pt-BR e atualização de `docs/SEGURANCA-E-DADOS.md` e `docs/MAPA-DO-CODIGO.md`). Inclua testes unitários.
 ```
 
 ### Prompt 4 — Template para Subagentes de Módulo (Onda 2B–2H)
 *(O Orquestrador deve substituir `<NOME_MODULO>`, `<SECAO_RF>` e `<CONTEXT_TOKEN>` para cada um dos 7 módulos)*
 ```text
-Atue como Desenvolvedor Go especializado em Bubble Tea. Leia a `<SECAO_RF>` e a Seção 5.2 de `especificacao-requisitos-tui-workspace-v2.md`.
-Implemente APENAS o módulo `internal/modules/<NOME_MODULO>/` satisfazendo a interface `contracts.WorkspaceModule`:
+Atue como Desenvolvedor Go especializado em Bubble Tea. Leia `<SECAO_RF>` e a Seção 5.2 de `docs/especificacao-requisitos-tui-workspace-v2.md`.
+Implemente APENAS o módulo `internal/modules/<NOME_MODULO>/` satisfazendo `contracts.WorkspaceModule`:
 - ID: `<NOME_MODULO>` | Token de cor: `<CONTEXT_TOKEN>`
-- Importe APENAS `internal/contracts`, `internal/ui` e bibliotecas padrão/Bubble Tea. NÃO importe outros módulos.
+- Importe APENAS `internal/contracts`, `internal/ui`, `internal/ui/components` e bibliotecas padrão/Bubble Tea. NÃO importe outros módulos nem `internal/infra/*`.
 - Use os widgets de `internal/ui/components` (`Card`, `Modal`, `Progress`, `Sparkline`, `ZenView`).
 - Toda operação de I/O, banco ou IA deve ser executada via `tea.Cmd` assíncrono.
-- Implemente `ContextualHints()` retornando os 4 atalhos de teclado principais da tela atual.
-- Crie `module_test.go` testando navegação por teclado, atualização de estado (`Update`) e renderização (`View`) sem panic em larguras pequenas (80x24).
+- Implemente `ContextualHints()` retornando 4-5 atalhos principais da tela atual.
+- Cumpra a Regra 5: crie `doc.go`, comente símbolos em pt-BR citando `RF`/`RNF`, respeite `RNF-02` estrito nas strings de UI e atualize `docs/MODULOS-E-FLUXOS.md` e `docs/MAPA-DO-CODIGO.md`.
+- Crie `module_test.go` testando navegação por teclado, `Update`, `View` em `80x24`/`100x30` e `ValidateRNF02`.
 ```
+
+---
+
+## 4.1 Resumo
+
+* 7 modulos: `dashboard`, `calendar`, `files`, `health_psi`, `teaching`, `coding`, `tdah`.
+* Atalhos globais: `Alt+1..7` (`Esc`+dígito), `F9`/`F10`, `Ctrl+K`, `Ctrl+Space`, `F11`/`Ctrl+F`, `?`.
 
 ---
 
 ## 5. Checklist de Revisão do Orquestrador (Antes do Merge)
 
-- [ ] O binário compila e abre em menos de 200ms sem erros quando Ollama está parado?
-- [ ] A navegação entre `Alt+1` e `Alt+6` preserva o estado de cada módulo?
+- [ ] O binário Pure-Go (`CGO_ENABLED=0`) compila e abre em menos de 200ms sem erros quando Ollama está parado?
+- [ ] A navegação entre `Alt+1` e `Alt+7` (e `F9`/`F10`) preserva o estado de cada módulo?
 - [ ] O atalho `Ctrl+Space` abre a Captura Rápida TDAH de qualquer tela e devolve o foco ao salvar?
-- [ ] Com `/mnt/cofre_clinico` desmontado, o módulo `health_psi` exibe tela de bloqueio segura sem vazar dados?
-- [ ] Em `TERM=linux` (TTY puro), todas as bordas, barras de progresso e cores ANSI 16 renderizam sem caracteres quebrados (`□`)?
+- [ ] Com `/mnt/cofre_clinico` desmontado ou trancado, `health_psi` exibe tela de bloqueio segura, o cofre usa `AES-256-GCM` + `Argon2id` zerando RAM no `Lock()` (auto-lock 5 min), e `SearchRegistry`/`AIService` bloqueiam dados clínicos?
+- [ ] Em `TERM=linux` (TTY puro), todas as bordas, barras de progresso e cores ANSI 16 renderizam sem caracteres quebrados (`□`) passando em `ui.ValidateRNF02`?
+- [ ] A Regra 5 foi cumprida (`go vet ./...`, `go doc` nos pacotes, comentários pt-BR citando `RF`/`RNF`, checagem de imports cruzados retornando vazio e guias em `docs/` + `README.md` sincronizados)?
 
 ---
 

@@ -15,8 +15,11 @@ import (
 	"tui-workspace/internal/ui"
 )
 
-// --- Mocks ---
+// --- Mocks e auxiliares de teste ---
 
+// mockModule simula um contracts.WorkspaceModule completo implementando
+// também SubTabsProvider, InputCaptureChecker e TunnelCapable para testar
+// troca de abas, preservação de estado, redimensionamento e Modo Túnel.
 type mockModule struct {
 	id            contracts.ModuleID
 	title         string
@@ -33,26 +36,47 @@ type mockModule struct {
 	hints         []contracts.KeyHint
 }
 
-func (m *mockModule) ID() contracts.ModuleID               { return m.id }
-func (m *mockModule) Title() string                        { return m.title }
-func (m *mockModule) ContextColorToken() string            { return m.token }
-func (m *mockModule) Init() tea.Cmd                        { return nil }
-func (m *mockModule) ContextualHints() []contracts.KeyHint { return m.hints }
-func (m *mockModule) SubTabsHeader() string                { return m.subTabs }
-func (m *mockModule) IsCapturingText() bool                { return m.capturingText }
-func (m *mockModule) IsTunnelMode() bool                   { return m.tunnelMode }
-func (m *mockModule) SetTunnelMode(active bool)            { m.tunnelMode = active }
+// ID devolve o identificador simulado do módulo.
+func (m *mockModule) ID() contracts.ModuleID { return m.id }
 
+// Title devolve o título simulado do módulo.
+func (m *mockModule) Title() string { return m.title }
+
+// ContextColorToken devolve o token de cor semântica do módulo simulado.
+func (m *mockModule) ContextColorToken() string { return m.token }
+
+// Init não dispara comandos assíncronos no mock.
+func (m *mockModule) Init() tea.Cmd { return nil }
+
+// ContextualHints devolve os atalhos configurados para o rodapé dinâmico.
+func (m *mockModule) ContextualHints() []contracts.KeyHint { return m.hints }
+
+// SubTabsHeader devolve a barra de sub-abas simulada.
+func (m *mockModule) SubTabsHeader() string { return m.subTabs }
+
+// IsCapturingText informa se o mock simula um campo de texto em foco.
+func (m *mockModule) IsCapturingText() bool { return m.capturingText }
+
+// IsTunnelMode informa se o Modo Túnel está ativo neste mock.
+func (m *mockModule) IsTunnelMode() bool { return m.tunnelMode }
+
+// SetTunnelMode altera a flag de Modo Túnel do mock.
+func (m *mockModule) SetTunnelMode(active bool) { m.tunnelMode = active }
+
+// OnFocus contabiliza entradas de foco na aba do módulo.
 func (m *mockModule) OnFocus() tea.Cmd {
 	m.focusCount++
 	return nil
 }
 
+// OnBlur contabiliza saídas de foco da aba do módulo.
 func (m *mockModule) OnBlur() tea.Cmd {
 	m.blurCount++
 	return nil
 }
 
+// Update registra dimensões recebidas, incrementa counter com '+' e acumula
+// caracteres digitados para verificar isolamento de entrada.
 func (m *mockModule) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -71,30 +95,51 @@ func (m *mockModule) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	return m, nil
 }
 
+// View renderiza um resumo textual do estado atual do mock dentro de width x height.
 func (m *mockModule) View(width, height int) string {
 	return fmt.Sprintf("MOD:%s counter=%d typed=%s size=%dx%d", m.id, m.counter, m.typed, width, height)
 }
 
+// RenderTunnelView renderiza a visão dedicada de Modo Túnel do mock.
 func (m *mockModule) RenderTunnelView(width, height int) string {
 	return fmt.Sprintf("TUNNEL:%s size=%dx%d", m.id, width, height)
 }
 
+// mockPlainModule implementa apenas WorkspaceModule (sem TunnelCapable nem
+// interfaces opcionais) para testar o cartão de fallback do Modo Túnel em App.
 type mockPlainModule struct {
 	id    contracts.ModuleID
 	title string
 	state int
 }
 
-func (m *mockPlainModule) ID() contracts.ModuleID               { return m.id }
-func (m *mockPlainModule) Title() string                        { return m.title }
-func (m *mockPlainModule) ContextColorToken() string            { return "ctx_doc" }
-func (m *mockPlainModule) Init() tea.Cmd                        { return nil }
-func (m *mockPlainModule) OnFocus() tea.Cmd                     { return nil }
-func (m *mockPlainModule) OnBlur() tea.Cmd                      { return nil }
+// ID devolve o identificador do módulo simples.
+func (m *mockPlainModule) ID() contracts.ModuleID { return m.id }
+
+// Title devolve o título do módulo simples.
+func (m *mockPlainModule) Title() string { return m.title }
+
+// ContextColorToken devolve o token padrão ctx_doc.
+func (m *mockPlainModule) ContextColorToken() string { return "ctx_doc" }
+
+// Init retorna nil para o módulo simples.
+func (m *mockPlainModule) Init() tea.Cmd { return nil }
+
+// OnFocus retorna nil para o módulo simples.
+func (m *mockPlainModule) OnFocus() tea.Cmd { return nil }
+
+// OnBlur retorna nil para o módulo simples.
+func (m *mockPlainModule) OnBlur() tea.Cmd { return nil }
+
+// ContextualHints retorna nil para validar o fallback de hints do App.
 func (m *mockPlainModule) ContextualHints() []contracts.KeyHint { return nil }
+
+// View renderiza o estado mínimo do módulo simples.
 func (m *mockPlainModule) View(width, height int) string {
 	return fmt.Sprintf("PLAIN:%s state=%d", m.id, m.state)
 }
+
+// Update incrementa state ao receber a tecla 'x'.
 func (m *mockPlainModule) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cmd) {
 	if km, ok := msg.(tea.KeyMsg); ok && km.String() == "x" {
 		m.state++
@@ -102,12 +147,15 @@ func (m *mockPlainModule) Update(msg tea.Msg) (contracts.WorkspaceModule, tea.Cm
 	return m, nil
 }
 
+// mockTaskStore simula contracts.TaskStore em memória protegido por mutex para
+// validar a persistência da Captura Rápida TDAH sem depender de SQLite.
 type mockTaskStore struct {
 	mu     sync.Mutex
 	nextID int64
 	tasks  []contracts.Task
 }
 
+// CreateTask armazena t atribuindo ID incremental.
 func (s *mockTaskStore) CreateTask(t contracts.Task) (contracts.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -116,29 +164,52 @@ func (s *mockTaskStore) CreateTask(t contracts.Task) (contracts.Task, error) {
 	s.tasks = append(s.tasks, t)
 	return t, nil
 }
-func (s *mockTaskStore) UpdateTask(t contracts.Task) error        { return nil }
+
+// UpdateTask é um no-op no mock.
+func (s *mockTaskStore) UpdateTask(t contracts.Task) error { return nil }
+
+// GetTask devolve uma tarefa vazia no mock.
 func (s *mockTaskStore) GetTask(id int64) (contracts.Task, error) { return contracts.Task{}, nil }
+
+// ListTasks retorna todas as tarefas gravadas em memória.
 func (s *mockTaskStore) ListTasks(filter contracts.TaskFilter) ([]contracts.Task, error) {
 	return s.tasks, nil
 }
+
+// DeleteTask é um no-op no mock.
 func (s *mockTaskStore) DeleteTask(id int64) error { return nil }
+
+// IncrementPostpone é um no-op no mock.
 func (s *mockTaskStore) IncrementPostpone(id int64) (contracts.Task, error) {
 	return contracts.Task{}, nil
 }
-func (s *mockTaskStore) ListSubtasks(parentID int64) ([]contracts.Task, error)      { return nil, nil }
+
+// ListSubtasks retorna nil no mock.
+func (s *mockTaskStore) ListSubtasks(parentID int64) ([]contracts.Task, error) { return nil, nil }
+
+// ListRoutines retorna nil no mock.
 func (s *mockTaskStore) ListRoutines(today string) ([]contracts.RoutineItem, error) { return nil, nil }
-func (s *mockTaskStore) ToggleRoutine(id int64, today string) error                 { return nil }
-func (s *mockTaskStore) ResetRoutinesIfNewDay(today string) error                   { return nil }
+
+// ToggleRoutine é um no-op no mock.
+func (s *mockTaskStore) ToggleRoutine(id int64, today string) error { return nil }
+
+// ResetRoutinesIfNewDay é um no-op no mock.
+func (s *mockTaskStore) ResetRoutinesIfNewDay(today string) error { return nil }
+
+// CreateRoutine retorna um item vazio no mock.
 func (s *mockTaskStore) CreateRoutine(title string, today string) (contracts.RoutineItem, error) {
 	return contracts.RoutineItem{}, nil
 }
 
+// mockCalendarStore simula contracts.CalendarStore em memória para verificar
+// agendamentos automáticos gerados por @hoje na Captura Rápida.
 type mockCalendarStore struct {
 	mu     sync.Mutex
 	nextID int64
 	events []contracts.CalendarEvent
 }
 
+// CreateEvent registra ev em memória com ID incremental.
 func (c *mockCalendarStore) CreateEvent(ev contracts.CalendarEvent) (contracts.CalendarEvent, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -147,27 +218,42 @@ func (c *mockCalendarStore) CreateEvent(ev contracts.CalendarEvent) (contracts.C
 	c.events = append(c.events, ev)
 	return ev, nil
 }
+
+// UpdateEvent é um no-op no mock.
 func (c *mockCalendarStore) UpdateEvent(ev contracts.CalendarEvent) error { return nil }
-func (c *mockCalendarStore) DeleteEvent(id int64) error                   { return nil }
+
+// DeleteEvent é um no-op no mock.
+func (c *mockCalendarStore) DeleteEvent(id int64) error { return nil }
+
+// ListEventsBetween retorna nil no mock.
 func (c *mockCalendarStore) ListEventsBetween(start, end time.Time) ([]contracts.CalendarEvent, error) {
 	return nil, nil
 }
+
+// FindByICSUID retorna nil no mock.
 func (c *mockCalendarStore) FindByICSUID(uid string) (*contracts.CalendarEvent, error) {
 	return nil, nil
 }
 
+// mockSearchRegistry simula contracts.SearchRegistry em memória para testar
+// indexação e busca na Paleta de Comandos (Ctrl+K).
 type mockSearchRegistry struct {
 	mu    sync.Mutex
 	items []contracts.SearchItem
 }
 
+// Upsert adiciona item ao índice em memória.
 func (s *mockSearchRegistry) Upsert(item contracts.SearchItem) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.items = append(s.items, item)
 	return nil
 }
+
+// Delete é um no-op no mock.
 func (s *mockSearchRegistry) Delete(id string) error { return nil }
+
+// Query filtra itens por correspondência case-insensitive em Title ou Snippet.
 func (s *mockSearchRegistry) Query(text string, limit int) ([]contracts.SearchItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -184,52 +270,86 @@ func (s *mockSearchRegistry) Query(text string, limit int) ([]contracts.SearchIt
 	return res, nil
 }
 
+// mockVault simula contracts.ClinicalVault para testar o comando global de
+// bloqueio manual pela Paleta e a renderização do status no cabeçalho.
 type mockVault struct {
 	mu     sync.Mutex
 	status contracts.VaultStatus
 	locked int
 }
 
+// Status devolve o estado atual simulado do cofre protegido por mutex.
 func (v *mockVault) Status() contracts.VaultStatus {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.status
 }
-func (v *mockVault) MountPoint() string                         { return "/mnt/cofre_clinico" }
-func (v *mockVault) DeviceStatus() string                       { return "MOUNTED" }
-func (v *mockVault) RemainingLockSeconds() int                  { return 240 }
-func (v *mockVault) Unlock(passphrase string) error             { return nil }
-func (v *mockVault) Lock()                                      { v.mu.Lock(); v.status = contracts.VaultLocked; v.locked++; v.mu.Unlock() }
-func (v *mockVault) TouchActivity()                             {}
+
+// MountPoint devolve o caminho padrão do cofre simulado.
+func (v *mockVault) MountPoint() string { return "/mnt/cofre_clinico" }
+
+// DeviceStatus devolve "MOUNTED" no mock.
+func (v *mockVault) DeviceStatus() string { return "MOUNTED" }
+
+// RemainingLockSeconds devolve 240s no mock.
+func (v *mockVault) RemainingLockSeconds() int { return 240 }
+
+// Unlock é um no-op no mock.
+func (v *mockVault) Unlock(passphrase string) error { return nil }
+
+// Lock muda o status para VaultLocked e contabiliza quantas vezes foi trancado.
+func (v *mockVault) Lock() { v.mu.Lock(); v.status = contracts.VaultLocked; v.locked++; v.mu.Unlock() }
+
+// TouchActivity é um no-op no mock.
+func (v *mockVault) TouchActivity() {}
+
+// ListPatients retorna nil no mock.
 func (v *mockVault) ListPatients() ([]contracts.Patient, error) { return nil, nil }
+
+// CreatePatient retorna um paciente vazio no mock.
 func (v *mockVault) CreatePatient(codeAlias, status string) (contracts.Patient, error) {
 	return contracts.Patient{}, nil
 }
+
+// ListSessions retorna nil no mock.
 func (v *mockVault) ListSessions(patientID int64) ([]contracts.ClinicalSession, error) {
 	return nil, nil
 }
+
+// SaveSession retorna uma sessão vazia no mock.
 func (v *mockVault) SaveSession(s contracts.ClinicalSession) (contracts.ClinicalSession, error) {
 	return contracts.ClinicalSession{}, nil
 }
 
+// mockAIService simula contracts.AIService para validar sondagens assíncronas
+// de disponibilidade e modelo no Init/Update de App.
 type mockAIService struct {
 	available bool
 	models    []string
 	calls     int32
 }
 
+// IsAvailable incrementa o contador atômico de chamadas e retorna available.
 func (a *mockAIService) IsAvailable(ctx context.Context) bool {
 	atomic.AddInt32(&a.calls, 1)
 	return a.available
 }
+
+// ListModels retorna os nomes de modelos simulados.
 func (a *mockAIService) ListModels(ctx context.Context) ([]string, error) { return a.models, nil }
+
+// Generate retorna string vazia no mock.
 func (a *mockAIService) Generate(ctx context.Context, req contracts.AIRequest) (string, error) {
 	return "", nil
 }
+
+// Embed retorna nil no mock.
 func (a *mockAIService) Embed(ctx context.Context, caller contracts.ModuleID, text string) ([]float32, error) {
 	return nil, nil
 }
 
+// newTestStyles carrega o tema padrão em diretório temporário para construir
+// estilos determinísticos nos testes do pacote core.
 func newTestStyles(t *testing.T) *ui.Styles {
 	t.Helper()
 	theme, err := ui.LoadTheme(t.TempDir())
@@ -239,6 +359,8 @@ func newTestStyles(t *testing.T) *ui.Styles {
 	return ui.NewStyles(theme)
 }
 
+// typeText envia cada rune de s como tea.KeyMsg para App.Update e combina os
+// comandos resultantes em um tea.Batch.
 func typeText(t *testing.T, app *App, s string) tea.Cmd {
 	t.Helper()
 	var cmds []tea.Cmd
@@ -257,8 +379,11 @@ func typeText(t *testing.T, app *App, s string) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// --- Tests ---
+// --- Testes unitários do núcleo ---
 
+// TestInMemoryBusConcurrentAndReentry valida a segurança concorrente do
+// InMemoryBus sob o detector -race e comprova ausência de deadlock quando um
+// handler publica ou assina novos tópicos de forma reentrante (RF-CORE-04, RNF-05).
 func TestInMemoryBusConcurrentAndReentry(t *testing.T) {
 	bus := NewEventBus()
 
@@ -276,12 +401,12 @@ func TestInMemoryBusConcurrentAndReentry(t *testing.T) {
 		received = append(received, ev.Topic)
 		mu.Unlock()
 
-		// Republish inside handler to verify no deadlock under RLock/Lock.
+		// Republica dentro do próprio handler para confirmar ausência de deadlock sob RLock/Lock.
 		bus.Publish(contracts.DomainEvent{
 			Topic:  contracts.EvtTaskScheduled,
 			Source: contracts.ModTDAH,
 		})
-		// Subscribe dynamically inside handler.
+		// Assina dinamicamente outro tópico dentro do handler em execução.
 		bus.Subscribe(contracts.EvtEntityLinked, func(ev2 contracts.DomainEvent) {
 			atomic.AddInt32(&chained, 1)
 		})
@@ -304,7 +429,7 @@ func TestInMemoryBusConcurrentAndReentry(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Concurrent stress test for -race verification.
+	// Teste de estresse concorrente para validação com CGO_ENABLED=1 go test -race.
 	var wg sync.WaitGroup
 	for g := 0; g < 16; g++ {
 		wg.Add(1)
@@ -333,6 +458,9 @@ func TestInMemoryBusConcurrentAndReentry(t *testing.T) {
 	}
 }
 
+// TestRegistryAndAppPreserveModuleState comprova que alternar entre os 7
+// módulos via Alt+1..7, F9/F10 (com wrap-around) e SwitchToID preserva o
+// estado interno em memória e dispara OnBlur/OnFocus corretamente (RF-CORE-01, RNF-03).
 func TestRegistryAndAppPreserveModuleState(t *testing.T) {
 	mods := []*mockModule{
 		{id: contracts.ModDashboard, title: "Inicio", token: "ctx_tdah"},
@@ -365,14 +493,14 @@ func TestRegistryAndAppPreserveModuleState(t *testing.T) {
 		InitialHeight: 30,
 	})
 
-	// Mutate state on Dashboard (tab 1).
+	// Altera estado interno no Dashboard (aba 1).
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'+'}})
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'+'}})
 	if mods[0].counter != 2 {
 		t.Fatalf("expected dashboard counter 2, got %d", mods[0].counter)
 	}
 
-	// Switch to Docencia (Alt+5 -> index 4).
+	// Alterna para Docência via Alt+5 (índice 4).
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}, Alt: true})
 	if reg.ActiveIndex() != 4 || reg.Active().ID() != contracts.ModTeaching {
 		t.Fatalf("expected active module teaching (idx 4), got idx=%d id=%v", reg.ActiveIndex(), reg.Active().ID())
@@ -381,13 +509,13 @@ func TestRegistryAndAppPreserveModuleState(t *testing.T) {
 		t.Fatalf("expected OnBlur on mod0 (%d) and OnFocus on mod4 (%d)", mods[0].blurCount, mods[4].focusCount)
 	}
 
-	// Mutate state on Docencia.
+	// Altera estado interno em Docência.
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'+'}})
 	if mods[4].counter != 1 {
 		t.Fatalf("expected teaching counter 1, got %d", mods[4].counter)
 	}
 
-	// F10 -> next tab (index 5: coding), F9 -> prev tab (index 4: teaching).
+	// F10 avança para próxima aba (índice 5: coding) e F9 volta para Docência (índice 4).
 	app.Update(tea.KeyMsg{Type: tea.KeyF10})
 	if reg.ActiveIndex() != 5 {
 		t.Fatalf("expected F10 to switch to index 5, got %d", reg.ActiveIndex())
@@ -397,7 +525,7 @@ func TestRegistryAndAppPreserveModuleState(t *testing.T) {
 		t.Fatalf("expected F9 to switch back to index 4, got %d", reg.ActiveIndex())
 	}
 
-	// Alt+7 -> index 6 (TDAH), F10 wraps to index 0 (Dashboard).
+	// Alt+7 ativa TDAH (índice 6) e F10 faz wrap-around para o Dashboard (índice 0).
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}, Alt: true})
 	if reg.ActiveIndex() != 6 || reg.Active().ID() != contracts.ModTDAH {
 		t.Fatalf("expected Alt+7 to activate TDAH (idx 6), got %d", reg.ActiveIndex())
@@ -410,12 +538,15 @@ func TestRegistryAndAppPreserveModuleState(t *testing.T) {
 		t.Fatalf("module state was lost on tab switching: mod0=%d mod4=%d", mods[0].counter, mods[4].counter)
 	}
 
-	// SwitchToID check
+	// Verifica navegação direta por ModuleID via SwitchToID.
 	if _, _, changed := reg.SwitchToID(contracts.ModCoding); !changed || reg.Active().ID() != contracts.ModCoding {
 		t.Fatalf("expected SwitchToID(ModCoding) to change active module")
 	}
 }
 
+// TestParseQuickCapture verifica a extração de contextos (#dev, #psi, #doc, #arq,
+// padrão #tdah), marcador @hoje/@today, múltiplas tags e preservação de tokens
+// numéricos como "#14" no título (RF-TDAH-01).
 func TestParseQuickCapture(t *testing.T) {
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
 
@@ -487,6 +618,10 @@ func TestParseQuickCapture(t *testing.T) {
 	}
 }
 
+// TestQuickCaptureFlow valida o fluxo completo de Captura Rápida TDAH via
+// Ctrl+Space: abertura sobre módulo ativo, conformidade RNF-02, não interferência
+// de '?', retorno imediato de foco no Enter, gravação em TaskStore/CalendarStore/
+// SearchRegistry, publicação no EventBus e cancelamento limpo via Esc (RF-TDAH-01, RF-CORE-04).
 func TestQuickCaptureFlow(t *testing.T) {
 	bus := NewEventBus()
 	tasks := &mockTaskStore{}
@@ -519,28 +654,28 @@ func TestQuickCaptureFlow(t *testing.T) {
 		InitialHeight: 30,
 	})
 
-	// Simulate active module state before opening Quick Capture.
+	// Simula estado alterado no módulo ativo antes de abrir a Captura Rápida.
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'+'}})
 	if docMod.counter != 1 {
 		t.Fatalf("expected docMod counter=1, got %d", docMod.counter)
 	}
 
-	// Open Quick Capture with Ctrl+Space (ctrl+@).
+	// Abre a Captura Rápida usando Ctrl+Space (ctrl+@).
 	app.Update(tea.KeyMsg{Type: tea.KeyCtrlAt})
 	if app.modal != modalQuickCapture {
 		t.Fatalf("expected modalQuickCapture, got %v", app.modal)
 	}
 
-	// Validate modal View against strict RNF-02.
+	// Valida que a renderização do modal obedece estritamente ao RNF-02.
 	modalView := app.View()
 	if err := ui.ValidateRNF02(modalView); err != nil {
 		t.Fatalf("QuickCapture modal RNF-02 error: %v", err)
 	}
 
-	// Type task including '?' (must NOT open Help modal) and spaces.
+	// Digita tarefa contendo '?' (não deve abrir modal de Ajuda) e espaços.
 	typeText(t, app, "Revisar questao? #dev @hoje")
 
-	// Submit with Enter: modal must close immediately returning focus to docMod.
+	// Confirma com Enter: o modal fecha imediatamente devolvendo o foco a docMod.
 	_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if app.modal != modalNone {
 		t.Fatalf("expected modal to close immediately on Enter, got %v", app.modal)
@@ -549,7 +684,7 @@ func TestQuickCaptureFlow(t *testing.T) {
 		t.Fatalf("expected async tea.Cmd from Quick Capture Enter")
 	}
 
-	// Execute async command and feed result back to App.
+	// Executa o comando assíncrono e devolve a mensagem ao ciclo do App.
 	msg := cmd()
 	app.Update(msg)
 
@@ -572,13 +707,13 @@ func TestQuickCaptureFlow(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Active module state must be preserved and immediately focused again.
+	// Confirma preservação de estado e foco imediato no módulo anterior.
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'+'}})
 	if docMod.counter != 2 || docMod.typed != "" {
 		t.Fatalf("expected docMod counter=2 and no leaked text, got counter=%d typed=%q", docMod.counter, docMod.typed)
 	}
 
-	// Test Esc cancel preserves module state and writes nothing.
+	// Testa cancelamento com Esc sem criar tarefa nem vazar entrada.
 	app.Update(tea.KeyMsg{Type: tea.KeyCtrlAt})
 	typeText(t, app, "Descartar isso")
 	_, escCmd := app.Update(tea.KeyMsg{Type: tea.KeyEsc})
@@ -590,6 +725,10 @@ func TestQuickCaptureFlow(t *testing.T) {
 	}
 }
 
+// TestCommandPaletteAndGlobalSearch valida a Paleta de Comandos (Ctrl+K):
+// filtragem em tempo real, consulta ao SearchRegistry com salto para o módulo
+// dono do item e execução do comando global de trancar o Cofre Clínico
+// (RF-CORE-02, RF-PSI-03).
 func TestCommandPaletteAndGlobalSearch(t *testing.T) {
 	dash := &mockModule{id: contracts.ModDashboard, title: "Inicio", token: "ctx_tdah"}
 	coding := &mockModule{id: contracts.ModCoding, title: "Programacao", token: "ctx_dev"}
@@ -611,7 +750,7 @@ func TestCommandPaletteAndGlobalSearch(t *testing.T) {
 		InitialHeight: 30,
 	})
 
-	// Open Palette with Ctrl+K.
+	// Abre a Paleta com Ctrl+K.
 	_, initSearchCmd := app.Update(tea.KeyMsg{Type: tea.KeyCtrlK})
 	if app.modal != modalPalette {
 		t.Fatalf("expected modalPalette, got %v", app.modal)
@@ -624,10 +763,10 @@ func TestCommandPaletteAndGlobalSearch(t *testing.T) {
 		t.Fatalf("Palette modal RNF-02 error: %v", err)
 	}
 
-	// Type search filter matching our snippet in SearchRegistry.
+	// Digita termo de busca correspondente ao snippet indexado no SearchRegistry.
 	cmd := typeText(t, app, "WAL")
 	if cmd != nil {
-		// Execute batched query cmds.
+		// Executa os comandos assíncronos em lote da busca incremental.
 		msg := cmd()
 		if batch, ok := msg.(tea.BatchMsg); ok {
 			for _, sub := range batch {
@@ -645,7 +784,7 @@ func TestCommandPaletteAndGlobalSearch(t *testing.T) {
 		t.Fatalf("expected search result for WAL, got %+v", entries)
 	}
 
-	// Press Enter -> closes palette and navigates to ModCoding!
+	// Enter fecha a paleta e navega automaticamente para ModCoding.
 	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if app.modal != modalNone {
 		t.Fatalf("expected palette to close on Enter")
@@ -654,7 +793,7 @@ func TestCommandPaletteAndGlobalSearch(t *testing.T) {
 		t.Fatalf("expected navigation to ModCoding, got %v", reg.Active().ID())
 	}
 
-	// Also verify "Trancar Cofre Clinico" command via Palette.
+	// Valida também a execução do comando global "Trancar Cofre Clinico" via Paleta.
 	app.Update(tea.KeyMsg{Type: tea.KeyCtrlK})
 	typeText(t, app, "Trancar Cofre")
 	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -663,6 +802,9 @@ func TestCommandPaletteAndGlobalSearch(t *testing.T) {
 	}
 }
 
+// TestHelpModalAndInputCaptureChecker garante que '?' só abre a Ajuda Global
+// quando o módulo ativo não está capturando texto (InputCaptureChecker) e que o
+// modal resultante respeita RNF-02 (RNF-02, RNF-03).
 func TestHelpModalAndInputCaptureChecker(t *testing.T) {
 	mod := &mockModule{id: contracts.ModTeaching, title: "Docencia", token: "ctx_doc", capturingText: true}
 	app := NewApp(AppConfig{
@@ -672,7 +814,7 @@ func TestHelpModalAndInputCaptureChecker(t *testing.T) {
 		InitialHeight: 30,
 	})
 
-	// While IsCapturingText() == true, '?' must go to module, NOT open Help.
+	// Enquanto IsCapturingText() == true, '?' deve ser repassado ao módulo, sem abrir Ajuda.
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	if app.modal != modalNone {
 		t.Fatalf("expected Help modal NOT to open when active module captures text")
@@ -681,7 +823,7 @@ func TestHelpModalAndInputCaptureChecker(t *testing.T) {
 		t.Fatalf("expected '?' to be forwarded to module, got typed=%q", mod.typed)
 	}
 
-	// When IsCapturingText() == false, '?' opens Help modal.
+	// Com IsCapturingText() == false, '?' abre o modal de Ajuda Global.
 	mod.capturingText = false
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	if app.modal != modalHelp {
@@ -691,13 +833,17 @@ func TestHelpModalAndInputCaptureChecker(t *testing.T) {
 		t.Fatalf("Help modal RNF-02 error: %v", err)
 	}
 
-	// Pressing '?' or Esc closes Help modal.
+	// Esc fecha o modal de Ajuda.
 	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	if app.modal != modalNone {
 		t.Fatalf("expected modalHelp to close on Esc")
 	}
 }
 
+// TestTunnelModeAndBusNavigationAndSizing verifica propagação de WindowSizeMsg
+// (RNF-04), contagem exata de linhas, atualização do Pomodoro via EventBus,
+// navegação via EvtNavigateModule, delegação do Modo Túnel (F11/Ctrl+F) para
+// TunnelCapable e renderização de fallback (RF-TDAH-04, RF-TDAH-05, RF-CORE-04).
 func TestTunnelModeAndBusNavigationAndSizing(t *testing.T) {
 	bus := NewEventBus()
 	dash := &mockPlainModule{id: contracts.ModDashboard, title: "Inicio"}
@@ -714,13 +860,13 @@ func TestTunnelModeAndBusNavigationAndSizing(t *testing.T) {
 		InitialHeight: 24,
 	})
 
-	// Init checks Ollama and propagates WindowSizeMsg.
+	// Verifica cálculo de altura interna (height - 2) repassado aos módulos.
 	app.Update(tea.WindowSizeMsg{Width: 90, Height: 28})
 	if tdah.lastWidth != 90 || tdah.lastHeight != 26 {
 		t.Fatalf("expected inner size 90x26 propagated to modules, got %dx%d", tdah.lastWidth, tdah.lastHeight)
 	}
 
-	// Check exact view line count.
+	// Garante que View() gera exatamente a quantidade de linhas do terminal.
 	view := app.View()
 	if err := ui.ValidateRNF02(view); err != nil {
 		t.Fatalf("normal View RNF-02 error: %v", err)
@@ -730,7 +876,7 @@ func TestTunnelModeAndBusNavigationAndSizing(t *testing.T) {
 		t.Fatalf("expected exact 28 lines in View(), got %d", len(lines))
 	}
 
-	// Publish EvtPomodoroUpdated and EvtNavigateModule.
+	// Publica EvtPomodoroUpdated e EvtNavigateModule no barramento.
 	bus.Publish(contracts.DomainEvent{
 		Topic:  contracts.EvtPomodoroUpdated,
 		Source: contracts.ModTDAH,
@@ -750,7 +896,7 @@ func TestTunnelModeAndBusNavigationAndSizing(t *testing.T) {
 		},
 	})
 
-	// Next Update drains queued navigation and renders pomodoro in header.
+	// O próximo Update drena a fila de navegação e exibe o timer no cabeçalho.
 	app.Update(coreTickMsg(time.Now()))
 	if reg.Active().ID() != contracts.ModTDAH {
 		t.Fatalf("expected EvtNavigateModule to switch active module to ModTDAH, got %v", reg.Active().ID())
@@ -760,7 +906,7 @@ func TestTunnelModeAndBusNavigationAndSizing(t *testing.T) {
 		t.Fatalf("expected header to contain pomodoro timer 'FOCUS 15:00', got:\n%s", headerView)
 	}
 
-	// Toggle Tunnel Mode (F11) -> delegates to TunnelCapable without Header/Footer.
+	// F11 ativa o Modo Túnel delegando à visão TunnelCapable sem Header/Footer.
 	app.Update(tea.KeyMsg{Type: tea.KeyF11})
 	if !app.IsTunnelMode() || !tdah.IsTunnelMode() {
 		t.Fatalf("expected Tunnel Mode active on App and ModTDAH")
@@ -776,13 +922,13 @@ func TestTunnelModeAndBusNavigationAndSizing(t *testing.T) {
 		t.Fatalf("expected RenderTunnelView(90, 28), got:\n%s", tunnelView)
 	}
 
-	// Toggle off with Ctrl+F.
+	// Ctrl+F alterna de volta para o modo normal.
 	app.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
 	if app.IsTunnelMode() || tdah.IsTunnelMode() {
 		t.Fatalf("expected Ctrl+F to exit Tunnel Mode")
 	}
 
-	// Fallback Tunnel Mode when no TunnelCapable module is registered.
+	// Valida o fallback do Modo Túnel quando nenhum módulo implementa TunnelCapable.
 	plainOnlyApp := NewApp(AppConfig{
 		Styles:        newTestStyles(t),
 		Registry:      NewRegistry(&mockPlainModule{id: contracts.ModDashboard, title: "Inicio"}),
@@ -799,6 +945,9 @@ func TestTunnelModeAndBusNavigationAndSizing(t *testing.T) {
 	}
 }
 
+// TestKeymapClassifications valida a classificação de todos os atalhos globais
+// (Alt+1..7, rejeição de Alt+8, F9/F10, variações de Ctrl+Space, Ctrl+K,
+// F11/Ctrl+F, '?', Ctrl+C e Ctrl+Q) em keymap.go (RF-CORE-01, RNF-01, RNF-03).
 func TestKeymapClassifications(t *testing.T) {
 	for i := 0; i < 7; i++ {
 		msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{rune('1' + i)}, Alt: true}
@@ -846,6 +995,9 @@ func TestKeymapClassifications(t *testing.T) {
 	}
 }
 
+// TestLineInputEditingAndRNF02LongOverflow valida as operações de edição do
+// cursor em lineInput (Left, Ctrl+W, Home, Delete, End, Backspace) e a
+// renderização truncada em RNF-02 quando o texto excede a largura visível.
 func TestLineInputEditingAndRNF02LongOverflow(t *testing.T) {
 	li := newLineInput("> ")
 	li.Focus()
@@ -860,7 +1012,7 @@ func TestLineInputEditingAndRNF02LongOverflow(t *testing.T) {
 		t.Fatalf("unexpected value: %q", li.Value())
 	}
 
-	// Move left 5 (past 'gamma') and delete "beta " using Ctrl+W, then Home + insert prefix.
+	// Recua 5 posições (antes de 'gamma'), remove "beta " com Ctrl+W e testa Home/Delete/End/Backspace.
 	for i := 0; i < 5; i++ {
 		li.Update(tea.KeyMsg{Type: tea.KeyLeft})
 	}
@@ -891,6 +1043,9 @@ func TestLineInputEditingAndRNF02LongOverflow(t *testing.T) {
 	}
 }
 
+// TestNarrowLayoutInitAndQuit valida Init(), disparo inicial de OnFocus(),
+// estabilidade visual em layouts estreitos (40x12 e 80x24) com RNF-02/RNF-04,
+// renderização de atalhos do módulo no modal de Ajuda e encerramento por Ctrl+Q.
 func TestNarrowLayoutInitAndQuit(t *testing.T) {
 	mod := &mockModule{
 		id:      contracts.ModDashboard,
@@ -924,14 +1079,14 @@ func TestNarrowLayoutInitAndQuit(t *testing.T) {
 		}
 	}
 
-	// Open Help modal with hints rendered and verify RNF-02.
+	// Abre modal de Ajuda com atalhos do módulo e valida RNF-02.
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	if err := ui.ValidateRNF02(app.View()); err != nil {
 		t.Fatalf("Help modal with hints RNF-02 error: %v", err)
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Ctrl+Q emits tea.Quit.
+	// Ctrl+Q deve emitir tea.QuitMsg.
 	_, quitCmd := app.Update(tea.KeyMsg{Type: tea.KeyCtrlQ})
 	if quitCmd == nil {
 		t.Fatalf("expected non-nil quit cmd on Ctrl+Q")

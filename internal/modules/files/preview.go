@@ -21,15 +21,22 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// Limites de leitura e renderização do painel de pré-visualização para evitar travamentos com arquivos grandes (RF-ARQ-02, RNF-05).
 const (
+	// maxTextPreviewBytes limita a leitura inicial de arquivos de texto e código (256 KiB).
 	maxTextPreviewBytes = 256 * 1024
-	maxCSVPreviewBytes  = 512 * 1024
-	maxPreviewLines     = 1500
-	maxCSVRows          = 300
+	// maxCSVPreviewBytes limita a leitura inicial de planilhas CSV (512 KiB).
+	maxCSVPreviewBytes = 512 * 1024
+	// maxPreviewLines limita a quantidade de linhas mantidas em memória no preview.
+	maxPreviewLines = 1500
+	// maxCSVRows limita a quantidade de linhas tabulares parseadas em CSVs extensos.
+	maxCSVRows = 300
 )
 
+// errPdftotextMissing sinaliza ausência do binário externo `pdftotext` para degradação graciosa (RNF-06).
 var errPdftotextMissing = errors.New("pdftotext indisponivel no sistema")
 
+// defaultPdftotextRunner extrai texto bruto de um arquivo PDF via `pdftotext <path> -` (RF-ARQ-02, RNF-06).
 func defaultPdftotextRunner(ctx context.Context, path string) ([]byte, error) {
 	if _, err := exec.LookPath("pdftotext"); err != nil {
 		return nil, errPdftotextMissing
@@ -48,6 +55,9 @@ func defaultPdftotextRunner(ctx context.Context, path string) ([]byte, error) {
 	return stdout.Bytes(), nil
 }
 
+// loadPreviewCmd agenda um tea.Cmd assíncrono para inspecionar diretórios, extrair PDFs ou
+// ler e formatar Markdown, código, CSV, texto ou binários, aplicando sanitização RNF-02 e
+// descartando respostas antigas via m.preview.reqSeq (RF-ARQ-02, RNF-05, RNF-06).
 func (m *Module) loadPreviewCmd(targetPath string) tea.Cmd {
 	m.preview.reqSeq++
 	seq := m.preview.reqSeq
@@ -213,6 +223,7 @@ func (m *Module) loadPreviewCmd(targetPath string) tea.Cmd {
 	}
 }
 
+// readFilePrefix lê até maxBytes do início do arquivo indicando se o conteúdo foi truncado (RNF-05).
 func readFilePrefix(path string, maxBytes int) ([]byte, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -231,6 +242,7 @@ func readFilePrefix(path string, maxBytes int) ([]byte, bool, error) {
 	return buf[:n], false, nil
 }
 
+// isProbablyBinary detecta bytes nulos ou excesso (>20%) de bytes de controle nos primeiros 4 KiB (RF-ARQ-02).
 func isProbablyBinary(data []byte) bool {
 	if len(data) == 0 {
 		return false
@@ -251,6 +263,7 @@ func isProbablyBinary(data []byte) bool {
 	return float64(nonText)/float64(len(sample)) > 0.20
 }
 
+// splitBoundedLines divide s em linhas limitando o resultado a maxLines.
 func splitBoundedLines(s string, maxLines int) []string {
 	lines := strings.Split(s, "\n")
 	if len(lines) > 1 && lines[len(lines)-1] == "" {
@@ -265,6 +278,7 @@ func splitBoundedLines(s string, maxLines int) []string {
 	return lines
 }
 
+// buildDirPreviewLines constrói um sumário estilizado dos primeiros 40 itens de um diretório (RF-ARQ-02).
 func buildDirPreviewLines(dirPath string, styles *ui.Styles) []string {
 	entries, err := readDirectoryEntries(dirPath)
 	if err != nil {
@@ -297,6 +311,7 @@ func buildDirPreviewLines(dirPath string, styles *ui.Styles) []string {
 	return lines
 }
 
+// renderCSVPreviewLines formata dados CSV como tabela ASCII com larguras alinhadas e cabeçalho destacado (RF-ARQ-02, RNF-02).
 func renderCSVPreviewLines(clean string, styles *ui.Styles) []string {
 	if strings.TrimSpace(clean) == "" {
 		return []string{styles.TextMuted.Render("(CSV vazio)")}
@@ -373,6 +388,7 @@ func renderCSVPreviewLines(clean string, styles *ui.Styles) []string {
 	return out
 }
 
+// parseCSVFlexible analisa CSV separado por vírgula e faz fallback automático para ponto e vírgula ';'.
 func parseCSVFlexible(clean string) ([][]string, error) {
 	r := csv.NewReader(strings.NewReader(clean))
 	r.FieldsPerRecord = -1
@@ -390,6 +406,7 @@ func parseCSVFlexible(clean string) ([][]string, error) {
 	return records, err
 }
 
+// renderNumberedPlainLines adiciona numeração de linhas alinhada à direita para texto plano e PDFs.
 func renderNumberedPlainLines(rawLines []string, styles *ui.Styles) []string {
 	numW := len(strconv.Itoa(len(rawLines)))
 	if numW < 2 {
@@ -403,6 +420,7 @@ func renderNumberedPlainLines(rawLines []string, styles *ui.Styles) []string {
 	return out
 }
 
+// renderMarkdownPreviewLines aplica realce estrutural para títulos, citações, listas, divisores e cercas de código Markdown (RF-ARQ-02).
 func renderMarkdownPreviewLines(rawLines []string, styles *ui.Styles) []string {
 	numW := len(strconv.Itoa(len(rawLines)))
 	if numW < 2 {
@@ -446,6 +464,7 @@ func renderMarkdownPreviewLines(rawLines []string, styles *ui.Styles) []string {
 	return out
 }
 
+// isCodeExtension identifica extensões de código-fonte e configuração elegíveis para realce léxico (RF-ARQ-02).
 func isCodeExtension(ext string) bool {
 	switch ext {
 	case ".go", ".py", ".js", ".ts", ".jsx", ".tsx", ".rs", ".c", ".h", ".cpp", ".hpp",
@@ -457,6 +476,7 @@ func isCodeExtension(ext string) bool {
 	}
 }
 
+// isCodeFilename identifica arquivos técnicos conhecidos sem extensão padrão (ex.: Makefile, go.mod).
 func isCodeFilename(base string) bool {
 	switch strings.ToLower(base) {
 	case "makefile", "dockerfile", "go.mod", "go.sum", ".gitignore":
@@ -466,6 +486,7 @@ func isCodeFilename(base string) bool {
 	}
 }
 
+// codeKeywords lista palavras reservadas de Go, Python, Rust, JS/TS e SQL para realce léxico sem dependências pesadas.
 var codeKeywords = map[string]bool{
 	"package": true, "import": true, "func": true, "type": true, "struct": true,
 	"interface": true, "var": true, "const": true, "return": true, "if": true,
@@ -480,6 +501,7 @@ var codeKeywords = map[string]bool{
 	"DELETE": true, "CREATE": true, "TABLE": true, "INTO": true, "VALUES": true,
 }
 
+// renderCodePreviewLines numera as linhas e aplica highlightCodeLine usando tokens semânticos do tema (RF-ARQ-02, RNF-01).
 func renderCodePreviewLines(rawLines []string, ext string, styles *ui.Styles) []string {
 	numW := len(strconv.Itoa(len(rawLines)))
 	if numW < 2 {
@@ -493,6 +515,7 @@ func renderCodePreviewLines(rawLines []string, ext string, styles *ui.Styles) []
 	return out
 }
 
+// highlightCodeLine colore comentários, literais de string, palavras-chave e números em uma linha de código.
 func highlightCodeLine(line, ext string, styles *ui.Styles) string {
 	if line == "" {
 		return ""
@@ -509,7 +532,7 @@ func highlightCodeLine(line, ext string, styles *ui.Styles) string {
 	for i < len(line) {
 		ch := line[i]
 
-		// Inline comments
+		// Comentários inline.
 		if ch == '/' && i+1 < len(line) && line[i+1] == '/' {
 			b.WriteString(styles.TextMuted.Render(line[i:]))
 			break
@@ -519,7 +542,7 @@ func highlightCodeLine(line, ext string, styles *ui.Styles) string {
 			break
 		}
 
-		// Quoted string literals
+		// Literais de string entre aspas.
 		if ch == '"' || ch == '\'' || ch == '`' {
 			quote := ch
 			j := i + 1
@@ -539,7 +562,7 @@ func highlightCodeLine(line, ext string, styles *ui.Styles) string {
 			continue
 		}
 
-		// Identifiers / keywords
+		// Identificadores e palavras reservadas.
 		if isIdentStart(ch) {
 			j := i + 1
 			for j < len(line) && isIdentPart(line[j]) {
@@ -555,7 +578,7 @@ func highlightCodeLine(line, ext string, styles *ui.Styles) string {
 			continue
 		}
 
-		// Numeric literals
+		// Literais numéricos.
 		if ch >= '0' && ch <= '9' {
 			j := i + 1
 			for j < len(line) && (unicode.IsDigit(rune(line[j])) || line[j] == '.' || line[j] == 'x' || (line[j] >= 'a' && line[j] <= 'f') || (line[j] >= 'A' && line[j] <= 'F')) {
@@ -566,7 +589,7 @@ func highlightCodeLine(line, ext string, styles *ui.Styles) string {
 			continue
 		}
 
-		// Plain punctuation / spaces run
+		// Sequência de pontuação ou espaços.
 		j := i + 1
 		for j < len(line) {
 			next := line[j]
@@ -581,14 +604,17 @@ func highlightCodeLine(line, ext string, styles *ui.Styles) string {
 	return b.String()
 }
 
+// isIdentStart informa se b pode iniciar um identificador ASCII.
 func isIdentStart(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
 }
 
+// isIdentPart informa se b pode compor um identificador ASCII.
 func isIdentPart(b byte) bool {
 	return isIdentStart(b) || (b >= '0' && b <= '9')
 }
 
+// clampPreviewScroll limita m.preview.scrollOffset ao intervalo rolável do conteúdo carregado.
 func (m *Module) clampPreviewScroll(visibleRows int) {
 	if len(m.preview.lines) == 0 {
 		m.preview.scrollOffset = 0
@@ -609,6 +635,7 @@ func (m *Module) clampPreviewScroll(visibleRows int) {
 	}
 }
 
+// renderPreviewCard renderiza o painel direito em modo pré-visualização com título, carregamento e fatia rolada (RF-ARQ-02, RNF-02).
 func (m *Module) renderPreviewCard(focused bool, width, height int) string {
 	innerH := height - 2
 	if innerH < 1 {

@@ -15,20 +15,23 @@ import (
 	"tui-workspace/internal/ui"
 )
 
-// --- Mocks ---
+// --- Mocks thread-safe para isolamento dos testes unitários do Dashboard ---
 
+// mockBus simula contracts.EventBus em memória com suporte concorrente para testes de publicação e assinatura (RF-CORE-04).
 type mockBus struct {
 	mu        sync.RWMutex
 	handlers  map[contracts.EventTopic][]contracts.EventHandler
 	published []contracts.DomainEvent
 }
 
+// newMockBus cria um barramento de eventos em memória pronto para uso nos testes.
 func newMockBus() *mockBus {
 	return &mockBus{
 		handlers: make(map[contracts.EventTopic][]contracts.EventHandler),
 	}
 }
 
+// Subscribe registra um handler para topic sob proteção de mutex.
 func (b *mockBus) Subscribe(topic contracts.EventTopic, handler contracts.EventHandler) {
 	if handler == nil {
 		return
@@ -38,6 +41,7 @@ func (b *mockBus) Subscribe(topic contracts.EventTopic, handler contracts.EventH
 	b.mu.Unlock()
 }
 
+// Publish armazena o evento publicado e invoca os handlers assinados sem manter lock.
 func (b *mockBus) Publish(ev contracts.DomainEvent) {
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now()
@@ -53,6 +57,7 @@ func (b *mockBus) Publish(ev contracts.DomainEvent) {
 	}
 }
 
+// Published retorna uma cópia segura dos eventos publicados no barramento.
 func (b *mockBus) Published() []contracts.DomainEvent {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -61,6 +66,7 @@ func (b *mockBus) Published() []contracts.DomainEvent {
 	return out
 }
 
+// mockTaskStore simula contracts.TaskStore em memória para validar foco, inbox e subtarefas.
 type mockTaskStore struct {
 	mu       sync.Mutex
 	tasks    []contracts.Task
@@ -68,22 +74,40 @@ type mockTaskStore struct {
 	err      error
 }
 
+// CreateTask implementa contracts.TaskStore no mock retornando a tarefa sem persistência extra.
 func (s *mockTaskStore) CreateTask(t contracts.Task) (contracts.Task, error) { return t, nil }
-func (s *mockTaskStore) UpdateTask(t contracts.Task) error                   { return nil }
-func (s *mockTaskStore) GetTask(id int64) (contracts.Task, error)            { return contracts.Task{}, nil }
-func (s *mockTaskStore) DeleteTask(id int64) error                           { return nil }
+
+// UpdateTask implementa contracts.TaskStore no mock como operação no-op.
+func (s *mockTaskStore) UpdateTask(t contracts.Task) error { return nil }
+
+// GetTask implementa contracts.TaskStore no mock retornando estrutura vazia.
+func (s *mockTaskStore) GetTask(id int64) (contracts.Task, error) { return contracts.Task{}, nil }
+
+// DeleteTask implementa contracts.TaskStore no mock como operação no-op.
+func (s *mockTaskStore) DeleteTask(id int64) error { return nil }
+
+// IncrementPostpone implementa contracts.TaskStore no mock retornando tarefa vazia.
 func (s *mockTaskStore) IncrementPostpone(id int64) (contracts.Task, error) {
 	return contracts.Task{}, nil
 }
+
+// ListRoutines implementa contracts.TaskStore no mock retornando lista vazia.
 func (s *mockTaskStore) ListRoutines(today string) ([]contracts.RoutineItem, error) {
 	return nil, nil
 }
+
+// ToggleRoutine implementa contracts.TaskStore no mock como operação no-op.
 func (s *mockTaskStore) ToggleRoutine(id int64, today string) error { return nil }
-func (s *mockTaskStore) ResetRoutinesIfNewDay(today string) error   { return nil }
+
+// ResetRoutinesIfNewDay implementa contracts.TaskStore no mock como operação no-op.
+func (s *mockTaskStore) ResetRoutinesIfNewDay(today string) error { return nil }
+
+// CreateRoutine implementa contracts.TaskStore no mock retornando rotina vazia.
 func (s *mockTaskStore) CreateRoutine(title string, today string) (contracts.RoutineItem, error) {
 	return contracts.RoutineItem{}, nil
 }
 
+// ListTasks filtra as tarefas configuradas por Status ou devolve err simulado (RNF-06).
 func (s *mockTaskStore) ListTasks(filter contracts.TaskFilter) ([]contracts.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -100,6 +124,7 @@ func (s *mockTaskStore) ListTasks(filter contracts.TaskFilter) ([]contracts.Task
 	return out, nil
 }
 
+// ListSubtasks devolve uma cópia das subtarefas associadas a parentID ou erro simulado.
 func (s *mockTaskStore) ListSubtasks(parentID int64) ([]contracts.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -112,20 +137,30 @@ func (s *mockTaskStore) ListSubtasks(parentID int64) ([]contracts.Task, error) {
 	return out, nil
 }
 
+// mockCalendarStore simula contracts.CalendarStore em memória para testes da agenda diária.
 type mockCalendarStore struct {
 	mu     sync.Mutex
 	events []contracts.CalendarEvent
 	err    error
 }
 
+// CreateEvent implementa contracts.CalendarStore no mock retornando ev.
 func (c *mockCalendarStore) CreateEvent(ev contracts.CalendarEvent) (contracts.CalendarEvent, error) {
 	return ev, nil
 }
+
+// UpdateEvent implementa contracts.CalendarStore no mock como operação no-op.
 func (c *mockCalendarStore) UpdateEvent(ev contracts.CalendarEvent) error { return nil }
-func (c *mockCalendarStore) DeleteEvent(id int64) error                   { return nil }
+
+// DeleteEvent implementa contracts.CalendarStore no mock como operação no-op.
+func (c *mockCalendarStore) DeleteEvent(id int64) error { return nil }
+
+// FindByICSUID implementa contracts.CalendarStore no mock retornando nil.
 func (c *mockCalendarStore) FindByICSUID(uid string) (*contracts.CalendarEvent, error) {
 	return nil, nil
 }
+
+// ListEventsBetween devolve cópia segura dos eventos ou erro simulado para testar degradação.
 func (c *mockCalendarStore) ListEventsBetween(start, end time.Time) ([]contracts.CalendarEvent, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -137,18 +172,24 @@ func (c *mockCalendarStore) ListEventsBetween(start, end time.Time) ([]contracts
 	return out, nil
 }
 
+// mockHealthStore simula contracts.PersonalHealthStore para testes de sparkline de sono e energia.
 type mockHealthStore struct {
 	mu   sync.Mutex
 	logs []contracts.HealthPersonalLog
 	err  error
 }
 
+// UpsertHealthLog implementa contracts.PersonalHealthStore no mock retornando log.
 func (h *mockHealthStore) UpsertHealthLog(log contracts.HealthPersonalLog) (contracts.HealthPersonalLog, error) {
 	return log, nil
 }
+
+// GetHealthLogByDate implementa contracts.PersonalHealthStore no mock retornando nil.
 func (h *mockHealthStore) GetHealthLogByDate(date string) (*contracts.HealthPersonalLog, error) {
 	return nil, nil
 }
+
+// ListRecentHealthLogs devolve cópia dos registros recentes de saúde pessoal ou erro simulado.
 func (h *mockHealthStore) ListRecentHealthLogs(limit int) ([]contracts.HealthPersonalLog, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -160,49 +201,77 @@ func (h *mockHealthStore) ListRecentHealthLogs(limit int) ([]contracts.HealthPer
 	return out, nil
 }
 
+// mockVault simula contracts.ClinicalVault para testar exibição segura de estado trancado/aberto (RF-PSI-01).
 type mockVault struct {
 	mu     sync.Mutex
 	status contracts.VaultStatus
 }
 
+// Status retorna o estado atual protegido por mutex.
 func (v *mockVault) Status() contracts.VaultStatus {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.status
 }
+
+// SetStatus altera o estado do cofre simulado durante os testes.
 func (v *mockVault) SetStatus(st contracts.VaultStatus) {
 	v.mu.Lock()
 	v.status = st
 	v.mu.Unlock()
 }
-func (v *mockVault) MountPoint() string                         { return "/mnt/cofre_clinico" }
-func (v *mockVault) DeviceStatus() string                       { return "MOUNTED" }
-func (v *mockVault) RemainingLockSeconds() int                  { return 300 }
-func (v *mockVault) Unlock(passphrase string) error             { return nil }
-func (v *mockVault) Lock()                                      { v.SetStatus(contracts.VaultLocked) }
-func (v *mockVault) TouchActivity()                             {}
+
+// MountPoint retorna o caminho padrão do ponto de montagem clínico.
+func (v *mockVault) MountPoint() string { return "/mnt/cofre_clinico" }
+
+// DeviceStatus retorna o rótulo fixo do dispositivo nos testes.
+func (v *mockVault) DeviceStatus() string { return "MOUNTED" }
+
+// RemainingLockSeconds retorna tempo restante simulado de auto-lock.
+func (v *mockVault) RemainingLockSeconds() int { return 300 }
+
+// Unlock implementa contracts.ClinicalVault no mock sem erro.
+func (v *mockVault) Unlock(passphrase string) error { return nil }
+
+// Lock atualiza o estado simulado para VaultLocked.
+func (v *mockVault) Lock() { v.SetStatus(contracts.VaultLocked) }
+
+// TouchActivity implementa contracts.ClinicalVault no mock como no-op.
+func (v *mockVault) TouchActivity() {}
+
+// ListPatients implementa contracts.ClinicalVault no mock retornando nil.
 func (v *mockVault) ListPatients() ([]contracts.Patient, error) { return nil, nil }
+
+// CreatePatient implementa contracts.ClinicalVault no mock retornando paciente vazio.
 func (v *mockVault) CreatePatient(codeAlias, status string) (contracts.Patient, error) {
 	return contracts.Patient{}, nil
 }
+
+// ListSessions implementa contracts.ClinicalVault no mock retornando nil.
 func (v *mockVault) ListSessions(patientID int64) ([]contracts.ClinicalSession, error) {
 	return nil, nil
 }
+
+// SaveSession implementa contracts.ClinicalVault no mock retornando sessão vazia.
 func (v *mockVault) SaveSession(s contracts.ClinicalSession) (contracts.ClinicalSession, error) {
 	return contracts.ClinicalSession{}, nil
 }
 
+// mockAIService simula contracts.AIService para testar status online/offline do Ollama (RNF-06).
 type mockAIService struct {
 	mu        sync.Mutex
 	available bool
 	models    []string
 }
 
+// IsAvailable informa se o serviço simulado está ativo.
 func (a *mockAIService) IsAvailable(ctx context.Context) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.available
 }
+
+// ListModels devolve cópia da lista de modelos disponíveis simulados.
 func (a *mockAIService) ListModels(ctx context.Context) ([]string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -210,15 +279,20 @@ func (a *mockAIService) ListModels(ctx context.Context) ([]string, error) {
 	copy(out, a.models)
 	return out, nil
 }
+
+// Generate implementa contracts.AIService no mock retornando string vazia.
 func (a *mockAIService) Generate(ctx context.Context, req contracts.AIRequest) (string, error) {
 	return "", nil
 }
+
+// Embed implementa contracts.AIService no mock retornando nil.
 func (a *mockAIService) Embed(ctx context.Context, caller contracts.ModuleID, text string) ([]float32, error) {
 	return nil, nil
 }
 
-// --- Helpers ---
+// --- Helpers de teste ---
 
+// newTestStyles cria estilos Lipgloss em modo TrueColor ou ANSI 16 (RNF-01) restaurando o perfil ao final do teste.
 func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	t.Helper()
 	prev := lipgloss.ColorProfile()
@@ -240,6 +314,7 @@ func newTestStyles(t *testing.T, ansi16 bool) *ui.Styles {
 	return ui.NewStyles(theme)
 }
 
+// execNonBlockingCmd executa recursivamente comandos TEA síncronos/batches alimentando m.Update.
 func execNonBlockingCmd(t *testing.T, m *Module, cmd tea.Cmd) {
 	t.Helper()
 	if cmd == nil {
@@ -259,6 +334,7 @@ func execNonBlockingCmd(t *testing.T, m *Module, cmd tea.Cmd) {
 	execNonBlockingCmd(t, m, next)
 }
 
+// assertExactDimensions verifica se a saída renderizada possui exatamente wantHeight linhas com largura wantWidth (RNF-04).
 func assertExactDimensions(t *testing.T, rendered string, wantWidth, wantHeight int) {
 	t.Helper()
 	lines := strings.Split(rendered, "\n")
@@ -272,6 +348,7 @@ func assertExactDimensions(t *testing.T, rendered string, wantWidth, wantHeight 
 	}
 }
 
+// assertRNF02 valida que rendered contém apenas caracteres permitidos pela RNF-02.
 func assertRNF02(t *testing.T, rendered string) {
 	t.Helper()
 	if err := ui.ValidateRNF02(rendered); err != nil {
@@ -279,10 +356,12 @@ func assertRNF02(t *testing.T, rendered string) {
 	}
 }
 
+// fixedNow fixa a data/hora determinística usada pelos testes de agenda e saúde.
 func fixedNow() time.Time {
 	return time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
 }
 
+// sampleConfig monta uma Config completa com mocks populados para os cenários do Dashboard.
 func sampleConfig(t *testing.T) (Config, *mockBus, *mockTaskStore, *mockCalendarStore, *mockHealthStore, *mockVault, *mockAIService) {
 	t.Helper()
 	day := fixedNow()
@@ -367,8 +446,10 @@ func sampleConfig(t *testing.T) (Config, *mockBus, *mockTaskStore, *mockCalendar
 	return cfg, bus, tasks, cal, health, vault, ai
 }
 
-// --- Tests ---
+// --- Testes ---
 
+// TestModuleIdentityAndHints valida a identidade do módulo Dashboard, o token de cor
+// e as dicas contextuais para todos os quadrantes conforme RNF-02.
 func TestModuleIdentityAndHints(t *testing.T) {
 	cfg, _, _, _, _, _, _ := sampleConfig(t)
 	m := New(cfg)
@@ -398,6 +479,9 @@ func TestModuleIdentityAndHints(t *testing.T) {
 	}
 }
 
+// TestOnFocusAndContentRendering verifica o carregamento assíncrono em OnFocus, a grade 2x2
+// em 100x30, o alerta de sobrecarga > 8.0h [!], os badges de cofre/IA ([OPEN], [off]) e o
+// fallback de descrição para o próximo passo (RF-CORE-01, RF-CORE-02, RF-CORE-03).
 func TestOnFocusAndContentRendering(t *testing.T) {
 	cfg, _, tasks, cal, _, vault, ai := sampleConfig(t)
 	m := New(cfg)
@@ -469,6 +553,9 @@ func TestOnFocusAndContentRendering(t *testing.T) {
 	}
 }
 
+// TestInitAndAsyncBusEvents testa o bombeamento concorrente de comandos em Init
+// e as atualizações assíncronas via EventBus (EvtPomodoroUpdated, EvtQuickCaptureCreated,
+// EvtTaskScheduled, EvtHealthEnergyLogged e EvtVaultLocked) sem acoplamento direto (RNF-04).
 func TestInitAndAsyncBusEvents(t *testing.T) {
 	cfg, bus, tasks, cal, health, vault, _ := sampleConfig(t)
 	m := New(cfg)
@@ -604,6 +691,9 @@ func TestInitAndAsyncBusEvents(t *testing.T) {
 	})
 }
 
+// TestKeyboardNavigationAndModuleEvents verifica Tab/Shift+Tab, j/k/setas, Space,
+// Enter publicando EvtNavigateModule no barramento, preservação de estado em OnBlur
+// e recarregamento assíncrono com 'r' (RF-CORE-01, RNF-04).
 func TestKeyboardNavigationAndModuleEvents(t *testing.T) {
 	cfg, bus, _, _, _, _, _ := sampleConfig(t)
 	m := New(cfg)
@@ -713,6 +803,8 @@ func TestKeyboardNavigationAndModuleEvents(t *testing.T) {
 	}
 }
 
+// TestViewDimensionsAndStrictRNF02 valida a renderização em TrueColor e ANSI 16 nas dimensões
+// 80x24, 80x22, 100x30 e 100x28, garantindo sanitização de títulos acentuados para RNF-02.
 func TestViewDimensionsAndStrictRNF02(t *testing.T) {
 	for _, ansiMode := range []bool{false, true} {
 		cfg, _, tasks, cal, _, _, _ := sampleConfig(t)
@@ -765,6 +857,8 @@ func TestViewDimensionsAndStrictRNF02(t *testing.T) {
 	}
 }
 
+// TestGracefulDegradationWithNilAndErrors garante degradação graciosa sem panics diante de
+// dependências nulas, RootPath inválido, dimensões mínimas (0x0..100x30) e erros nos repositórios.
 func TestGracefulDegradationWithNilAndErrors(t *testing.T) {
 	// Case 1: All dependencies nil and invalid RootPath.
 	mNil := New(Config{
@@ -823,6 +917,9 @@ func TestGracefulDegradationWithNilAndErrors(t *testing.T) {
 	assertExactDimensions(t, vErr, 80, 24)
 }
 
+// TestScrollingAndPomodoroFallbackAndRootStatfs testa a rolagem de Agenda/Inbox além da
+// altura do viewport em 80x24, a leitura real de syscall.Statfs em "/" e o fallback de
+// título do Pomodoro quando não há tarefa em foco (RF-CORE-01, RF-CORE-03).
 func TestScrollingAndPomodoroFallbackAndRootStatfs(t *testing.T) {
 	day := fixedNow()
 	var events []contracts.CalendarEvent

@@ -5,10 +5,15 @@ import (
 	"strings"
 )
 
+// sparkBlocks define a escala crescente de 8 blocos verticais Unicode Block Elements
+// (U+2581..U+2588: ▁▂▃▄▅▆▇█) permitida pelo RNF-02 (Seção 4.3).
 var sparkBlocks = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
 
-// RenderSparkline renders a series of values using RNF-02 block elements (▁▂▃▄▅▆▇█).
-// When maxVal <= minVal, it auto-scales using the minimum and maximum of values.
+// RenderSparkline renderiza uma série numérica como gráfico compacto em linha usando
+// elementos de bloco do RNF-02 (▁▂▃▄▅▆▇█), utilizado no rastreador de saúde pessoal
+// para sono, humor e energia (RF-PSI-05, Seção 4.3). Quando maxVal <= minVal, calcula
+// a escala automaticamente a partir do mínimo e máximo válidos de values e trata
+// valores NaN ou séries constantes sem causar erro (RNF-06).
 func RenderSparkline(values []float64, minVal, maxVal float64) string {
 	if len(values) == 0 {
 		return ""

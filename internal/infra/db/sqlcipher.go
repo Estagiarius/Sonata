@@ -24,27 +24,40 @@ import (
 	"tui-workspace/internal/infra/vault"
 )
 
+// Parâmetros criptográficos e de armazenamento do cofre clínico (RF-PSI-02).
 const (
-	vaultDBFilename    = "clinica.db"
+	// vaultDBFilename é o nome do arquivo SQLite isolado dentro do ponto de montagem do cofre.
+	vaultDBFilename = "clinica.db"
+	// vaultVerifierPlain é a constante conhecida cifrada em vault_meta para validar a senha mestre.
 	vaultVerifierPlain = "TUI_CLINICAL_VAULT_V1"
-	argonTime          = 3
-	argonMemoryKiB     = 64 * 1024
-	argonThreads       = 4
-	argonKeyLen        = 32
-	vaultSaltLen       = 16
+	// argonTime define o custo de tempo (iterações) do Argon2id.
+	argonTime = 3
+	// argonMemoryKiB define o custo de memória do Argon2id (65536 KiB = 64 MiB).
+	argonMemoryKiB = 64 * 1024
+	// argonThreads define o grau de paralelismo (threads) do Argon2id.
+	argonThreads = 4
+	// argonKeyLen define o tamanho da chave derivada em bytes (32 bytes = 256 bits para AES-256-GCM).
+	argonKeyLen = 32
+	// vaultSaltLen define o tamanho do salt aleatório por cofre em bytes (16 bytes = 128 bits).
+	vaultSaltLen = 16
 )
 
 var (
+	// Garantia em tempo de compilação de que EncryptedVault implementa contracts.ClinicalVault.
 	_ contracts.ClinicalVault = (*EncryptedVault)(nil)
 
+	// ErrVaultDiskMissing indica que o disco do cofre clínico não está montado em dispositivo distinto de "/" (RF-PSI-01).
 	ErrVaultDiskMissing = errors.New("clinical vault disk is not mounted on a separate device")
-	ErrVaultLocked      = errors.New("clinical vault is locked")
+	// ErrVaultLocked indica que o cofre clínico está trancado e exige desbloqueio com senha mestre (RF-PSI-02, RF-PSI-03).
+	ErrVaultLocked = errors.New("clinical vault is locked")
+	// ErrInvalidVaultPass indica falha na autenticação da senha mestre contra o verificador cifrado (RF-PSI-02).
 	ErrInvalidVaultPass = errors.New("invalid clinical vault passphrase")
 )
 
-// EncryptedVault implements contracts.ClinicalVault over an isolated SQLite database
-// located at <mountPoint>/clinica.db, encrypting all clinical fields in-app with
-// AES-256-GCM and a key derived via Argon2id.
+// EncryptedVault implementa contracts.ClinicalVault sobre um banco SQLite Pure-Go
+// isolado em <mountPoint>/clinica.db, cifrando na aplicação todos os campos clínicos
+// sensíveis com AES-256-GCM e chave de 256 bits derivada via Argon2id (RF-PSI-01 a RF-PSI-06).
+// Todos os métodos são seguros para uso concorrente via mutex mu.
 type EncryptedVault struct {
 	mu    sync.Mutex
 	guard *vault.MountGuard
@@ -54,7 +67,8 @@ type EncryptedVault struct {
 	key []byte
 }
 
-// NewEncryptedVault creates an EncryptedVault backed by guard and optional EventBus.
+// NewEncryptedVault cria um EncryptedVault apoiado por guard (ou MountGuard padrão
+// em /mnt/cofre_clinico com 5 min de auto-lock quando nil) e EventBus opcional.
 func NewEncryptedVault(guard *vault.MountGuard, bus contracts.EventBus) *EncryptedVault {
 	if guard == nil {
 		guard = vault.NewMountGuard("", 0, "")
@@ -65,12 +79,13 @@ func NewEncryptedVault(guard *vault.MountGuard, bus contracts.EventBus) *Encrypt
 	}
 }
 
-// MountPoint returns the isolated vault mountpoint configured on the MountGuard.
+// MountPoint retorna o ponto de montagem isolado configurado no MountGuard (RF-PSI-01).
 func (v *EncryptedVault) MountPoint() string {
 	return v.guard.MountPoint()
 }
 
-// DeviceStatus returns a human-readable ASCII summary of the vault block device state.
+// DeviceStatus retorna um resumo textual em ASCII legível do estado do dispositivo
+// de bloco do cofre (DISK_MISSING, SAME_DEVICE, MOUNTED ou ERROR) conforme RNF-02.
 func (v *EncryptedVault) DeviceStatus() string {
 	mounted, dev, err := v.guard.IsMountedOnSeparateDevice()
 	if err != nil {
@@ -88,7 +103,8 @@ func (v *EncryptedVault) DeviceStatus() string {
 	return "MOUNTED"
 }
 
-// RemainingLockSeconds returns remaining seconds before auto-lock, or 0 when not unlocked.
+// RemainingLockSeconds retorna os segundos restantes antes do auto-lock por inatividade,
+// ou 0 quando o cofre não está destrancado (RF-PSI-03).
 func (v *EncryptedVault) RemainingLockSeconds() int {
 	if v.Status() != contracts.VaultUnlocked {
 		return 0
@@ -96,7 +112,9 @@ func (v *EncryptedVault) RemainingLockSeconds() int {
 	return v.guard.RemainingLockSeconds()
 }
 
-// Status verifies physical isolation, key presence, and inactivity auto-lock state.
+// Status verifica o isolamento físico do disco, a presença da chave de 32 bytes em
+// memória e a expiração do temporizador de inatividade, operando em modo fail-closed
+// e publicando EvtVaultLocked se precisar trancar uma sessão ativa (RF-PSI-01 a RF-PSI-03).
 func (v *EncryptedVault) Status() contracts.VaultStatus {
 	mounted, _, err := v.guard.IsMountedOnSeparateDevice()
 
@@ -132,9 +150,11 @@ func (v *EncryptedVault) Status() contracts.VaultStatus {
 	return contracts.VaultUnlocked
 }
 
-// Unlock validates the mountpoint and passphrase, opens <mountPoint>/clinica.db,
-// initializes vault_meta on first run or verifies the passphrase against the stored
-// encrypted verifier on subsequent runs.
+// Unlock valida a montagem isolada e a senha mestre, abre <mountPoint>/clinica.db
+// (permissão 0600, PRAGMAs WAL/busy_timeout/foreign_keys), inicializa vault_meta
+// na primeira execução (salt de 16 bytes + verificador "TUI_CLINICAL_VAULT_V1" cifrado
+// via Argon2id + AES-256-GCM) ou valida a senha em tempo constante nas execuções
+// seguintes (RF-PSI-01, RF-PSI-02).
 func (v *EncryptedVault) Unlock(passphrase string) error {
 	if strings.TrimSpace(passphrase) == "" {
 		return errors.New("passphrase cannot be empty")
@@ -180,6 +200,7 @@ func (v *EncryptedVault) Unlock(passphrase string) error {
 
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
+		// Primeira inicialização do cofre: gera salt CSPRNG, deriva chave e cifra o verificador.
 		salt = make([]byte, vaultSaltLen)
 		if _, randErr := io.ReadFull(rand.Reader, salt); randErr != nil {
 			_ = db.Close()
@@ -206,6 +227,7 @@ func (v *EncryptedVault) Unlock(passphrase string) error {
 		return fmt.Errorf("read vault metadata: %w", err)
 
 	default:
+		// Aberturas subsequentes: deriva a chave com o salt persistido e compara o verificador em tempo constante.
 		if len(salt) == 0 {
 			_ = db.Close()
 			return errors.New("corrupt vault metadata: empty salt")
@@ -234,8 +256,9 @@ func (v *EncryptedVault) Unlock(passphrase string) error {
 	return nil
 }
 
-// Lock zeroes key material in memory, closes clinica.db, marks MountGuard locked,
-// and publishes EvtVaultLocked when an EventBus is configured.
+// Lock sobrescreve com zeros o material de chave em memória, trunca o WAL e fecha
+// o clinica.db, marca o MountGuard como trancado e publica EvtVaultLocked quando
+// um EventBus está configurado (RF-PSI-03).
 func (v *EncryptedVault) Lock() {
 	v.mu.Lock()
 	v.lockLocked()
@@ -243,6 +266,9 @@ func (v *EncryptedVault) Lock() {
 	v.publishLocked()
 }
 
+// lockLocked executa a limpeza de chave em memória (zeramento de v.key e remoção
+// da referência), realiza checkpoint truncado do WAL e fecha o banco clínico.
+// O chamador deve manter v.mu travado.
 func (v *EncryptedVault) lockLocked() {
 	for i := range v.key {
 		v.key[i] = 0
@@ -256,6 +282,8 @@ func (v *EncryptedVault) lockLocked() {
 	v.guard.MarkLocked()
 }
 
+// publishLocked notifica os módulos interessados via EventBus que o cofre clínico
+// foi trancado, permitindo limpar prontuários da interface (RF-PSI-03).
 func (v *EncryptedVault) publishLocked() {
 	if v.bus == nil {
 		return
@@ -267,7 +295,8 @@ func (v *EncryptedVault) publishLocked() {
 	})
 }
 
-// TouchActivity resets the auto-lock inactivity timer when the vault is currently unlocked.
+// TouchActivity reinicia o temporizador de auto-lock por inatividade quando o
+// cofre está destrancado e dentro do prazo (RF-PSI-03).
 func (v *EncryptedVault) TouchActivity() {
 	v.mu.Lock()
 	unlocked := len(v.key) == argonKeyLen && v.db != nil && !v.guard.IsAutoLockExpired()
@@ -277,6 +306,10 @@ func (v *EncryptedVault) TouchActivity() {
 	v.mu.Unlock()
 }
 
+// requireUnlockedLocked garante em modo fail-closed que o disco segue montado em
+// dispositivo separado, a chave de 32 bytes está ativa em memória e o auto-lock
+// não expirou; caso contrário tranca e limpa a chave imediatamente (RF-PSI-01 a RF-PSI-03).
+// O chamador deve manter v.mu travado.
 func (v *EncryptedVault) requireUnlockedLocked() (justLocked bool, err error) {
 	mounted, _, mountErr := v.guard.IsMountedOnSeparateDevice()
 	wasUnlocked := len(v.key) > 0 || v.db != nil
@@ -301,7 +334,8 @@ func (v *EncryptedVault) requireUnlockedLocked() (justLocked bool, err error) {
 	return false, nil
 }
 
-// ListPatients decrypts and returns all patient records from clinica.db.
+// ListPatients decifra via AES-256-GCM e retorna todos os registros de pacientes
+// armazenados em clinica.db, ordenados por ID crescente (RF-PSI-02, RF-PSI-04).
 func (v *EncryptedVault) ListPatients() ([]contracts.Patient, error) {
 	v.mu.Lock()
 	justLocked, err := v.requireUnlockedLocked()
@@ -357,7 +391,8 @@ func (v *EncryptedVault) ListPatients() ([]contracts.Patient, error) {
 	return out, nil
 }
 
-// CreatePatient encrypts codeAlias and status and inserts a new patient in clinica.db.
+// CreatePatient cifra codeAlias e status com AES-256-GCM e insere um novo
+// paciente em clinica.db (status vazio assume "Ativo") (RF-PSI-02, RF-PSI-04).
 func (v *EncryptedVault) CreatePatient(codeAlias, status string) (contracts.Patient, error) {
 	alias := strings.TrimSpace(codeAlias)
 	if alias == "" {
@@ -412,7 +447,8 @@ func (v *EncryptedVault) CreatePatient(codeAlias, status string) (contracts.Pati
 	}, nil
 }
 
-// ListSessions decrypts and returns all clinical sessions for patientID.
+// ListSessions decifra via AES-256-GCM e retorna todas as sessões clínicas de
+// patientID armazenadas em clinica.db, da mais recente para a mais antiga (RF-PSI-02, RF-PSI-04).
 func (v *EncryptedVault) ListSessions(patientID int64) ([]contracts.ClinicalSession, error) {
 	v.mu.Lock()
 	justLocked, err := v.requireUnlockedLocked()
@@ -481,7 +517,8 @@ func (v *EncryptedVault) ListSessions(patientID int64) ([]contracts.ClinicalSess
 	return out, nil
 }
 
-// SaveSession encrypts all clinical session fields and inserts or updates the record in clinica.db.
+// SaveSession cifra todos os campos da sessão clínica (data, presença e evolução
+// em Markdown) com AES-256-GCM e insere ou atualiza o registro em clinica.db (RF-PSI-02, RF-PSI-04).
 func (v *EncryptedVault) SaveSession(s contracts.ClinicalSession) (contracts.ClinicalSession, error) {
 	if s.PatientID <= 0 {
 		return contracts.ClinicalSession{}, errors.New("clinical session patientID must be positive")
@@ -552,19 +589,25 @@ func (v *EncryptedVault) SaveSession(s contracts.ClinicalSession) (contracts.Cli
 	return s, nil
 }
 
+// migrateClinicalSchema cria de forma idempotente as tabelas do cofre clínico
+// em clinica.db: vault_meta (salt Argon2id e verificador cifrado), patients e
+// clinical_sessions com exclusão em cascata vinculada ao paciente (RF-PSI-02, RF-PSI-04).
 func migrateClinicalSchema(db *sql.DB) error {
 	stmts := []string{
+		// Metadados únicos do cofre (id fixo = 1): salt de 16 bytes e verificador AES-256-GCM.
 		`CREATE TABLE IF NOT EXISTS vault_meta (
 			id INTEGER PRIMARY KEY CHECK (id = 1),
 			salt BLOB NOT NULL,
 			verifier TEXT NOT NULL
 		);`,
+		// Cadastro de pacientes com código identificador e status cifrados em repouso.
 		`CREATE TABLE IF NOT EXISTS patients (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			code_alias_enc TEXT NOT NULL,
 			status_enc TEXT NOT NULL,
 			created_at TEXT NOT NULL
 		);`,
+		// Sessões e evoluções clínicas em Markdown cifradas em repouso.
 		`CREATE TABLE IF NOT EXISTS clinical_sessions (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			patient_id INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
@@ -583,10 +626,15 @@ func migrateClinicalSchema(db *sql.DB) error {
 	return nil
 }
 
+// deriveVaultKey deriva uma chave simétrica de 32 bytes (256 bits) a partir da
+// senha mestre e do salt via Argon2id com parâmetros argonTime=3,
+// argonMemoryKiB=65536 (64 MiB), argonThreads=4 e argonKeyLen=32 (RF-PSI-02).
 func deriveVaultKey(passphrase string, salt []byte) []byte {
 	return argon2.IDKey([]byte(passphrase), salt, argonTime, argonMemoryKiB, argonThreads, argonKeyLen)
 }
 
+// encryptWithKey cifra plaintext com AES-256-GCM usando nonce aleatório de 12 bytes
+// gerado via crypto/rand, prefixa o nonce ao texto cifrado autenticado e codifica em Base64.
 func encryptWithKey(key []byte, plaintext string) (string, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -604,6 +652,8 @@ func encryptWithKey(key []byte, plaintext string) (string, error) {
 	return base64.StdEncoding.EncodeToString(sealed), nil
 }
 
+// decryptWithKey decodifica a string Base64, extrai o nonce inicial e autentica/decifra
+// o payload via AES-256-GCM, falhando se a chave ou a tag GCM forem inválidas.
 func decryptWithKey(key []byte, encoded string) (string, error) {
 	raw, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
@@ -628,6 +678,8 @@ func decryptWithKey(key []byte, encoded string) (string, error) {
 	return string(plain), nil
 }
 
+// zeroBytes sobrescreve todos os bytes de b com zeros na memória RAM para limpar
+// material de chave sensível (RF-PSI-03).
 func zeroBytes(b []byte) {
 	for i := range b {
 		b[i] = 0

@@ -14,6 +14,9 @@ import (
 	"tui-workspace/internal/ui"
 )
 
+// TestDetectANSI16 valida a detecção automática de degradação para 16 cores ANSI
+// em função de TERM e COLORTERM (RNF-01 e RNF-06), garantindo que TERM=linux e
+// terminais sem truecolor/24bit sempre ativem o modo ANSI16.
 func TestDetectANSI16(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -43,6 +46,9 @@ func TestDetectANSI16(t *testing.T) {
 	}
 }
 
+// TestLoadThemeAutoCreatesDefaultInTempDir verifica que LoadTheme cria o diretório
+// e grava configs.DefaultThemeTOML ("Calm Focus") quando theme.toml ainda não existe,
+// selecionando a paleta TrueColor quando o terminal suporta 24 bits (RNF-01, RNF-06, Seção 4.4).
 func TestLoadThemeAutoCreatesDefaultInTempDir(t *testing.T) {
 	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("COLORTERM", "truecolor")
@@ -79,6 +85,9 @@ func TestLoadThemeAutoCreatesDefaultInTempDir(t *testing.T) {
 	}
 }
 
+// TestLoadThemeANSI16AndPartialFallback valida que, sob TERM=linux, LoadTheme ativa
+// a paleta ANSI16 e preenche tokens, metadados e campos ausentes de um theme.toml
+// parcial a partir dos padrões embutidos em configs.DefaultThemeTOML (RNF-01, RNF-06).
 func TestLoadThemeANSI16AndPartialFallback(t *testing.T) {
 	t.Setenv("TERM", "linux")
 	t.Setenv("COLORTERM", "")
@@ -117,6 +126,8 @@ ctx_psi = "2"
 	}
 }
 
+// TestLoadThemeFallbackDisabledUsesTrueColor confirma que definir fallback_16_colors = false
+// no theme.toml preserva a paleta TrueColor mesmo quando TERM=linux (RNF-01).
 func TestLoadThemeFallbackDisabledUsesTrueColor(t *testing.T) {
 	t.Setenv("TERM", "linux")
 	t.Setenv("COLORTERM", "")
@@ -143,6 +154,8 @@ fallback_16_colors = false
 	}
 }
 
+// TestLoadThemeResolvesXDGConfigHome valida a resolução automática do diretório
+// $XDG_CONFIG_HOME/tui-workspace quando configDir é passado vazio (RNF-08, Seção 4.4).
 func TestLoadThemeResolvesXDGConfigHome(t *testing.T) {
 	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("COLORTERM", "truecolor")
@@ -162,6 +175,10 @@ func TestLoadThemeResolvesXDGConfigHome(t *testing.T) {
 	}
 }
 
+// TestConfigureLipglossAndStyles testa a alternância do perfil global do lipgloss entre
+// termenv.ANSI (TERM=linux) e termenv.TrueColor, o funcionamento de NewStyles(nil) em
+// memória e a consistência dos tokens semânticos e selos ASCII em ContextBadge/ContextStyle
+// (RNF-01, RNF-02, RF-CAL-02).
 func TestConfigureLipglossAndStyles(t *testing.T) {
 	prevProfile := lipgloss.ColorProfile()
 	t.Cleanup(func() {
@@ -199,7 +216,7 @@ func TestConfigureLipglossAndStyles(t *testing.T) {
 		t.Fatalf("lipgloss.ColorProfile() = %v, want termenv.TrueColor", got)
 	}
 
-	// Ensure NewStyles(nil) works in-memory without touching disk.
+	// Garante que NewStyles(nil) funcione em memória sem tocar o disco.
 	defaultStyles := ui.NewStyles(nil)
 	if defaultStyles.Theme == nil {
 		t.Fatalf("expected NewStyles(nil) to initialize Theme")
@@ -223,7 +240,7 @@ func TestConfigureLipglossAndStyles(t *testing.T) {
 		}
 	}
 
-	// ContextStyle smoke checks for all tokens.
+	// Verificações de fumaça de ContextStyle para todos os tokens semânticos.
 	for _, token := range []string{"ctx_psi", "PSI", "ctx_doc", "DOC", "ctx_dev", "DEV", "ctx_tdah", "TDAH", "ctx_files", "ARQ", "unknown"} {
 		st := defaultStyles.ContextStyle(token)
 		out := st.Render("OK")
@@ -233,6 +250,10 @@ func TestConfigureLipglossAndStyles(t *testing.T) {
 	}
 }
 
+// TestStripANSIAndValidateRNF02 valida a remoção de sequências CSI/OSC/ESC por StripANSI
+// e garante que ValidateRNF02 aceita apenas ASCII + Box-Drawing + Block Elements,
+// rejeitando emojis, acentos, símbolos dingbat, spinners Braille e formas geométricas
+// fora da faixa permitida (RNF-02).
 func TestStripANSIAndValidateRNF02(t *testing.T) {
 	csi := "\x1b[38;2;166;227;161mHello\x1b[0m"
 	if got := ui.StripANSI(csi); got != "Hello" {

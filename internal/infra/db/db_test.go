@@ -14,24 +14,29 @@ import (
 	"tui-workspace/internal/infra/vault"
 )
 
+// testBus é um dublê de teste thread-safe para contracts.EventBus que registra
+// todos os eventos publicados e entrega notificações aos inscritos.
 type testBus struct {
 	mu       sync.Mutex
 	handlers map[contracts.EventTopic][]contracts.EventHandler
 	events   []contracts.DomainEvent
 }
 
+// newTestBus instancia um barramento de eventos em memória para os testes do pacote db.
 func newTestBus() *testBus {
 	return &testBus{
 		handlers: make(map[contracts.EventTopic][]contracts.EventHandler),
 	}
 }
 
+// Subscribe registra um handler para receber eventos de topic.
 func (b *testBus) Subscribe(topic contracts.EventTopic, handler contracts.EventHandler) {
 	b.mu.Lock()
 	b.handlers[topic] = append(b.handlers[topic], handler)
 	b.mu.Unlock()
 }
 
+// Publish armazena event no histórico e dispara os handlers inscritos fora do mutex.
 func (b *testBus) Publish(event contracts.DomainEvent) {
 	b.mu.Lock()
 	b.events = append(b.events, event)
@@ -42,6 +47,7 @@ func (b *testBus) Publish(event contracts.DomainEvent) {
 	}
 }
 
+// countTopic retorna quantos eventos de um tópico específico já foram publicados.
 func (b *testBus) countTopic(topic contracts.EventTopic) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -54,6 +60,7 @@ func (b *testBus) countTopic(topic contracts.EventTopic) int {
 	return n
 }
 
+// assertASCIIOnly valida que s contém exclusivamente bytes ASCII imprimíveis (0x20..0x7E) conforme RNF-02.
 func assertASCIIOnly(t *testing.T, s string) {
 	t.Helper()
 	for i := 0; i < len(s); i++ {
@@ -63,6 +70,10 @@ func assertASCIIOnly(t *testing.T, s string) {
 	}
 }
 
+// TestSQLiteStoreOpenPragmasSeedAndAllInterfaces valida a abertura do core.db,
+// os PRAGMAs WAL/foreign_keys/busy_timeout, a carga inicial idempotente em ASCII
+// seguro (RNF-02) e o CRUD completo das interfaces TaskStore, CalendarStore,
+// BookmarkStore, PersonalHealthStore, TeachingStore, CodingStore e LinkGraph.
 func TestSQLiteStoreOpenPragmasSeedAndAllInterfaces(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "nested", "data", "core.db")
 	store, err := OpenSQLiteStore(dbPath, "/mnt/cofre_clinico")
@@ -75,7 +86,7 @@ func TestSQLiteStoreOpenPragmasSeedAndAllInterfaces(t *testing.T) {
 		}
 	}()
 
-	// Verify PRAGMAs.
+	// Verifica os PRAGMAs obrigatórios (WAL, integridade referencial e timeout de contenção).
 	var jm string
 	if err := store.db.QueryRow(`PRAGMA journal_mode;`).Scan(&jm); err != nil {
 		t.Fatalf("query journal_mode: %v", err)
@@ -92,7 +103,7 @@ func TestSQLiteStoreOpenPragmasSeedAndAllInterfaces(t *testing.T) {
 		t.Fatalf("expected busy_timeout=5000, got %d err=%v", bt, err)
 	}
 
-	// Verify idempotent seeding + ASCII-safe defaults (RNF-02).
+	// Verifica carga inicial idempotente e literais compatíveis com ASCII puro (RNF-02).
 	if err := store.SeedDefaultsIfEmpty("2026-12-14"); err != nil {
 		t.Fatalf("SeedDefaultsIfEmpty #1 failed: %v", err)
 	}
@@ -116,7 +127,7 @@ func TestSQLiteStoreOpenPragmasSeedAndAllInterfaces(t *testing.T) {
 		assertASCIIOnly(t, n.Name)
 	}
 
-	// TaskStore CRUD + subtasks + routines.
+	// CRUD de TaskStore, subtarefas em cascata e rotinas diárias (RF-TDAH-01 a RF-TDAH-07).
 	due := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
 	parent, err := store.CreateTask(contracts.Task{
 		Title:       "Implementar SQLite",
@@ -196,7 +207,7 @@ func TestSQLiteStoreOpenPragmasSeedAndAllInterfaces(t *testing.T) {
 		}
 	}
 
-	// CalendarStore CRUD.
+	// CRUD de CalendarStore e busca por intervalo / ICS UID (RF-CAL-01 a RF-CAL-05).
 	evStart := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
 	evEnd := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
 	ev, err := store.CreateEvent(contracts.CalendarEvent{
@@ -225,7 +236,7 @@ func TestSQLiteStoreOpenPragmasSeedAndAllInterfaces(t *testing.T) {
 		t.Fatalf("DeleteEvent failed: %v", err)
 	}
 
-	// BookmarkStore CRUD.
+	// CRUD de BookmarkStore (RF-ARQ-04).
 	bm, err := store.AddBookmark(contracts.FileBookmark{
 		Path:  "/home/user/docs",
 		Alias: "Documentos",
@@ -242,7 +253,7 @@ func TestSQLiteStoreOpenPragmasSeedAndAllInterfaces(t *testing.T) {
 		t.Fatalf("RemoveBookmark failed: %v", err)
 	}
 
-	// PersonalHealthStore CRUD.
+	// CRUD de PersonalHealthStore com upsert diário em core.db (RF-PSI-05).
 	if _, err := store.UpsertHealthLog(contracts.HealthPersonalLog{
 		Date:            "2026-12-14",
 		SleepHours:      7.5,
@@ -274,7 +285,7 @@ func TestSQLiteStoreOpenPragmasSeedAndAllInterfaces(t *testing.T) {
 		t.Fatalf("ListRecentHealthLogs failed: %+v err=%v", recentLogs, err)
 	}
 
-	// TeachingStore CRUD (using seeded SUBJECT and CLASS IDs).
+	// CRUD de TeachingStore usando os IDs de SUBJECT e CLASS gerados no seed (RF-DOC-01 a RF-DOC-05).
 	var subjectID, classID int64
 	for _, n := range nodes {
 		if n.Level == "SUBJECT" {
@@ -334,7 +345,7 @@ func TestSQLiteStoreOpenPragmasSeedAndAllInterfaces(t *testing.T) {
 		t.Fatalf("ListMaterials failed: %+v err=%v", mats, err)
 	}
 
-	// CodingStore CRUD.
+	// CRUD de CodingStore: cards Kanban e snippets técnicos (RF-DEV-01, RF-DEV-04).
 	card, err := store.SaveDevCard(contracts.DevCard{
 		RepoPath: "/repo/tui",
 		Title:    "Otimizar render",
@@ -371,7 +382,7 @@ func TestSQLiteStoreOpenPragmasSeedAndAllInterfaces(t *testing.T) {
 		t.Fatalf("DeleteSnippet failed: %v", err)
 	}
 
-	// LinkGraph.
+	// Grafo de vínculos cruzados LinkGraph (RF-CORE-03).
 	if err := store.Upsert(contracts.SearchItem{
 		ID:         "lesson:1",
 		Module:     contracts.ModTeaching,
@@ -399,6 +410,10 @@ func TestSQLiteStoreOpenPragmasSeedAndAllInterfaces(t *testing.T) {
 	_ = taskForLink
 }
 
+// TestSQLiteStoreSearchRegistryClinicalBarrier garante que a barreira de privacidade
+// clínica (RF-PSI-06) impede a indexação e a exposição na busca global de itens
+// de ModHealthPsi, IDs "psi:" e referências ao ponto de montagem do cofre, mesmo
+// diante de inserções diretas fora da API.
 func TestSQLiteStoreSearchRegistryClinicalBarrier(t *testing.T) {
 	vaultMP := "/mnt/cofre_clinico"
 	store, err := OpenSQLiteStore(filepath.Join(t.TempDir(), "core.db"), vaultMP)
@@ -407,7 +422,7 @@ func TestSQLiteStoreSearchRegistryClinicalBarrier(t *testing.T) {
 	}
 	defer store.Close()
 
-	// Legitimate non-clinical items.
+	// Itens legítimos não clínicos devem ser indexados normalmente.
 	if err := store.Upsert(contracts.SearchItem{
 		ID:         "doc:1",
 		Module:     contracts.ModTeaching,
@@ -419,7 +434,7 @@ func TestSQLiteStoreSearchRegistryClinicalBarrier(t *testing.T) {
 		t.Fatalf("Upsert non-clinical failed: %v", err)
 	}
 
-	// Clinical barrier cases that MUST be ignored and never stored.
+	// Casos da barreira clínica que DEVEM ser ignorados silenciosamente e nunca gravados (RF-PSI-06).
 	forbidden := []contracts.SearchItem{
 		{
 			ID:         "patient-10",
@@ -465,7 +480,7 @@ func TestSQLiteStoreSearchRegistryClinicalBarrier(t *testing.T) {
 		t.Fatalf("expected only 1 non-clinical item in search_index, got %d", count)
 	}
 
-	// Even if clinical rows were inserted manually into search_index, Query MUST filter them out.
+	// Mesmo que linhas clínicas sejam inseridas manualmente em search_index, Query DEVE filtrá-las.
 	if _, err := store.db.Exec(
 		`INSERT INTO search_index (id, module, entity_type, title, snippet, tags, updated_at) VALUES (?, ?, ?, ?, ?, '[]', '2026-12-14T00:00:00Z')`,
 		"rogue-1", string(contracts.ModHealthPsi), "note", "Rogue", "Secret",
@@ -493,6 +508,11 @@ func TestSQLiteStoreSearchRegistryClinicalBarrier(t *testing.T) {
 	}
 }
 
+// TestEncryptedVaultLifecycleAndRawEncryption valida o ciclo completo de
+// segurança do cofre clínico clinica.db (RF-PSI-01 a RF-PSI-06): bloqueio
+// quando desmontado ou no mesmo dispositivo da raiz, derivação Argon2id,
+// cifragem AES-256-GCM sem vazamento de texto claro em disco ou -wal,
+// zeramento de chave em RAM no Lock(), emissão de EvtVaultLocked e auto-lock.
 func TestEncryptedVaultLifecycleAndRawEncryption(t *testing.T) {
 	tmpDir := t.TempDir()
 	vaultDir := filepath.Join(tmpDir, "cofre_clinico")
@@ -508,7 +528,7 @@ func TestEncryptedVaultLifecycleAndRawEncryption(t *testing.T) {
 		}
 	}
 
-	// 1. Disk unmounted -> VaultDiskMissing & Unlock fails.
+	// 1. Disco desmontado -> VaultDiskMissing e falha em Unlock (RF-PSI-01).
 	writeMounts("/dev/sda1 / ext4 rw 0 0\n")
 	guard := vault.NewMountGuard(vaultDir, 5*time.Minute, mountsPath)
 	v := NewEncryptedVault(guard, bus)
@@ -520,7 +540,7 @@ func TestEncryptedVaultLifecycleAndRawEncryption(t *testing.T) {
 		t.Fatalf("expected ErrVaultDiskMissing on Unlock while unmounted, got %v", err)
 	}
 
-	// 2. Mounted on SAME device as '/' -> rejected as VaultDiskMissing.
+	// 2. Montado no MESMO dispositivo da raiz "/" -> rejeitado como VaultDiskMissing (RF-PSI-01).
 	writeMounts("/dev/sda1 / ext4 rw 0 0\n/dev/sda1 " + vaultDir + " ext4 rw 0 0\n")
 	if st := v.Status(); st != contracts.VaultDiskMissing {
 		t.Fatalf("expected VaultDiskMissing when sharing root device, got %v", st)
@@ -529,7 +549,7 @@ func TestEncryptedVaultLifecycleAndRawEncryption(t *testing.T) {
 		t.Fatalf("expected ErrVaultDiskMissing on same-device mount, got %v", err)
 	}
 
-	// 3. Mounted on SEPARATE device -> VaultLocked, then Unlock succeeds.
+	// 3. Montado em dispositivo SEPARADO -> VaultLocked, seguido de Unlock bem-sucedido (RF-PSI-01, RF-PSI-02).
 	writeMounts("/dev/sda1 / ext4 rw 0 0\n/dev/mapper/usb_psi " + vaultDir + " ext4 rw 0 0\n")
 	if st := v.Status(); st != contracts.VaultLocked {
 		t.Fatalf("expected VaultLocked before Unlock, got %v", st)
@@ -548,7 +568,7 @@ func TestEncryptedVaultLifecycleAndRawEncryption(t *testing.T) {
 		t.Fatalf("expected positive RemainingLockSeconds, got %d", secs)
 	}
 
-	// Keep slice header alias to verify in-memory zeroing on Lock().
+	// Mantém alias do slice para comprovar o zeramento in-place da chave em memória ao executar Lock() (RF-PSI-03).
 	v.mu.Lock()
 	keyRef := v.key
 	v.mu.Unlock()
@@ -582,7 +602,7 @@ func TestEncryptedVaultLifecycleAndRawEncryption(t *testing.T) {
 		t.Fatalf("ListSessions failed: %+v err=%v", sessions, err)
 	}
 
-	// Lock explicitly -> verify key zeroed, handle closed, event emitted.
+	// Trancamento explícito -> verifica chave zerada, handle fechado e evento EvtVaultLocked emitido.
 	v.Lock()
 	if v.Status() != contracts.VaultLocked {
 		t.Fatalf("expected VaultLocked after Lock()")
@@ -599,7 +619,7 @@ func TestEncryptedVaultLifecycleAndRawEncryption(t *testing.T) {
 		t.Fatalf("expected ErrVaultLocked when reading locked vault, got %v", err)
 	}
 
-	// Verify raw bytes on disk do NOT contain plaintext patient code or evolution notes.
+	// Verifica que os bytes brutos em disco (clinica.db e -wal) NÃO vazam código do paciente, evolução, verificador ou senha.
 	dbFile := filepath.Join(vaultDir, vaultDBFilename)
 	for _, candidate := range []string{dbFile, dbFile + "-wal"} {
 		raw, readErr := os.ReadFile(candidate)
@@ -622,7 +642,7 @@ func TestEncryptedVaultLifecycleAndRawEncryption(t *testing.T) {
 		}
 	}
 
-	// 4. Wrong passphrase MUST fail and keep vault locked; right passphrase MUST reopen and decrypt.
+	// 4. Senha incorreta DEVE falhar mantendo o cofre trancado; senha correta DEVE reabrir e decifrar.
 	if err := v.Unlock("SenhaErrada"); !errors.Is(err, ErrInvalidVaultPass) {
 		t.Fatalf("expected ErrInvalidVaultPass on wrong password, got %v", err)
 	}
@@ -643,7 +663,7 @@ func TestEncryptedVaultLifecycleAndRawEncryption(t *testing.T) {
 	}
 	v.Lock()
 
-	// 5. Auto-lock after timeout + key zeroing + TouchActivity reset.
+	// 5. Auto-lock após timeout + zeramento de chave + renovação via TouchActivity (RF-PSI-03).
 	shortGuard := vault.NewMountGuard(vaultDir, 90*time.Millisecond, mountsPath)
 	shortBus := newTestBus()
 	sv := NewEncryptedVault(shortGuard, shortBus)

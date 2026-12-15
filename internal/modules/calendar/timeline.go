@@ -10,6 +10,7 @@ import (
 	"tui-workspace/internal/contracts"
 )
 
+// validContexts define a ordem cíclica dos contextos semânticos selecionáveis no modal de eventos (RF-CAL-02).
 var validContexts = []string{
 	contracts.CtxPSI,
 	contracts.CtxDOC,
@@ -18,6 +19,7 @@ var validContexts = []string{
 	contracts.CtxPESSOAL,
 }
 
+// timelineRow representa uma linha da agenda diária: um evento real ou uma faixa horária livre (RF-CAL-01).
 type timelineRow struct {
 	isSlot          bool
 	startTime       time.Time
@@ -28,6 +30,7 @@ type timelineRow struct {
 	nextContext     string
 }
 
+// dayMetrics agrega carga horária, sobrecarga cognitiva e conflitos de um dia (RF-CAL-04).
 type dayMetrics struct {
 	totalDuration time.Duration
 	totalHours    float64
@@ -36,6 +39,7 @@ type dayMetrics struct {
 	conflictCount int
 }
 
+// normalizeDate trunca t para 00:00:00 no fuso local, usando time.Now() quando zero.
 func normalizeDate(t time.Time) time.Time {
 	if t.IsZero() {
 		t = time.Now()
@@ -47,17 +51,20 @@ func normalizeDate(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
 }
 
+// dayBounds retorna o intervalo semiaberto [início, próximo dia) correspondente a day.
 func dayBounds(day time.Time) (time.Time, time.Time) {
 	start := normalizeDate(day)
 	return start, start.AddDate(0, 0, 1)
 }
 
+// weekStartMonday devolve a segunda-feira da semana que contém day (RF-CAL-01).
 func weekStartMonday(day time.Time) time.Time {
 	d := normalizeDate(day)
 	offset := (int(d.Weekday()) + 6) % 7
 	return d.AddDate(0, 0, -offset)
 }
 
+// monthGrid constrói a matriz de semanas (segunda a domingo) que cobre todo o mês de day (RF-CAL-01).
 func monthGrid(day time.Time) [][]time.Time {
 	d := normalizeDate(day)
 	firstOfMonth := time.Date(d.Year(), d.Month(), 1, 0, 0, 0, 0, d.Location())
@@ -79,6 +86,7 @@ func monthGrid(day time.Time) [][]time.Time {
 	return weeks
 }
 
+// weekdayFullUpper retorna o nome do dia da semana em maiúsculas e ASCII estrito (RNF-02).
 func weekdayFullUpper(w time.Weekday) string {
 	switch w {
 	case time.Sunday:
@@ -100,6 +108,7 @@ func weekdayFullUpper(w time.Weekday) string {
 	}
 }
 
+// weekdayShort retorna a abreviação de três letras do dia da semana em ASCII (RNF-02).
 func weekdayShort(w time.Weekday) string {
 	switch w {
 	case time.Monday:
@@ -121,6 +130,7 @@ func weekdayShort(w time.Weekday) string {
 	}
 }
 
+// monthShortUpper retorna a sigla de três letras do mês em maiúsculas.
 func monthShortUpper(m time.Month) string {
 	names := []string{
 		"", "JAN", "FEV", "MAR", "ABR", "MAI", "JUN",
@@ -132,11 +142,13 @@ func monthShortUpper(m time.Month) string {
 	return ""
 }
 
+// formatDayHeader formata o cabeçalho diário no padrão "SEGUNDA, 14 DEZ 2026" (RNF-02).
 func formatDayHeader(day time.Time) string {
 	d := normalizeDate(day)
 	return fmt.Sprintf("%s, %02d %s %04d", weekdayFullUpper(d.Weekday()), d.Day(), monthShortUpper(d.Month()), d.Year())
 }
 
+// normalizeContextCode normaliza rótulos/tokens diversos para os códigos canônicos de contexto (RF-CAL-02).
 func normalizeContextCode(ctx string, isTransition bool) string {
 	if isTransition {
 		return "---"
@@ -159,6 +171,7 @@ func normalizeContextCode(ctx string, isTransition bool) string {
 	}
 }
 
+// mapOptionalContext mapeia valores opcionais (como CATEGORIES de .ics) retornando vazio se desconhecido (RF-CAL-05).
 func mapOptionalContext(raw string) string {
 	switch strings.ToUpper(strings.TrimSpace(raw)) {
 	case "PSI", "CTX_PSI", "CTX.PSI", "HEALTH_PSI":
@@ -178,6 +191,7 @@ func mapOptionalContext(raw string) string {
 	}
 }
 
+// contextDescription retorna o rótulo descritivo da cor semântica exibido no painel de detalhes (RF-CAL-02, RNF-02).
 func contextDescription(ctx string, isTransition bool) string {
 	if isTransition {
 		return "Transicao"
@@ -198,6 +212,7 @@ func contextDescription(ctx string, isTransition bool) string {
 	}
 }
 
+// eventsForDay filtra eventos que sobrepõem o dia e os ordena por início, término e ID.
 func eventsForDay(day time.Time, allEvents []contracts.CalendarEvent) []contracts.CalendarEvent {
 	dayStart, dayEnd := dayBounds(day)
 	var out []contracts.CalendarEvent
@@ -227,6 +242,8 @@ func eventsForDay(day time.Time, allEvents []contracts.CalendarEvent) []contract
 	return out
 }
 
+// computeDayMetrics soma a duração de eventos não-transição do dia (limitados às fronteiras do dia),
+// conta conflitos por sobreposição e compara com o teto cognitivo diário (RF-CAL-04).
 func computeDayMetrics(day time.Time, allEvents []contracts.CalendarEvent, limitHours float64) dayMetrics {
 	if limitHours <= 0 {
 		limitHours = 8.0
@@ -274,6 +291,8 @@ func computeDayMetrics(day time.Time, allEvents []contracts.CalendarEvent, limit
 	}
 }
 
+// buildDailyRows constrói a timeline diária entre 08:00 e 20:00 intercalando eventos reais
+// com lacunas livres, marcando conflitos e transições adjacentes entre contextos distintos (RF-CAL-01, RF-CAL-03, RF-CAL-04).
 func buildDailyRows(day time.Time, allEvents []contracts.CalendarEvent, transitionMins int) []timelineRow {
 	if transitionMins <= 0 {
 		transitionMins = 15
@@ -295,7 +314,7 @@ func buildDailyRows(day time.Time, allEvents []contracts.CalendarEvent, transiti
 		return rows
 	}
 
-	// Precompute conflicts and adjacent different-context transitions.
+	// Pré-computa conflitos de horário e transições adjacentes entre contextos distintos.
 	conflicts := make([]bool, len(dayEvents))
 	needsTrans := make([]bool, len(dayEvents))
 	nextCtx := make([]string, len(dayEvents))
@@ -373,6 +392,8 @@ func buildDailyRows(day time.Time, allEvents []contracts.CalendarEvent, transiti
 	return rows
 }
 
+// detectAdjacentContextDiff verifica se ev está colado (< transitionMins) a outro evento de
+// contexto diferente sem uma margem de transição intermediária (RF-CAL-03).
 func detectAdjacentContextDiff(ev contracts.CalendarEvent, dayEvents []contracts.CalendarEvent, transitionMins int) (bool, string) {
 	if ev.IsTransitionBuffer {
 		return false, ""
@@ -394,13 +415,13 @@ func detectAdjacentContextDiff(ev contracts.CalendarEvent, dayEvents []contracts
 		if otherCtx == evCtx {
 			continue
 		}
-		// Preceding event ends right before or near ev.StartTime
+		// Evento anterior termina imediatamente antes ou próximo de ev.StartTime.
 		if !other.EndTime.After(ev.StartTime) && ev.StartTime.Sub(other.EndTime) < transDur {
 			if !hasTransitionInRange(dayEvents, other.EndTime, ev.StartTime, transDur) {
 				return true, otherCtx
 			}
 		}
-		// Following event starts right after or near ev.EndTime
+		// Evento seguinte inicia imediatamente após ou próximo de ev.EndTime.
 		if !ev.EndTime.After(other.StartTime) && other.StartTime.Sub(ev.EndTime) < transDur {
 			if !hasTransitionInRange(dayEvents, ev.EndTime, other.StartTime, transDur) {
 				return true, otherCtx
@@ -410,6 +431,7 @@ func detectAdjacentContextDiff(ev contracts.CalendarEvent, dayEvents []contracts
 	return false, ""
 }
 
+// hasTransitionInRange informa se já existe um evento IsTransitionBuffer iniciando dentro de [start, end].
 func hasTransitionInRange(events []contracts.CalendarEvent, start, end time.Time, _ time.Duration) bool {
 	for _, ev := range events {
 		if !ev.IsTransitionBuffer {
@@ -422,6 +444,7 @@ func hasTransitionInRange(events []contracts.CalendarEvent, start, end time.Time
 	return false
 }
 
+// formatDurationCompact formata uma duração de forma concisa ("15m", "1h", "1h30m") para exibição na UI.
 func formatDurationCompact(d time.Duration) string {
 	if d <= 0 {
 		return "0m"
@@ -438,6 +461,8 @@ func formatDurationCompact(d time.Duration) string {
 	return fmt.Sprintf("%dh%02dm", h, m)
 }
 
+// sanitizeRNF02 garante compatibilidade estrita com RNF-02 preservando ASCII imprimível, '\n', '\t' e
+// Box-Drawing/Block Elements (U+2500..U+259F), transliterando acentos e símbolos comuns.
 func sanitizeRNF02(s string) string {
 	if s == "" {
 		return ""
@@ -461,6 +486,7 @@ func sanitizeRNF02(s string) string {
 	return b.String()
 }
 
+// asciiTranslit mapeia diacríticos e pontuações Unicode para ASCII seguro em TTYs (RNF-02).
 var asciiTranslit = map[rune]string{
 	'á': "a", 'à': "a", 'â': "a", 'ã': "a", 'ä': "a",
 	'Á': "A", 'À': "A", 'Â': "A", 'Ã': "A", 'Ä': "A",

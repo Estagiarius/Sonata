@@ -16,7 +16,9 @@ import (
 	"tui-workspace/internal/contracts"
 )
 
-// ExportICS serializes calendar events into an RFC 5545 compliant iCalendar string.
+// ExportICS serializa uma lista de eventos de calendário para o formato iCalendar RFC 5545
+// com ordenação determinística, extensão de contexto (X-TUI-CONTEXT), marcação de transição
+// (X-TUI-TRANSITION) e dobramento de linhas em 75 octetos (RF-CAL-05).
 func ExportICS(events []contracts.CalendarEvent) string {
 	sorted := make([]contracts.CalendarEvent, len(events))
 	copy(sorted, events)
@@ -91,7 +93,9 @@ func ExportICS(events []contracts.CalendarEvent) string {
 	return b.String()
 }
 
-// ParseICS parses an RFC 5545 iCalendar payload into CalendarEvent records.
+// ParseICS decodifica um payload iCalendar RFC 5545 em registros contracts.CalendarEvent.
+// Desdobra linhas continuadas, ignora subcomponentes aninhados (como VALARM), resolve
+// DTSTART/DTEND/DURATION/TZID e preserva contexto e margem de transição (RF-CAL-05).
 func ParseICS(data string) ([]contracts.CalendarEvent, error) {
 	if strings.TrimSpace(data) == "" {
 		return nil, errors.New("empty ics input")
@@ -270,6 +274,7 @@ func ParseICS(data string) ([]contracts.CalendarEvent, error) {
 	return events, nil
 }
 
+// unfoldICSLines junta linhas dobradas iniciadas por espaço ou tabulação conforme RFC 5545 (RF-CAL-05).
 func unfoldICSLines(data string) []string {
 	normalized := strings.ReplaceAll(data, "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
@@ -286,6 +291,7 @@ func unfoldICSLines(data string) []string {
 	return out
 }
 
+// foldICSLine quebra linhas que excedem 75 octetos inserindo CRLF + espaço sem dividir runas UTF-8 (RF-CAL-05).
 func foldICSLine(line string) string {
 	const maxOctets = 75
 	if len(line) <= maxOctets {
@@ -312,6 +318,7 @@ func foldICSLine(line string) string {
 	return b.String()
 }
 
+// escapeICSText aplica o escape RFC 5545 para barras, ponto e vírgula, vírgula e quebras de linha.
 func escapeICSText(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
@@ -322,6 +329,7 @@ func escapeICSText(s string) string {
 	return s
 }
 
+// unescapeICSText reverte sequências escapadas (\n, \\, \;, \,) presentes em valores de propriedades .ics.
 func unescapeICSText(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -343,6 +351,7 @@ func unescapeICSText(s string) string {
 	return b.String()
 }
 
+// parseICSDateTime interpreta datas/horas RFC 5545 em UTC ('Z'), hora local ou com parâmetro TZID (RF-CAL-05).
 func parseICSDateTime(raw string, params map[string]string) (time.Time, bool, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
@@ -380,6 +389,7 @@ func parseICSDateTime(raw string, params map[string]string) (time.Time, bool, er
 	return time.Time{}, false, fmt.Errorf("unsupported datetime format %q", v)
 }
 
+// parseICSDuration converte strings de duração ISO 8601 / RFC 5545 (ex.: PT45M, P1DT2H) em time.Duration (RF-CAL-05).
 func parseICSDuration(raw string) (time.Duration, error) {
 	v := strings.ToUpper(strings.TrimSpace(raw))
 	if !strings.HasPrefix(v, "P") {
@@ -437,6 +447,8 @@ func parseICSDuration(raw string) (time.Duration, error) {
 	return total, nil
 }
 
+// exportICSCmd gera um tea.Cmd assíncrono que coleta os eventos do mês, serializa via ExportICS
+// e grava o arquivo agenda-YYYY-MM.ics em exportDir sem travar a UI (RF-CAL-05, RNF-05).
 func exportICSCmd(store contracts.CalendarStore, fallbackEvents []contracts.CalendarEvent, exportDir string, date time.Time) tea.Cmd {
 	return func() tea.Msg {
 		monthStart := time.Date(date.Year(), date.Month(), 1, 0, 0, 0, 0, date.Location())
@@ -479,6 +491,8 @@ func exportICSCmd(store contracts.CalendarStore, fallbackEvents []contracts.Cale
 	}
 }
 
+// importICSCmd lê e interpreta assincronamente um arquivo .ics via ParseICS, realizando upsert
+// por ICSUID (FindByICSUID/UpdateEvent) para evitar duplicidades na CalendarStore (RF-CAL-05, RNF-05).
 func importICSCmd(store contracts.CalendarStore, path string) tea.Cmd {
 	return func() tea.Msg {
 		cleanPath := strings.TrimSpace(path)

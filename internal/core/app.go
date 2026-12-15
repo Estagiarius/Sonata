@@ -16,31 +16,52 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// modalMode identifica qual modal global está sobreposto à tela principal.
 type modalMode int
 
 const (
+	// modalNone indica que nenhum modal global está aberto.
 	modalNone modalMode = iota
+	// modalQuickCapture indica que a Captura Rápida TDAH (Ctrl+Space) está aberta (RF-TDAH-01).
 	modalQuickCapture
+	// modalPalette indica que a Paleta de Comandos e Busca Global (Ctrl+K) está aberta (RF-CORE-02).
 	modalPalette
+	// modalHelp indica que o modal de Ajuda Global (?) está aberto.
 	modalHelp
 )
 
-// AppConfig wires all dependencies required by the root Bubble Tea model.
+// AppConfig reúne todas as dependências injetadas no modelo raiz App pelo
+// ponto de entrada (cmd/workspace), mantendo o núcleo desacoplado das
+// implementações concretas de banco, cofre e IA.
 type AppConfig struct {
-	Styles        *ui.Styles
-	Bus           *InMemoryBus
-	Registry      *Registry
-	Tasks         contracts.TaskStore
-	Calendar      contracts.CalendarStore
-	Search        contracts.SearchRegistry
-	Vault         contracts.ClinicalVault
-	AI            contracts.AIService
-	InitialWidth  int
+	// Styles fornece os tokens e estilos Lipgloss adaptados para TrueColor ou ANSI 16 (RNF-01).
+	Styles *ui.Styles
+	// Bus conecta App aos eventos assíncronos intermodulares (RF-CORE-04).
+	Bus *InMemoryBus
+	// Registry mantém os módulos de domínio ordenados e residentes em memória (RF-CORE-01).
+	Registry *Registry
+	// Tasks persiste tarefas capturadas via Ctrl+Space na Inbox TDAH (RF-TDAH-01).
+	Tasks contracts.TaskStore
+	// Calendar cria blocos de agenda quando a captura rápida inclui @hoje (RF-CORE-04).
+	Calendar contracts.CalendarStore
+	// Search alimenta a busca unificada da Paleta de Comandos Ctrl+K (RF-CORE-02).
+	Search contracts.SearchRegistry
+	// Vault expõe o status e o bloqueio manual do Cofre Clínico no cabeçalho e na Paleta (RF-PSI-01).
+	Vault contracts.ClinicalVault
+	// AI consulta disponibilidade e modelos do Ollama local sem bloquear a UI (RNF-05, RNF-06).
+	AI contracts.AIService
+	// InitialWidth define a largura inicial antes do primeiro WindowSizeMsg.
+	InitialWidth int
+	// InitialHeight define a altura inicial antes do primeiro WindowSizeMsg.
 	InitialHeight int
 }
 
-// App is the root Bubble Tea model managing modules, global keybindings, modals, and event routing.
+// App é o modelo raiz do Bubble Tea (tea.Model) que gerencia as abas via
+// Registry, propaga SIGWINCH (tea.WindowSizeMsg), aplica atalhos globais,
+// sobrepõe modais (Captura Rápida, Paleta, Ajuda) e coordena atualizações
+// vindas do EventBus (RF-CORE-01, RF-CORE-02, RF-CORE-04, RNF-04).
 type App struct {
+	// Dependências injetadas.
 	styles   *ui.Styles
 	bus      *InMemoryBus
 	registry *Registry
@@ -50,21 +71,25 @@ type App struct {
 	vault    contracts.ClinicalVault
 	ai       contracts.AIService
 
+	// Estado de viewport, modal e Modo Túnel.
 	width      int
 	height     int
 	modal      modalMode
 	tunnelMode bool
 
+	// Estado dos modais de Captura Rápida e Paleta de Comandos.
 	quickInput     lineInput
 	paletteInput   lineInput
 	paletteCursor  int
 	paletteResults []contracts.SearchItem
 
+	// Estado assíncrono de IA e relógio do cabeçalho.
 	ollamaOnline bool
 	ollamaModel  string
 	now          time.Time
 	tickCount    int
 
+	// Estado compartilhado com listeners do EventBus protegido por mu.
 	mu          sync.Mutex
 	pomodoro    contracts.PomodoroStatusPayload
 	hasPomodoro bool
@@ -72,32 +97,51 @@ type App struct {
 	eventSignal chan struct{}
 }
 
+// coreTickMsg transporta o pulso periódico de 1s do loop principal.
 type coreTickMsg time.Time
+
+// busWakeupMsg acorda o loop do Bubble Tea quando eventos do EventBus chegam em background.
 type busWakeupMsg struct{}
 
+// ollamaStatusMsg traz o resultado assíncrono da sondagem de disponibilidade do Ollama.
 type ollamaStatusMsg struct {
+	// online indica se o daemon respondeu dentro do timeout curto.
 	online bool
-	model  string
+	// model informa o primeiro modelo retornado por /api/tags.
+	model string
 }
 
+// paletteSearchResultMsg carrega o retorno assíncrono de SearchRegistry.Query para a Paleta.
 type paletteSearchResultMsg struct {
+	// query guarda o termo consultado para descartar respostas obsoletas (race-free).
 	query string
+	// items contém os itens compatíveis retornados pela busca.
 	items []contracts.SearchItem
-	err   error
-}
-
-type quickCaptureDoneMsg struct {
-	taskID  int64
-	title   string
-	context string
-	today   bool
-}
-
-type quickCaptureErrMsg struct {
+	// err guarda eventual falha de consulta.
 	err error
 }
 
-// NewApp constructs a root App model from cfg.
+// quickCaptureDoneMsg confirma a persistência assíncrona de uma captura rápida.
+type quickCaptureDoneMsg struct {
+	// taskID é o ID da tarefa criada no TaskStore.
+	taskID int64
+	// title é o título processado sem tags de controle.
+	title string
+	// context é o contexto atribuído à tarefa.
+	context string
+	// today indica se houve agendamento automático no Calendário.
+	today bool
+}
+
+// quickCaptureErrMsg sinaliza erro ao persistir uma captura rápida TDAH.
+type quickCaptureErrMsg struct {
+	// err descreve a falha de persistência.
+	err error
+}
+
+// NewApp constrói o modelo raiz App a partir de cfg, aplicando valores padrão
+// seguros (100x30, estilos padrão e Registry vazio se omitidos) e assinando
+// EvtNavigateModule e EvtPomodoroUpdated no EventBus (RF-CORE-04).
 func NewApp(cfg AppConfig) *App {
 	styles := cfg.Styles
 	if styles == nil {
@@ -134,6 +178,7 @@ func NewApp(cfg AppConfig) *App {
 	}
 
 	if app.bus != nil {
+		// Enfileira solicitações de navegação de outros módulos para drenagem segura no ciclo TEA.
 		app.bus.Subscribe(contracts.EvtNavigateModule, func(ev contracts.DomainEvent) {
 			payload, ok := ev.Payload.(contracts.NavigateModulePayload)
 			if !ok {
@@ -145,6 +190,7 @@ func NewApp(cfg AppConfig) *App {
 			app.notifyBusSignal()
 		})
 
+		// Atualiza o indicador global de Pomodoro exibido no cabeçalho e no Modo Túnel.
 		app.bus.Subscribe(contracts.EvtPomodoroUpdated, func(ev contracts.DomainEvent) {
 			payload, ok := ev.Payload.(contracts.PomodoroStatusPayload)
 			if !ok {
@@ -161,6 +207,8 @@ func NewApp(cfg AppConfig) *App {
 	return app
 }
 
+// notifyBusSignal envia um sinal não bloqueante em eventSignal para acordar
+// waitBusEventCmd caso eventos tenham sido publicados fora do loop principal.
 func (a *App) notifyBusSignal() {
 	select {
 	case a.eventSignal <- struct{}{}:
@@ -168,22 +216,24 @@ func (a *App) notifyBusSignal() {
 	}
 }
 
-// Registry returns the underlying module registry.
+// Registry retorna o Registry de módulos gerenciado pela aplicação.
 func (a *App) Registry() *Registry {
 	return a.registry
 }
 
-// Bus returns the configured event bus.
+// Bus retorna o barramento de eventos configurado na aplicação.
 func (a *App) Bus() *InMemoryBus {
 	return a.bus
 }
 
-// IsTunnelMode reports whether distraction-free Tunnel Mode is active.
+// IsTunnelMode informa se o Modo Túnel livre de distrações está ativo (RF-TDAH-05).
 func (a *App) IsTunnelMode() bool {
 	return a.tunnelMode
 }
 
-// Init implements tea.Model.
+// Init implementa tea.Model, inicializando todos os módulos registrados,
+// focando a aba inicial e disparando a sondagem assíncrona do Ollama, a escuta
+// do EventBus e o ticker de 1s (RNF-05).
 func (a *App) Init() tea.Cmd {
 	var cmds []tea.Cmd
 
@@ -208,7 +258,9 @@ func (a *App) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// Update implements tea.Model.
+// Update implementa tea.Model, drenando navegações pendentes do EventBus e
+// roteando SIGWINCH (WindowSizeMsg), ticks, respostas assíncronas, teclado e
+// mouse (opcional, RNF-03) para os módulos ou modais globais.
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
@@ -220,6 +272,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		a.width = m.Width
 		a.height = m.Height
+		// Reserva 2 linhas fixas para Header e Footer ao calcular a altura útil dos módulos (RNF-04).
 		innerHeight := m.Height - 2
 		if innerHeight < 1 {
 			innerHeight = 1
@@ -244,6 +297,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case coreTickMsg:
 		a.now = time.Time(m)
 		a.tickCount++
+		// Revalida o status do Ollama a cada 30s sem bloquear o loop de renderização (RNF-06).
 		if a.ai != nil && a.tickCount%30 == 0 {
 			cmds = append(cmds, a.checkOllamaCmd())
 		}
@@ -254,6 +308,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.ollamaModel = m.model
 
 	case paletteSearchResultMsg:
+		// Só aplica resultados cuja query ainda corresponda ao texto digitado na Paleta.
 		if m.query == a.paletteInput.Value() && m.err == nil {
 			a.paletteResults = m.items
 			entries := a.paletteEntries()
@@ -265,7 +320,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case quickCaptureDoneMsg, quickCaptureErrMsg:
-		// Processed asynchronously; EventBus notifies interested modules.
+		// Processado assincronamente; o EventBus notifica os módulos interessados.
 
 	case tea.KeyMsg:
 		if IsQuitKey(m) {
@@ -276,6 +331,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.MouseMsg:
+		// Suporte opcional a mouse (RNF-03) repassado apenas ao módulo ativo sem modal aberto.
 		if a.modal == modalNone {
 			if idx := a.registry.ActiveIndex(); idx >= 0 {
 				if active := a.registry.Active(); active != nil {
@@ -289,8 +345,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	default:
-		// Forward async module/domain messages to all registered modules so
-		// background commands keep working even after switching tabs.
+		// Encaminha mensagens assíncronas a todos os módulos registrados para que
+		// comandos em segundo plano continuem funcionando mesmo após trocar de aba (RNF-05).
 		for i, mod := range a.registry.All() {
 			updated, cmd := mod.Update(msg)
 			a.registry.UpdateModule(i, updated)
@@ -307,6 +363,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return a, tea.Batch(cmds...)
 }
 
+// handleKeyMsg aplica a hierarquia de roteamento de teclado: modal ativo tem
+// precedência total; em seguida avalia atalhos globais (Ctrl+Space, Ctrl+K,
+// F11/Ctrl+F, Alt+1..7/Esc+dígito, F9/F10 e '?' sujeito a InputCaptureChecker);
+// por fim delega ao Modo Túnel ou ao módulo ativo (RF-CORE-01, RNF-03).
 func (a *App) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 	if a.modal != modalNone {
 		return a.handleModalKey(msg)
@@ -361,6 +421,7 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 
+	// Só abre a Ajuda com '?' se o módulo ativo não estiver digitando em um input textual.
 	if IsHelpKey(msg) {
 		capturing := false
 		if active := a.registry.Active(); active != nil {
@@ -396,6 +457,10 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// handleModalKey trata a entrada de teclado enquanto um modal global está
+// sobreposto (Captura Rápida, Paleta ou Ajuda). No Quick Capture, Enter fecha
+// o modal imediatamente e dispara a persistência assíncrona para devolver o
+// foco ao módulo anterior sem perda de contexto (RF-TDAH-01, RF-CORE-02).
 func (a *App) handleModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch a.modal {
 	case modalQuickCapture:
@@ -466,6 +531,10 @@ func (a *App) handleModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// executePaletteSelection fecha a Paleta e executa a entrada selecionada,
+// navegando até o módulo de um item encontrado ou disparando o comando global
+// correspondente (troca de aba, Modo Túnel, trancar Cofre Clínico, checar
+// Ollama, Captura Rápida ou Ajuda; RF-CORE-02, RF-PSI-03).
 func (a *App) executePaletteSelection(entries []paletteEntry) tea.Cmd {
 	a.modal = modalNone
 	a.paletteInput.Blur()
@@ -527,6 +596,9 @@ func (a *App) executePaletteSelection(entries []paletteEntry) tea.Cmd {
 	return nil
 }
 
+// switchToIndex alterna o módulo ativo no Registry para idx e dispara os hooks
+// ergonômicos OnBlur (aba anterior) e OnFocus (nova aba) preservando o estado
+// em memória de ambas (RF-CORE-01).
 func (a *App) switchToIndex(idx int) tea.Cmd {
 	prev, next, changed := a.registry.SwitchToIndex(idx)
 	if !changed {
@@ -546,6 +618,7 @@ func (a *App) switchToIndex(idx int) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+// switchToID localiza o índice de id no Registry e delega para switchToIndex.
 func (a *App) switchToID(id contracts.ModuleID) tea.Cmd {
 	idx := a.registry.IndexByID(id)
 	if idx < 0 {
@@ -554,6 +627,9 @@ func (a *App) switchToID(id contracts.ModuleID) tea.Cmd {
 	return a.switchToIndex(idx)
 }
 
+// drainPendingNavs consome de forma thread-safe as solicitações de navegação
+// enfileiradas por listeners de EvtNavigateModule, saindo do Modo Túnel antes
+// de focar o módulo destino (RF-CORE-04).
 func (a *App) drainPendingNavs() tea.Cmd {
 	a.mu.Lock()
 	if len(a.pendingNavs) == 0 {
@@ -577,6 +653,8 @@ func (a *App) drainPendingNavs() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+// findTunnelCapable procura um módulo apto para renderizar o Modo Túnel,
+// priorizando o módulo ativo e usando ModTDAH como fallback padrão (RF-TDAH-05).
 func (a *App) findTunnelCapable() (contracts.TunnelCapable, int) {
 	if idx := a.registry.ActiveIndex(); idx >= 0 {
 		if active := a.registry.Active(); active != nil {
@@ -594,6 +672,8 @@ func (a *App) findTunnelCapable() (contracts.TunnelCapable, int) {
 	return nil, -1
 }
 
+// toggleTunnelMode alterna a flag de Modo Túnel e sincroniza o módulo
+// TunnelCapable associado (RF-TDAH-05).
 func (a *App) toggleTunnelMode() {
 	a.tunnelMode = !a.tunnelMode
 	if tc, _ := a.findTunnelCapable(); tc != nil {
@@ -601,6 +681,8 @@ func (a *App) toggleTunnelMode() {
 	}
 }
 
+// exitTunnelMode desativa o Modo Túnel caso esteja ativo, usado ao trocar de
+// aba ou navegar por comando (RF-TDAH-05).
 func (a *App) exitTunnelMode() {
 	if !a.tunnelMode {
 		return
@@ -611,7 +693,9 @@ func (a *App) exitTunnelMode() {
 	}
 }
 
-// View implements tea.Model, rendering strictly within configured width and height.
+// View implementa tea.Model, renderizando a tela completa estritamente dentro
+// das dimensões a.width x a.height e sobrepondo modais globais com dim no fundo
+// (RNF-02, RNF-04, Seção 4.3).
 func (a *App) View() string {
 	if a.width <= 0 || a.height <= 0 {
 		return ""
@@ -686,6 +770,9 @@ func (a *App) View() string {
 	return baseView
 }
 
+// renderWorkspaceBase compõe o layout padrão de 3 regiões: Header fixo (1 linha),
+// corpo do módulo ativo (height-2 linhas) e Footer dinâmico estilo which-key
+// (1 linha), com degradação segura para alturas extremas (1 ou 2 linhas, RNF-04).
 func (a *App) renderWorkspaceBase() string {
 	active := a.registry.Active()
 	activeIdx := a.registry.ActiveIndex()
@@ -763,6 +850,9 @@ func (a *App) renderWorkspaceBase() string {
 	return header + "\n" + body + "\n" + footer
 }
 
+// renderTunnelBase renderiza o Modo Túnel ocultando header e footer para foco
+// extremo (RF-TDAH-05). Delega a RenderTunnelView quando existe módulo
+// TunnelCapable ou exibe um cartão centralizado de fallback com o timer ativo.
 func (a *App) renderTunnelBase() string {
 	if tc, _ := a.findTunnelCapable(); tc != nil {
 		return fitExactHeight(tc.RenderTunnelView(a.width, a.height), a.width, a.height)
@@ -802,6 +892,8 @@ func (a *App) renderTunnelBase() string {
 	return fitExactHeight(placed, a.width, a.height)
 }
 
+// renderQuickCaptureBody renderiza o conteúdo interno do modal de Captura
+// Rápida TDAH com pré-visualização em tempo real do contexto e @hoje (RF-TDAH-01).
 func (a *App) renderQuickCaptureBody(contentWidth int) string {
 	if contentWidth < 8 {
 		contentWidth = 8
@@ -835,6 +927,8 @@ func (a *App) renderQuickCaptureBody(contentWidth int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderPaletteBody renderiza o campo de filtro, a lista rolável de comandos e
+// resultados do SearchRegistry e as dicas de navegação da Paleta (RF-CORE-02).
 func (a *App) renderPaletteBody(contentWidth int) string {
 	if contentWidth < 8 {
 		contentWidth = 8
@@ -891,6 +985,8 @@ func (a *App) renderPaletteBody(contentWidth int) string {
 	return strings.Join(out, "\n")
 }
 
+// renderHelpBody renderiza o conteúdo do modal de ajuda unificando os atalhos
+// globais e os atalhos contextuais do módulo ativo no momento (RNF-03).
 func (a *App) renderHelpBody(contentWidth int) string {
 	if contentWidth < 20 {
 		contentWidth = 20
@@ -923,6 +1019,8 @@ func (a *App) renderHelpBody(contentWidth int) string {
 	return strings.Join(lines, "\n")
 }
 
+// formattedPomodoro formata o último estado do Pomodoro recebido via
+// EvtPomodoroUpdated para exibição compacta no header ou Modo Túnel (RF-TDAH-04).
 func (a *App) formattedPomodoro() string {
 	a.mu.Lock()
 	has := a.hasPomodoro
@@ -950,6 +1048,11 @@ func (a *App) formattedPomodoro() string {
 	return fmt.Sprintf("%s %02d:%02d", phase, mins, secs)
 }
 
+// submitQuickCaptureCmd executa assincronamente (RNF-05) o fluxo completo da
+// Captura Rápida TDAH (RF-TDAH-01, RF-CORE-04): extrai tags/contexto, persiste
+// na Inbox, indexa na busca global (Ctrl+K), publica EvtQuickCaptureCreated e,
+// caso @hoje/@today esteja presente, cria um bloco de 30min no Calendário e
+// publica EvtTaskScheduled.
 func (a *App) submitQuickCaptureCmd(raw string, now time.Time) tea.Cmd {
 	return func() tea.Msg {
 		title, ctx, today, tags := ParseQuickCapture(raw, now)
@@ -1010,6 +1113,7 @@ func (a *App) submitQuickCaptureCmd(raw string, now time.Time) tea.Cmd {
 		}
 
 		if today && a.calendar != nil {
+			// Agenda na próxima hora cheia do dia (ou às 23h se o próximo bloco viraria o dia).
 			start := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, now.Location()).Add(time.Hour)
 			if start.Day() != now.Day() {
 				start = time.Date(now.Year(), now.Month(), now.Day(), 23, 0, 0, 0, now.Location())
@@ -1052,6 +1156,8 @@ func (a *App) submitQuickCaptureCmd(raw string, now time.Time) tea.Cmd {
 	}
 }
 
+// searchQueryCmd consulta o SearchRegistry em goroutine separada para alimentar
+// a Paleta de Comandos sem bloquear a digitação (RF-CORE-02, RNF-05).
 func (a *App) searchQueryCmd(query string) tea.Cmd {
 	return func() tea.Msg {
 		if a.search == nil {
@@ -1066,6 +1172,8 @@ func (a *App) searchQueryCmd(query string) tea.Cmd {
 	}
 }
 
+// checkOllamaCmd sonda a disponibilidade do Ollama com timeout curto (1.5s) para
+// atualizar o indicador do header sem travar o startup nem a UI (RNF-05, RNF-06).
 func (a *App) checkOllamaCmd() tea.Cmd {
 	return func() tea.Msg {
 		if a.ai == nil {
@@ -1084,6 +1192,8 @@ func (a *App) checkOllamaCmd() tea.Cmd {
 	}
 }
 
+// waitBusEventCmd aguarda em background pelo próximo sinal de eventSignal e
+// devolve busWakeupMsg ao loop do Bubble Tea para processar navegações/Pomodoro.
 func (a *App) waitBusEventCmd() tea.Cmd {
 	return func() tea.Msg {
 		<-a.eventSignal
@@ -1091,14 +1201,20 @@ func (a *App) waitBusEventCmd() tea.Cmd {
 	}
 }
 
+// tickCmd agenda o próximo pulso de 1 segundo para o relógio do cabeçalho e
+// sondagens periódicas de status do Ollama.
 func (a *App) tickCmd() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg {
 		return coreTickMsg(t)
 	})
 }
 
-// ParseQuickCapture parses a raw quick capture input string for inline context tags
-// (#psi, #doc, #dev, #tdah, #arq, #pessoal), today marker (@hoje), and additional #tags.
+// ParseQuickCapture interpreta o texto bruto digitado na Captura Rápida TDAH
+// (Ctrl+Space), extraindo contexto (#psi, #doc, #dev, #tdah, #arq, #pessoal),
+// marcador de agendamento imediato (@hoje ou @today) e tags adicionais para
+// indexação (RF-TDAH-01). Tokens numéricos como "#14" são mantidos no título
+// para preservar referências a issues/PRs. Quando nenhuma tag de contexto é
+// informada, assume CtxTDAH por padrão.
 func ParseQuickCapture(input string, now time.Time) (title string, context string, today bool, tags []string) {
 	_ = now
 	fields := strings.Fields(strings.TrimSpace(input))
@@ -1119,6 +1235,7 @@ func ParseQuickCapture(input string, now time.Time) (title string, context strin
 		}
 		if strings.HasPrefix(tok, "#") && len(tok) > 1 {
 			tag := strings.TrimPrefix(lower, "#")
+			// Hashtags puramente numéricas (ex.: #14) permanecem no título em vez de virarem tags.
 			if isAllDigits(tag) {
 				titleParts = append(titleParts, tok)
 				continue
@@ -1127,6 +1244,7 @@ func ParseQuickCapture(input string, now time.Time) (title string, context strin
 				seenTags[tag] = true
 				tags = append(tags, tag)
 			}
+			// O primeiro marcador de domínio válido define o contexto da tarefa.
 			if mapped, ok := mapContextTag(tag); ok && !hasContext {
 				context = mapped
 				hasContext = true
@@ -1140,6 +1258,8 @@ func ParseQuickCapture(input string, now time.Time) (title string, context strin
 	return title, context, today, tags
 }
 
+// mapContextTag converte uma hashtag de domínio em minúsculas para a constante
+// de contexto correspondente usada no TaskStore e CalendarStore (RF-CAL-02).
 func mapContextTag(tag string) (string, bool) {
 	switch tag {
 	case "psi":
@@ -1159,6 +1279,7 @@ func mapContextTag(tag string) (string, bool) {
 	}
 }
 
+// isAllDigits verifica se s é não vazia e composta exclusivamente por dígitos ASCII.
 func isAllDigits(s string) bool {
 	if s == "" {
 		return false
@@ -1171,34 +1292,54 @@ func isAllDigits(s string) bool {
 	return true
 }
 
+// paletteEntryKind distingue comandos internos de resultados de busca na Paleta (RF-CORE-02).
 type paletteEntryKind int
 
 const (
+	// paletteKindCommand identifica uma ação nativa ou salto direto para aba.
 	paletteKindCommand paletteEntryKind = iota
+	// paletteKindSearch identifica um item retornado pelo SearchRegistry.
 	paletteKindSearch
 )
 
+// paletteCmdType enumera os comandos globais acionáveis pela Paleta (Ctrl+K).
 type paletteCmdType int
 
 const (
+	// paletteCmdSwitchTab alterna para a aba de índice modIndex.
 	paletteCmdSwitchTab paletteCmdType = iota
+	// paletteCmdToggleTunnel ativa ou desativa o Modo Túnel (F11).
 	paletteCmdToggleTunnel
+	// paletteCmdLockVault tranca imediatamente o Cofre Clínico e publica EvtVaultLocked (RF-PSI-03).
 	paletteCmdLockVault
+	// paletteCmdCheckOllama dispara nova verificação de disponibilidade do Ollama (RNF-06).
 	paletteCmdCheckOllama
+	// paletteCmdQuickCapture abre o modal de Captura Rápida TDAH (RF-TDAH-01).
 	paletteCmdQuickCapture
+	// paletteCmdHelp abre o modal de Ajuda Global.
 	paletteCmdHelp
 )
 
+// paletteEntry representa uma linha selecionável na lista da Paleta de Comandos.
 type paletteEntry struct {
-	kind       paletteEntryKind
-	label      string
-	badge      string
-	cmdType    paletteCmdType
-	modIndex   int
-	modID      contracts.ModuleID
+	// kind define se a entrada é comando global ou item de busca.
+	kind paletteEntryKind
+	// label é o texto exibido na linha da paleta.
+	label string
+	// badge é o prefixo categórico ([MOD], [CMD] ou [módulo]).
+	badge string
+	// cmdType identifica a ação quando kind == paletteKindCommand.
+	cmdType paletteCmdType
+	// modIndex guarda o índice da aba para paletteCmdSwitchTab.
+	modIndex int
+	// modID guarda o identificador do módulo associado ao comando.
+	modID contracts.ModuleID
+	// searchItem guarda o registro encontrado quando kind == paletteKindSearch.
 	searchItem contracts.SearchItem
 }
 
+// paletteEntries combina os comandos globais filtrados pelo texto atual com os
+// resultados vindos do SearchRegistry para exibição na Paleta (RF-CORE-02).
 func (a *App) paletteEntries() []paletteEntry {
 	q := strings.ToLower(strings.TrimSpace(a.paletteInput.Value()))
 
@@ -1251,40 +1392,53 @@ func (a *App) paletteEntries() []paletteEntry {
 	return out
 }
 
-// lineInput is an ASCII-safe single-line text buffer with cursor editing.
+// lineInput implementa um campo de edição de linha única compatível com RNF-02,
+// evitando dependências extras e garantindo corte horizontal previsível com
+// atalhos estilo readline (Ctrl+A/E/B/F/H/D/U/W, RNF-03).
 type lineInput struct {
-	prompt  string
-	runes   []rune
-	pos     int
+	// prompt é o prefixo fixo exibido antes do texto digitado (ex.: "> ").
+	prompt string
+	// runes armazena o buffer editável de caracteres.
+	runes []rune
+	// pos indica a posição atual do cursor em runes.
+	pos int
+	// focused controla se o campo aceita eventos de teclado.
 	focused bool
 }
 
+// newLineInput cria um lineInput com o prompt informado.
 func newLineInput(prompt string) lineInput {
 	return lineInput{prompt: prompt}
 }
 
+// Focus ativa o recebimento de teclas no campo.
 func (li *lineInput) Focus() {
 	li.focused = true
 }
 
+// Blur desativa o recebimento de teclas no campo.
 func (li *lineInput) Blur() {
 	li.focused = false
 }
 
+// Reset limpa o conteúdo digitado e reposiciona o cursor no início.
 func (li *lineInput) Reset() {
 	li.runes = nil
 	li.pos = 0
 }
 
+// Value devolve o texto atual como string.
 func (li *lineInput) Value() string {
 	return string(li.runes)
 }
 
+// SetValue substitui o texto do buffer e move o cursor para o final.
 func (li *lineInput) SetValue(s string) {
 	li.runes = []rune(s)
 	li.pos = len(li.runes)
 }
 
+// Update processa teclas de edição e navegação no buffer quando focado (RNF-03).
 func (li *lineInput) Update(msg tea.KeyMsg) {
 	if !li.focused {
 		return
@@ -1337,6 +1491,8 @@ func (li *lineInput) Update(msg tea.KeyMsg) {
 	}
 }
 
+// insertRunes sanitiza caracteres de controle, converte quebras/tabs em espaço
+// e insere o texto na posição atual do cursor.
 func (li *lineInput) insertRunes(in []rune) {
 	cleaned := make([]rune, 0, len(in))
 	for _, r := range in {
@@ -1360,6 +1516,8 @@ func (li *lineInput) insertRunes(in []rune) {
 	li.pos += len(cleaned)
 }
 
+// View renderiza o campo com janela deslizante horizontal dentro de maxWidth,
+// aplicando sanitizeRNF02 para evitar glifos incompatíveis em TTY (RNF-02).
 func (li *lineInput) View(styles *ui.Styles, maxWidth int, placeholder string) string {
 	prompt := styles.StateAI.Render(li.prompt)
 	avail := maxWidth - len(li.prompt)
@@ -1403,6 +1561,8 @@ func (li *lineInput) View(styles *ui.Styles, maxWidth int, placeholder string) s
 	return b.String()
 }
 
+// firstLine extrai exclusivamente a primeira linha de s, protegendo o layout
+// contra quebras acidentais em barras de cabeçalho e rodapé (RNF-04).
 func firstLine(s string) string {
 	s = strings.TrimRight(s, "\n")
 	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
@@ -1411,6 +1571,9 @@ func firstLine(s string) string {
 	return s
 }
 
+// fitExactHeight normaliza a saída s para ter exatamente height linhas e
+// largura máxima maxWidth, evitando estouro ou corrupção do buffer ao
+// redimensionar o terminal (RNF-04).
 func fitExactHeight(s string, maxWidth, height int) string {
 	if height <= 0 {
 		return ""
@@ -1435,6 +1598,11 @@ func fitExactHeight(s string, maxWidth, height int) string {
 	return strings.Join(lines, "\n")
 }
 
+// sanitizeRNF02 converte textos dinâmicos (ex.: títulos ou itens de busca)
+// para o conjunto permitido pelo RNF-02: ASCII imprimível, quebras/tabs,
+// Box-Drawing (U+2500..U+257F) e Block Elements (U+2580..U+259F). Caracteres
+// acentuados são transliterados e glifos incompatíveis viram espaço para nunca
+// renderizar '□' em TTYs Linux (RNF-01, RNF-02).
 func sanitizeRNF02(s string) string {
 	if s == "" {
 		return ""
@@ -1460,6 +1628,8 @@ func sanitizeRNF02(s string) string {
 	return b.String()
 }
 
+// asciiTranslit mapeia vogais acentuadas, cedilha e pontuação tipográfica para
+// equivalentes ASCII seguros na renderização RNF-02.
 var asciiTranslit = map[rune]string{
 	'á': "a", 'à': "a", 'â': "a", 'ã': "a", 'ä': "a",
 	'Á': "A", 'À': "A", 'Â': "A", 'Ã': "A", 'Ä': "A",
@@ -1476,6 +1646,7 @@ var asciiTranslit = map[rune]string{
 	'—': "-", '–': "-", '•': "*", '…': "...",
 }
 
+// clampInt restringe v ao intervalo fechado [minVal, maxVal].
 func clampInt(v, minVal, maxVal int) int {
 	if v < minVal {
 		return minVal
@@ -1486,6 +1657,7 @@ func clampInt(v, minVal, maxVal int) int {
 	return v
 }
 
+// maxInt retorna o maior entre os inteiros a e b.
 func maxInt(a, b int) int {
 	if a > b {
 		return a

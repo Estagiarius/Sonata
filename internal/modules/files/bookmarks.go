@@ -13,6 +13,7 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// loadBookmarksCmd carrega assincronamente os favoritos persistidos no BookmarkStore (RF-ARQ-04, RNF-05).
 func (m *Module) loadBookmarksCmd() tea.Cmd {
 	store := m.cfg.Bookmarks
 	if store == nil {
@@ -31,6 +32,8 @@ func (m *Module) loadBookmarksCmd() tea.Cmd {
 	}
 }
 
+// addBookmarkCmd grava um favorito para targetPath e indexa no SearchRegistry apenas se
+// estiver fora do ponto de montagem do Cofre Clínico (RF-ARQ-04, RF-PSI-06).
 func (m *Module) addBookmarkCmd(targetPath string) tea.Cmd {
 	cleanPath := filepath.Clean(targetPath)
 	alias := sanitizeSingleLine(filepath.Base(cleanPath))
@@ -59,7 +62,7 @@ func (m *Module) addBookmarkCmd(targetPath string) tea.Cmd {
 
 		vaulted := isInsideVault(cleanPath, vaultMount)
 		indexed := false
-		// RF-PSI-06: NEVER index files inside VaultMountPoint into global SearchRegistry.
+		// RF-PSI-06: NUNCA indexar arquivos dentro de VaultMountPoint no SearchRegistry global.
 		if !vaulted && search != nil {
 			if err := search.Upsert(contracts.SearchItem{
 				ID:         "file:" + cleanPath,
@@ -81,6 +84,7 @@ func (m *Module) addBookmarkCmd(targetPath string) tea.Cmd {
 	}
 }
 
+// removeBookmarkCmd remove o favorito do BookmarkStore e limpa a entrada correspondente do SearchRegistry (RF-ARQ-04).
 func (m *Module) removeBookmarkCmd(bm contracts.FileBookmark) tea.Cmd {
 	store := m.cfg.Bookmarks
 	search := m.cfg.Search
@@ -107,6 +111,7 @@ func (m *Module) removeBookmarkCmd(bm contracts.FileBookmark) tea.Cmd {
 	}
 }
 
+// clampBookmarkCursor mantém o cursor e o deslocamento de rolagem do modal de favoritos dentro dos limites.
 func (m *Module) clampBookmarkCursor(visibleRows int) {
 	if len(m.bookmarks) == 0 {
 		m.bookmarkCursor = 0
@@ -133,6 +138,8 @@ func (m *Module) clampBookmarkCursor(visibleRows int) {
 	}
 }
 
+// jumpToBookmark navega o painel ativo para o diretório ou arquivo favoritado,
+// atualizando o preview quando o painel direito estiver em modo preview (RF-ARQ-04, RF-ARQ-02).
 func (m *Module) jumpToBookmark(bm contracts.FileBookmark) tea.Cmd {
 	cleanPath := filepath.Clean(bm.Path)
 	info, err := os.Stat(cleanPath)
@@ -177,6 +184,7 @@ func (m *Module) jumpToBookmark(bm contracts.FileBookmark) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+// renderBookmarksModalBody renderiza a lista de favoritos do modal destacando itens do Cofre Clínico com [LOCK] (RF-ARQ-04, RF-PSI-01, RNF-02).
 func (m *Module) renderBookmarksModalBody(contentWidth int) string {
 	if contentWidth < 20 {
 		contentWidth = 20

@@ -13,7 +13,7 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
-// View implements contracts.WorkspaceModule, rendering the responsive 2x2 Dashboard grid.
+// View implementa contracts.WorkspaceModule renderizando a grade 2x2 responsiva do Dashboard (RF-CORE-05, RNF-02, RNF-04).
 func (m *Module) View(width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
@@ -80,6 +80,7 @@ func (m *Module) View(width, height int) string {
 	return topRow + "\n" + botRow
 }
 
+// renderCompactFallback exibe um resumo mínimo em card único quando o terminal é muito pequeno (RNF-04).
 func (m *Module) renderCompactFallback(styles *ui.Styles, width, height int) string {
 	lines := []string{
 		fmt.Sprintf("INICIO [Q%d]", m.activeQuad+1),
@@ -90,6 +91,7 @@ func (m *Module) renderCompactFallback(styles *ui.Styles, width, height int) str
 	return components.RenderCard(styles, "INICIO", strings.Join(lines, "\n"), width, height, true, "ctx_tdah")
 }
 
+// renderAgendaContent monta a lista rolável de compromissos do dia e o indicador de carga horária (RF-CORE-05, RF-CAL-04).
 func (m *Module) renderAgendaContent(styles *ui.Styles, innerW, innerH int) string {
 	if innerH <= 0 || innerW <= 0 {
 		return ""
@@ -157,6 +159,7 @@ func (m *Module) renderAgendaContent(styles *ui.Styles, innerW, innerH int) stri
 	return strings.Join(rows, "\n")
 }
 
+// renderAgendaRow formata uma linha da agenda diária com horário, badge de contexto e título sanitizado (RF-CAL-02, RNF-02).
 func (m *Module) renderAgendaRow(styles *ui.Styles, ev contracts.CalendarEvent, selected bool, innerW int) string {
 	focused := m.activeQuad == quadAgenda
 
@@ -232,6 +235,7 @@ func (m *Module) renderAgendaRow(styles *ui.Styles, ev contracts.CalendarEvent, 
 		titleStyle.Render(truncTitle)
 }
 
+// totalWorkloadHours soma a duração dos eventos da agenda excluindo margens de transição (RF-CAL-04).
 func (m *Module) totalWorkloadHours() float64 {
 	var totalSec float64
 	for _, ev := range m.agenda {
@@ -245,6 +249,7 @@ func (m *Module) totalWorkloadHours() float64 {
 	return totalSec / 3600.0
 }
 
+// renderFocusContent renderiza o quadrante de foco TDAH com tarefa atual, barra Pomodoro, próximo passo e dicas (RF-CORE-05, RF-TDAH-02, RF-TDAH-04).
 func (m *Module) renderFocusContent(styles *ui.Styles, innerW, innerH int) string {
 	if innerH <= 0 || innerW <= 0 {
 		return ""
@@ -338,6 +343,7 @@ func (m *Module) renderFocusContent(styles *ui.Styles, innerW, innerH int) strin
 	}
 }
 
+// pomodoroProgress calcula o percentual concluído e o rótulo legível (em minutos ou segundos) do Pomodoro (RF-TDAH-04).
 func (m *Module) pomodoroProgress() (float64, string) {
 	if !m.hasPomodoro || m.pomodoro.TotalSecs <= 0 {
 		return 0, "0% (0m/25m)"
@@ -360,6 +366,7 @@ func (m *Module) pomodoroProgress() (float64, string) {
 	return percent, fmt.Sprintf("%d%% (%ds/%ds)", pctInt, elapsed, total)
 }
 
+// renderInboxContent monta a lista rolável da Inbox Rápida e exibe o atalho de triagem (RF-CORE-05, RF-TDAH-01).
 func (m *Module) renderInboxContent(styles *ui.Styles, innerW, innerH int) string {
 	if innerH <= 0 || innerW <= 0 {
 		return ""
@@ -414,6 +421,7 @@ func (m *Module) renderInboxContent(styles *ui.Styles, innerW, innerH int) strin
 	return strings.Join(rows, "\n")
 }
 
+// renderInboxRow formata uma tarefa capturada na Inbox com badge de contexto e título sanitizado (RNF-02).
 func (m *Module) renderInboxRow(styles *ui.Styles, task contracts.Task, selected bool, innerW int) string {
 	focused := m.activeQuad == quadInbox
 
@@ -467,6 +475,7 @@ func (m *Module) renderInboxRow(styles *ui.Styles, task contracts.Task, selected
 		titleStyle.Render(components.Truncate(title, avail))
 }
 
+// renderHealthSystemContent compõe o quadrante inferior direito com sono/energia, disco, Cofre Clínico e Ollama (RF-CORE-05, RF-PSI-01, RF-PSI-05, RNF-06).
 func (m *Module) renderHealthSystemContent(styles *ui.Styles, innerW, innerH int) string {
 	if innerH <= 0 || innerW <= 0 {
 		return ""
@@ -502,6 +511,7 @@ func (m *Module) renderHealthSystemContent(styles *ui.Styles, innerW, innerH int
 	}
 }
 
+// renderSleepEnergyLine gera o sparkline semanal de horas de sono e o nível de energia mais recente (RF-PSI-05, RNF-02).
 func (m *Module) renderSleepEnergyLine(styles *ui.Styles, innerW int) string {
 	if len(m.healthLogs) == 0 {
 		line := styles.TextSecondary.Render("Sono (7d): ") +
@@ -553,6 +563,7 @@ func (m *Module) renderSleepEnergyLine(styles *ui.Styles, innerW int) string {
 	return components.Truncate(compact, innerW)
 }
 
+// renderDiskLine exibe a barra de utilização de rootPath ou "[N/D]" quando Statfs falha (RF-CORE-05, RNF-06).
 func (m *Module) renderDiskLine(styles *ui.Styles, innerW int) string {
 	rootLabel := sanitizeSingleLine(m.rootPath)
 	if rootLabel == "" {
@@ -585,6 +596,7 @@ func (m *Module) renderDiskLine(styles *ui.Styles, innerW int) string {
 	return styles.TextSecondary.Render(prefix) + components.RenderProgress(styles, m.diskPercent, barW, pctLabel)
 }
 
+// renderVaultLine renderiza o estado atual do Cofre Clínico com badge e cor semântica (RF-PSI-01).
 func (m *Module) renderVaultLine(styles *ui.Styles, innerW int) string {
 	prefix := "Cofre Clinico: "
 	badge := vaultStatusBadgeText(m.vaultStatus)
@@ -605,6 +617,7 @@ func (m *Module) renderVaultLine(styles *ui.Styles, innerW int) string {
 	return styles.TextSecondary.Render("Cofre: ") + badgeStyle.Render(badge)
 }
 
+// vaultStatusBadgeText converte contracts.VaultStatus para o selo ASCII estrito exibido na UI (RNF-02).
 func vaultStatusBadgeText(status contracts.VaultStatus) string {
 	switch status {
 	case contracts.VaultUnlocked:
@@ -616,6 +629,7 @@ func vaultStatusBadgeText(status contracts.VaultStatus) string {
 	}
 }
 
+// renderAILine exibe a disponibilidade do Ollama local e o modelo ativo sem falhar quando offline (RNF-06).
 func (m *Module) renderAILine(styles *ui.Styles, innerW int) string {
 	prefix := "Ollama Local:  "
 	if innerW < 26 {
@@ -634,6 +648,7 @@ func (m *Module) renderAILine(styles *ui.Styles, innerW int) string {
 	return styles.TextSecondary.Render(prefix) + styles.StateOK.Render(status)
 }
 
+// sanitizeSingleLine remove códigos ANSI, converte quebras/tabs em espaços e aplica sanitizeRNF02 (RNF-02).
 func sanitizeSingleLine(s string) string {
 	if s == "" {
 		return ""
@@ -647,6 +662,7 @@ func sanitizeSingleLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// sanitizeRNF02 restringe a string a ASCII imprimível, '\n', '\t' e blocos Box-Drawing/Block Elements (RNF-02).
 func sanitizeRNF02(s string) string {
 	if s == "" {
 		return ""
@@ -676,6 +692,7 @@ func sanitizeRNF02(s string) string {
 	return b.String()
 }
 
+// asciiTranslit translitera acentos portugueses e símbolos tipográficos para ASCII compatível com TTY (RNF-02).
 var asciiTranslit = map[rune]string{
 	'á': "a", 'à': "a", 'â': "a", 'ã': "a", 'ä': "a",
 	'Á': "A", 'À': "A", 'Â': "A", 'Ã': "A", 'Ä': "A",
@@ -693,6 +710,7 @@ var asciiTranslit = map[rune]string{
 	'•': "*", '…': "...", '▸': ">", '▶': ">", '✓': "x", '●': "*", '○': "o",
 }
 
+// maxInt retorna o maior valor entre a e b.
 func maxInt(a, b int) int {
 	if a > b {
 		return a

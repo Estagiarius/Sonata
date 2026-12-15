@@ -15,18 +15,25 @@ import (
 	"tui-workspace/internal/ui/components"
 )
 
+// Identificadores canônicos das quatro colunas do quadro Kanban (RF-DEV-01).
 const (
+	// colBacklog armazena tarefas técnicas aguardando priorização.
 	colBacklog = "BACKLOG"
-	colFocus   = "FOCUS"
-	colReview  = "REVIEW"
-	colDone    = "DONE"
+	// colFocus destaca as tarefas técnicas em execução ativa.
+	colFocus = "FOCUS"
+	// colReview agrupa tarefas em revisão de código ou execução de testes.
+	colReview = "REVIEW"
+	// colDone registra tarefas técnicas concluídas.
+	colDone = "DONE"
 )
 
+// kanbanColumnDef associa a chave persistida no banco ao rótulo ASCII exibido na coluna.
 type kanbanColumnDef struct {
 	Key   string
 	Label string
 }
 
+// kanbanColumns define a ordem fixa da esquerda para a direita das 4 colunas do Kanban (RF-DEV-01).
 var kanbanColumns = []kanbanColumnDef{
 	{Key: colBacklog, Label: "BACKLOG"},
 	{Key: colFocus, Label: "EM FOCO"},
@@ -34,6 +41,7 @@ var kanbanColumns = []kanbanColumnDef{
 	{Key: colDone, Label: "CONCLUIDO"},
 }
 
+// normalizeColumn mapeia apelidos variados de status para uma das 4 chaves canônicas do Kanban.
 func normalizeColumn(col string) string {
 	switch strings.ToUpper(strings.TrimSpace(col)) {
 	case "BACKLOG", "TODO":
@@ -49,6 +57,7 @@ func normalizeColumn(col string) string {
 	}
 }
 
+// columnIndexByKey retorna o índice (0..3) correspondente à chave normalizada da coluna.
 func columnIndexByKey(key string) int {
 	norm := normalizeColumn(key)
 	for i, c := range kanbanColumns {
@@ -59,6 +68,7 @@ func columnIndexByKey(key string) int {
 	return 0
 }
 
+// parseSnapshot desserializa o JSON ContextSnapshotJSON salvo no card para retomada rápida (RF-DEV-02).
 func parseSnapshot(raw string) (contracts.ContextSnapshot, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -71,6 +81,7 @@ func parseSnapshot(raw string) (contracts.ContextSnapshot, bool) {
 	return snap, true
 }
 
+// cardsInColumn filtra os cards pertencentes ao índice de coluna colIdx.
 func (m *Module) cardsInColumn(colIdx int) []contracts.DevCard {
 	if colIdx < 0 || colIdx >= len(kanbanColumns) {
 		return nil
@@ -85,6 +96,8 @@ func (m *Module) cardsInColumn(colIdx int) []contracts.DevCard {
 	return out
 }
 
+// clampBoardSelection mantém coluna e linha dentro dos limites e preserva o foco
+// em m.selectedCardID quando o cartão continua na coluna após recarregamentos (RF-DEV-01).
 func (m *Module) clampBoardSelection() {
 	if m.activeCol < 0 {
 		m.activeCol = 0
@@ -99,7 +112,7 @@ func (m *Module) clampBoardSelection() {
 		return
 	}
 
-	// Keep selection on m.selectedCardID if still present in this column.
+	// Mantém a seleção em m.selectedCardID caso o card ainda exista nesta coluna.
 	if m.selectedCardID != 0 {
 		for idx, c := range colCards {
 			if c.ID == m.selectedCardID {
@@ -120,6 +133,7 @@ func (m *Module) clampBoardSelection() {
 	m.selectedCardID = colCards[row].ID
 }
 
+// selectedCard devolve o DevCard atualmente selecionado na coluna ativa.
 func (m *Module) selectedCard() (contracts.DevCard, bool) {
 	colCards := m.cardsInColumn(m.activeCol)
 	if len(colCards) == 0 {
@@ -135,6 +149,9 @@ func (m *Module) selectedCard() (contracts.DevCard, bool) {
 	return colCards[row], true
 }
 
+// updateBoardKey processa atalhos da sub-aba Board: navegação h/j/k/l, mover card
+// entre colunas (H/L ou Shift+Setas), criar (n), remover (D), snapshot (s),
+// abrir no $EDITOR (o), busca rápida inline (/) e salto para Manuais (Ctrl+O) (RF-DEV-01 a RF-DEV-03, RNF-03).
 func (m *Module) updateBoardKey(msg tea.KeyMsg) tea.Cmd {
 	if m.quickSearchActive {
 		return m.updateQuickSearchKey(msg)
@@ -252,6 +269,8 @@ func (m *Module) updateBoardKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// moveSelectedCard desloca o cartão selecionado delta colunas (-1/+1) e persiste
+// a nova coluna via saveCardCmd de forma assíncrona (RF-DEV-01, RNF-05).
 func (m *Module) moveSelectedCard(delta int) tea.Cmd {
 	card, ok := m.selectedCard()
 	if !ok {
@@ -265,7 +284,7 @@ func (m *Module) moveSelectedCard(delta int) tea.Cmd {
 	newColKey := kanbanColumns[targetCol].Key
 	card.Column = newColKey
 
-	// Update card in slice deterministically.
+	// Atualiza o card no slice em memória de modo determinístico.
 	for i := range m.cards {
 		if m.cards[i].ID == card.ID && card.ID != 0 {
 			m.cards[i].Column = newColKey
@@ -284,6 +303,8 @@ func (m *Module) moveSelectedCard(delta int) tea.Cmd {
 	return saveCardCmd(m.coding, m.search, card, 0)
 }
 
+// refreshSelectedCardLinksCmd dispara a consulta assíncrona de vínculos cruzados
+// do card selecionado no LinkGraph (RF-CORE-03, RNF-05).
 func (m *Module) refreshSelectedCardLinksCmd() tea.Cmd {
 	if m.links == nil {
 		return nil
@@ -295,6 +316,8 @@ func (m *Module) refreshSelectedCardLinksCmd() tea.Cmd {
 	return loadLinksCmd(m.links, card.ID)
 }
 
+// updateQuickSearchKey trata a entrada do campo de busca rápida no Board,
+// disparando consulta a man/tldr com Enter ou retornando ao Kanban com Esc (RF-DEV-03).
 func (m *Module) updateQuickSearchKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -323,6 +346,8 @@ func (m *Module) updateQuickSearchKey(msg tea.KeyMsg) tea.Cmd {
 	}
 }
 
+// openNewCardModal abre o modal de criação de card na coluna ativa com repositório
+// e branch sugeridos (RF-DEV-01).
 func (m *Module) openNewCardModal(repoPath, branch string) {
 	m.modal = modalNewCard
 	m.newCardField = 0
@@ -334,6 +359,7 @@ func (m *Module) openNewCardModal(repoPath, branch string) {
 	m.focusNewCardField(0)
 }
 
+// focusNewCardField move o foco entre os 4 campos do modal de novo card Kanban.
 func (m *Module) focusNewCardField(idx int) {
 	fields := []*textInput{&m.newCardTitle, &m.newCardRepo, &m.newCardBranch, &m.newCardPriority}
 	for i, f := range fields {
@@ -346,6 +372,8 @@ func (m *Module) focusNewCardField(idx int) {
 	m.newCardField = idx
 }
 
+// updateNewCardModalKey processa navegação por Tab/Setas e submissão (Enter/Ctrl+S)
+// do modal de criação de cartão Kanban (RF-DEV-01, RNF-03).
 func (m *Module) updateNewCardModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -373,6 +401,8 @@ func (m *Module) updateNewCardModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// submitNewCardModal valida o novo card, atribui ID temporário negativo de forma
+// otimista e agenda persistência assíncrona via saveCardCmd (RF-DEV-01, RNF-05).
 func (m *Module) submitNewCardModal() tea.Cmd {
 	title := strings.TrimSpace(sanitizeRNF02(m.newCardTitle.Value()))
 	if title == "" {
@@ -400,7 +430,7 @@ func (m *Module) submitNewCardModal() tea.Cmd {
 		CreatedAt: time.Now(),
 	}
 
-	// Optimistic local ID assignment when store is async; reconciled on cardSavedMsg.
+	// Atribuição otimista de ID local até reconciliação em cardSavedMsg.
 	m.tempSeq--
 	tempID := m.tempSeq
 	card.ID = tempID
@@ -415,6 +445,8 @@ func (m *Module) submitNewCardModal() tea.Cmd {
 	return saveCardCmd(m.coding, m.search, card, tempID)
 }
 
+// openSnapshotModal preenche o modal de Context Snapshot com os dados existentes
+// do card e dispara detecção assíncrona do branch Git quando disponível (RF-DEV-02, RNF-05).
 func (m *Module) openSnapshotModal(card contracts.DevCard) tea.Cmd {
 	m.modal = modalSnapshot
 	m.snapCardID = card.ID
@@ -453,6 +485,7 @@ func (m *Module) openSnapshotModal(card contracts.DevCard) tea.Cmd {
 	return nil
 }
 
+// focusSnapshotField alterna o foco textual entre os 5 campos do Context Snapshot.
 func (m *Module) focusSnapshotField(idx int) {
 	fields := []*textInput{&m.snapDir, &m.snapBranch, &m.snapFile, &m.snapLine, &m.snapNextStep}
 	for i, f := range fields {
@@ -465,6 +498,8 @@ func (m *Module) focusSnapshotField(idx int) {
 	m.snapField = idx
 }
 
+// updateSnapshotModalKey trata edição, navegação entre campos e sinaliza edição
+// manual do branch para não sobrescrevê-lo após detectBranchCmd (RF-DEV-02, RNF-03).
 func (m *Module) updateSnapshotModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -496,6 +531,8 @@ func (m *Module) updateSnapshotModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// submitSnapshotModal serializa o ContextSnapshot em JSON, atualiza o cartão
+// selecionado e persiste via saveCardCmd (RF-DEV-02, RNF-05).
 func (m *Module) submitSnapshotModal() tea.Cmd {
 	lineNum, err := strconv.Atoi(strings.TrimSpace(m.snapLine.Value()))
 	if err != nil || lineNum < 0 {
@@ -549,6 +586,8 @@ func (m *Module) submitSnapshotModal() tea.Cmd {
 	return saveCardCmd(m.coding, m.search, target, tempID)
 }
 
+// updateConfirmDeleteModalKey confirma (y/Enter) ou cancela (n/Esc) a remoção do
+// card Kanban selecionado, disparando deleteCardCmd quando persistido (RF-DEV-01).
 func (m *Module) updateConfirmDeleteModalKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.String() {
 	case "y", "Y", "enter":
@@ -577,6 +616,8 @@ func (m *Module) updateConfirmDeleteModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// viewBoard renderiza a sub-aba principal combinando o quadro Kanban no topo
+// e os painéis inferiores de Context Snapshot e Consulta Rápida TLDR/MAN (RF-DEV-01 a RF-DEV-03, RNF-04).
 func (m *Module) viewBoard(width, height int) string {
 	bodyH := height
 	statusLine := ""
@@ -637,6 +678,8 @@ func (m *Module) viewBoard(width, height int) string {
 	return combined
 }
 
+// visibleKanbanStart calcula a coluna inicial da janela deslizante para manter
+// m.activeCol sempre visível quando o terminal exibe menos de 4 colunas (RNF-04).
 func (m *Module) visibleKanbanStart(visibleCount int) int {
 	if visibleCount >= len(kanbanColumns) {
 		return 0
@@ -654,13 +697,15 @@ func (m *Module) visibleKanbanStart(visibleCount int) int {
 	return start
 }
 
+// renderKanbanGrid distribui as colunas visíveis do Kanban lado a lado dentro
+// de innerW x innerH separadas por divisor vertical Box-Drawing (RF-DEV-01, RNF-02, RNF-04).
 func (m *Module) renderKanbanGrid(innerW, innerH int) string {
 	if innerW < 10 || innerH < 2 {
 		return ""
 	}
 
 	visibleCount := 4
-	if innerW < 92 { // total width < 96..100 -> 3 columns (Wireframe 5 on 80x24)
+	if innerW < 92 { // Largura total < 96..100 -> exibe 3 colunas conforme Wireframe 5 em 80x24.
 		visibleCount = 3
 	}
 	if innerW < 45 {
@@ -711,6 +756,8 @@ func (m *Module) renderKanbanGrid(innerW, innerH int) string {
 	return strings.Join(rows, "\n")
 }
 
+// renderKanbanColumnLines gera exatamente height linhas formatadas para uma coluna
+// do Kanban, com cabeçalho, divisor tracejado, cards e sublinha de branch/repositório (RF-DEV-01).
 func (m *Module) renderKanbanColumnLines(colIdx, colW, height int) []string {
 	lines := make([]string, height)
 	if colW <= 0 || height <= 0 {
@@ -756,7 +803,7 @@ func (m *Module) renderKanbanColumnLines(colIdx, colW, height int) []string {
 		selRow = len(cards) - 1
 	}
 
-	// Build rendered entries (1 or 2 lines per card), ensuring selected card stays visible.
+	// Constrói blocos de 1 ou 2 linhas por card garantindo que o item selecionado permaneça visível.
 	type cardBlock struct {
 		idx   int
 		lines []string
@@ -785,7 +832,7 @@ func (m *Module) renderKanbanColumnLines(colIdx, colW, height int) []string {
 		}
 
 		blk := []string{styledTitle}
-		// Add compact metadata subline when space permits.
+		// Inclui linha compacta de metadados (branch ou repositório) quando há espaço vertical.
 		if cardAreaH >= 4 && (selected || len(cards) <= 2) {
 			meta := ""
 			if c.Branch != "" {
@@ -803,7 +850,7 @@ func (m *Module) renderKanbanColumnLines(colIdx, colW, height int) []string {
 
 	startBlock := 0
 	if isFocusedCol {
-		// Ensure selected block fits within cardAreaH from startBlock.
+		// Ajusta o deslocamento inicial para que o card selecionado caiba em cardAreaH.
 		for startBlock < selRow {
 			used := 0
 			for i := startBlock; i <= selRow; i++ {
@@ -833,6 +880,7 @@ func (m *Module) renderKanbanColumnLines(colIdx, colW, height int) []string {
 	return lines
 }
 
+// columnCardBadge devolve o marcador ASCII de status do cartão conforme RNF-02.
 func columnCardBadge(colKey string) string {
 	switch colKey {
 	case colFocus:
@@ -846,6 +894,8 @@ func columnCardBadge(colKey string) string {
 	}
 }
 
+// renderSnapshotCardBody exibe projeto, branch, arquivo:linha, próximo passo lógico
+// e vínculos cruzados do Context Snapshot do card selecionado (RF-DEV-02, RF-CORE-03).
 func (m *Module) renderSnapshotCardBody(innerW, innerH int) string {
 	if innerW < 6 || innerH < 1 {
 		return ""
@@ -924,6 +974,8 @@ func (m *Module) renderSnapshotCardBody(innerW, innerH int) string {
 	return strings.Join(lines, "\n")
 }
 
+// compactProjectPath abrevia caminhos longos de diretório para `.../<base>` quando
+// necessário para caber em maxLen sem truncar o nome do projeto.
 func compactProjectPath(p string, maxLen int) string {
 	if maxLen <= 0 || len(p) <= maxLen {
 		return p
@@ -938,6 +990,8 @@ func compactProjectPath(p string, maxLen int) string {
 	return components.Truncate(p, maxLen)
 }
 
+// renderQuickLookupBody renderiza o painel de consulta rápida no Board exibindo
+// filtro instantâneo sobre cheat sheets locais ou saída assíncrona de tldr/man (RF-DEV-03, RNF-06).
 func (m *Module) renderQuickLookupBody(innerW, innerH int) string {
 	if innerW < 6 || innerH < 1 {
 		return ""
@@ -988,7 +1042,7 @@ func (m *Module) renderQuickLookupBody(innerW, innerH int) string {
 			}
 		}
 	} else {
-		// Instant offline filter over embedded cheat sheets & snippets.
+		// Filtro instantâneo offline sobre cheat sheets embutidos.
 		matches := m.filterCheatSheets(q)
 		if len(matches) > 0 {
 			cs := matches[0]
@@ -1017,6 +1071,7 @@ func (m *Module) renderQuickLookupBody(innerW, innerH int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderModalOverlay sobrepõe o modal ativo centralizado sobre base com borda dupla (Seção 4.3).
 func (m *Module) renderModalOverlay(base string, width, height int) string {
 	switch m.modal {
 	case modalNewCard:
@@ -1059,6 +1114,7 @@ func (m *Module) renderModalOverlay(base string, width, height int) string {
 	return base
 }
 
+// renderFormLine formata uma linha de formulário modal com rótulo, destaque de foco e valor/placeholder.
 func (m *Module) renderFormLine(label string, active bool, ti *textInput, placeholder string, maxW int) string {
 	prefix := "  "
 	lblStyle := m.styles.TextSecondary
@@ -1085,6 +1141,7 @@ func (m *Module) renderFormLine(label string, active bool, ti *textInput, placeh
 	return lbl + val
 }
 
+// renderNewCardModalBody monta os campos do modal de criação de cartão Kanban (RF-DEV-01).
 func (m *Module) renderNewCardModalBody(contentW int) string {
 	if contentW < 12 {
 		contentW = 12
@@ -1100,6 +1157,7 @@ func (m *Module) renderNewCardModalBody(contentW int) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderSnapshotModalBody monta os campos do modal de captura do Context Snapshot (RF-DEV-02).
 func (m *Module) renderSnapshotModalBody(contentW int) string {
 	if contentW < 12 {
 		contentW = 12

@@ -12,26 +12,34 @@ import (
 	"time"
 )
 
+// Valores padrão usados quando a configuração não é informada.
 const (
-	DefaultMountPoint       = "/mnt/cofre_clinico"
+	// DefaultMountPoint é o ponto de montagem obrigatório do volume do cofre clínico (RF-PSI-01).
+	DefaultMountPoint = "/mnt/cofre_clinico"
+	// DefaultAutoLockDuration é o tempo de inatividade padrão antes do auto-lock (RF-PSI-03).
 	DefaultAutoLockDuration = 5 * time.Minute
-	DefaultMountsFile       = "/proc/mounts"
+	// DefaultMountsFile é a fonte da tabela de montagens do kernel consultada pela guarda.
+	DefaultMountsFile = "/proc/mounts"
 )
 
-// MountGuard verifies physical isolation of the clinical vault mountpoint and
-// tracks the inactivity auto-lock timer.
+// MountGuard verifica o isolamento físico do ponto de montagem do cofre clínico
+// (RF-PSI-01) e controla o temporizador de auto-lock por inatividade
+// (RF-PSI-03). É seguro para uso concorrente: mu protege todo o estado mutável
+// (unlocked e lastActivity). Não executa criptografia; apenas atua como barreira.
 type MountGuard struct {
-	mu               sync.Mutex
+	mu               sync.Mutex // protege unlocked e lastActivity contra corridas de dados
 	mountPoint       string
 	mountsFile       string
 	autoLockDuration time.Duration
-	nowFn            func() time.Time
+	nowFn            func() time.Time // relógio injetável para testes determinísticos
 
-	unlocked     bool
-	lastActivity time.Time
+	unlocked     bool      // sessão clínica destrancada?
+	lastActivity time.Time // instante da última atividade; zero quando trancado
 }
 
-// NewMountGuard constructs a MountGuard with defaults for empty/non-positive inputs.
+// NewMountGuard constrói um MountGuard aplicando os valores padrão para entradas
+// vazias ou não positivas. O ponto de montagem é normalizado com filepath.Clean.
+// A guarda inicia trancada.
 func NewMountGuard(mountPoint string, autoLockDuration time.Duration, mountsFile string) *MountGuard {
 	mp := strings.TrimSpace(mountPoint)
 	if mp == "" {
@@ -57,13 +65,19 @@ func NewMountGuard(mountPoint string, autoLockDuration time.Duration, mountsFile
 	}
 }
 
-// MountPoint returns the configured clinical vault mountpoint path.
+// MountPoint devolve o caminho (normalizado) do ponto de montagem do cofre clínico.
 func (g *MountGuard) MountPoint() string {
 	return g.mountPoint
 }
 
-// IsMountedOnSeparateDevice parses mountsFile (e.g. /proc/mounts) and checks
-// whether MountPoint is mounted on a block/virtual device distinct from "/".
+// IsMountedOnSeparateDevice lê mountsFile (ex.: /proc/mounts) e verifica se
+// MountPoint está montado em um dispositivo de bloco/virtual distinto de "/"
+// (RF-PSI-01). Devolve o dispositivo encontrado. Retorna mounted=false sem erro
+// quando o ponto não está montado ou divide o dispositivo da raiz; retorna erro
+// se o arquivo não puder ser lido ou se "/" estiver ausente (o chamador deve
+// tratar erro como cofre bloqueado, fail-closed). Campos com escapes octais
+// (ex.: \040 para espaço) são decodificados. Em caso de linhas duplicadas, a
+// última entrada vence, como na semântica de montagens sobrepostas.
 func (g *MountGuard) IsMountedOnSeparateDevice() (mounted bool, device string, err error) {
 	f, err := os.Open(g.mountsFile)
 	if err != nil {
@@ -112,8 +126,9 @@ func (g *MountGuard) IsMountedOnSeparateDevice() (mounted bool, device string, e
 	return true, vaultDev, nil
 }
 
-// TouchActivity resets the inactivity auto-lock timer when currently unlocked
-// and not yet expired.
+// TouchActivity reinicia o temporizador de auto-lock quando a sessão está
+// destrancada e ainda não expirou. É no-op se trancada ou expirada, de modo que
+// uma sessão expirada jamais é revivida por atividade tardia (RF-PSI-03).
 func (g *MountGuard) TouchActivity() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -123,7 +138,9 @@ func (g *MountGuard) TouchActivity() {
 	g.lastActivity = g.nowLocked()
 }
 
-// MarkUnlocked marks the vault session as unlocked and starts the inactivity timer.
+// MarkUnlocked marca a sessão do cofre como destrancada e inicia o temporizador
+// de inatividade. Deve ser chamado apenas após a barreira de montagem e a
+// autenticação serem satisfeitas.
 func (g *MountGuard) MarkUnlocked() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -131,7 +148,8 @@ func (g *MountGuard) MarkUnlocked() {
 	g.lastActivity = g.nowLocked()
 }
 
-// MarkLocked clears unlocked state and resets the inactivity timer.
+// MarkLocked limpa o estado destrancado e zera o temporizador de inatividade
+// (RF-PSI-03). A limpeza de dados sensíveis em RAM é responsabilidade do chamador.
 func (g *MountGuard) MarkLocked() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -139,14 +157,17 @@ func (g *MountGuard) MarkLocked() {
 	g.lastActivity = time.Time{}
 }
 
-// IsAutoLockExpired reports whether an unlocked session has exceeded autoLockDuration.
+// IsAutoLockExpired informa se uma sessão destrancada excedeu autoLockDuration
+// sem atividade (RF-PSI-03). Sessão trancada nunca é considerada expirada.
 func (g *MountGuard) IsAutoLockExpired() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.isAutoLockExpiredLocked()
 }
 
-// RemainingLockSeconds returns the remaining seconds before auto-lock, or 0 when locked/expired.
+// RemainingLockSeconds devolve os segundos restantes (arredondados para cima)
+// antes do auto-lock, ou 0 quando trancada/expirada. Útil para exibir a
+// contagem regressiva na interface.
 func (g *MountGuard) RemainingLockSeconds() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -168,6 +189,8 @@ func (g *MountGuard) RemainingLockSeconds() int {
 	return secs
 }
 
+// isAutoLockExpiredLocked avalia a expiração; o chamador DEVE manter g.mu.
+// Destrancada sem lastActivity é tratada como expirada (fail-closed).
 func (g *MountGuard) isAutoLockExpiredLocked() bool {
 	if !g.unlocked {
 		return false
@@ -178,6 +201,8 @@ func (g *MountGuard) isAutoLockExpiredLocked() bool {
 	return g.nowLocked().Sub(g.lastActivity) >= g.autoLockDuration
 }
 
+// nowLocked devolve o instante atual via relógio injetável (ou time.Now);
+// chamado com g.mu mantido.
 func (g *MountGuard) nowLocked() time.Time {
 	if g.nowFn != nil {
 		return g.nowFn()
@@ -185,6 +210,8 @@ func (g *MountGuard) nowLocked() time.Time {
 	return time.Now()
 }
 
+// unescapeMountField decodifica sequências octais \\NNN (ex.: \\040 = espaço)
+// usadas pelo kernel em /proc/mounts para caracteres especiais.
 func unescapeMountField(s string) string {
 	if !strings.ContainsRune(s, '\\') {
 		return s
@@ -208,6 +235,7 @@ func unescapeMountField(s string) string {
 	return b.String()
 }
 
+// isOctal3 informa se s tem exatamente três dígitos octais.
 func isOctal3(s string) bool {
 	if len(s) != 3 {
 		return false

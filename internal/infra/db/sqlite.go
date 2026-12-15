@@ -15,11 +15,15 @@ import (
 	"tui-workspace/internal/contracts"
 )
 
+// Constantes internas de configuração e formato temporal do core.db.
 const (
+	// defaultVaultMountPoint é o ponto de montagem padrão do cofre clínico usado na barreira de busca (RF-PSI-06).
 	defaultVaultMountPoint = "/mnt/cofre_clinico"
-	timeStorageLayout      = "2006-01-02T15:04:05.000000000Z"
+	// timeStorageLayout define o formato ISO-8601 UTC com nanossegundos para ordenação lexicográfica consistente no SQLite.
+	timeStorageLayout = "2006-01-02T15:04:05.000000000Z"
 )
 
+// Garantias em tempo de compilação de que SQLiteStore implementa todos os contratos não clínicos.
 var (
 	_ contracts.TaskStore           = (*SQLiteStore)(nil)
 	_ contracts.CalendarStore       = (*SQLiteStore)(nil)
@@ -31,14 +35,20 @@ var (
 	_ contracts.LinkGraph           = (*SQLiteStore)(nil)
 )
 
-// SQLiteStore wraps core.db using pure-Go modernc.org/sqlite.
+// SQLiteStore encapsula o banco operacional core.db utilizando o driver Pure-Go
+// modernc.org/sqlite em modo WAL e implementa os repositórios não clínicos,
+// o SearchRegistry (RF-CORE-02) e o LinkGraph (RF-CORE-03), preservando a
+// barreira de privacidade clínica configurada por vaultMountPoint (RF-PSI-06).
 type SQLiteStore struct {
 	db              *sql.DB
 	vaultMountPoint string
 }
 
-// OpenSQLiteStore opens (creating parent directories if needed) core.db,
-// configures SQLite PRAGMAs, and executes idempotent schema migrations.
+// OpenSQLiteStore resolve o caminho do banco core.db (via caminho explícito,
+// $XDG_DATA_HOME/tui-workspace/core.db ou ~/.local/share/tui-workspace/core.db,
+// conforme RNF-08), cria diretórios pai quando necessário, abre a conexão com
+// SetMaxOpenConns(1), configura os PRAGMAs WAL/busy_timeout/foreign_keys e
+// executa as migrações idempotentes do esquema.
 func OpenSQLiteStore(dbPath string, vaultMountPoint string) (*SQLiteStore, error) {
 	resolvedPath, err := resolveCoreDBPath(dbPath)
 	if err != nil {
@@ -82,7 +92,7 @@ func OpenSQLiteStore(dbPath string, vaultMountPoint string) (*SQLiteStore, error
 	return store, nil
 }
 
-// Close closes the underlying SQLite database handle.
+// Close fecha o handle subjacente do banco SQLite core.db.
 func (s *SQLiteStore) Close() error {
 	if s == nil || s.db == nil {
 		return nil
@@ -90,6 +100,8 @@ func (s *SQLiteStore) Close() error {
 	return s.db.Close()
 }
 
+// resolveCoreDBPath determina o caminho do core.db respeitando dbPath explícito,
+// $XDG_DATA_HOME ou ~/.local/share/tui-workspace/core.db (RNF-08).
 func resolveCoreDBPath(dbPath string) (string, error) {
 	p := strings.TrimSpace(dbPath)
 	if p != "" {
@@ -105,6 +117,8 @@ func resolveCoreDBPath(dbPath string) (string, error) {
 	return filepath.Join(home, ".local", "share", "tui-workspace", "core.db"), nil
 }
 
+// ensureParentDir cria os diretórios pai do arquivo SQLite com permissão 0755,
+// ignorando bancos em memória (:memory: ou mode=memory).
 func ensureParentDir(dbPath string) error {
 	if dbPath == ":memory:" || strings.HasPrefix(dbPath, "file::memory:") || strings.Contains(dbPath, "mode=memory") {
 		return nil
@@ -126,6 +140,8 @@ func ensureParentDir(dbPath string) error {
 	return nil
 }
 
+// configureSQLitePragmas ativa o modo WAL (journal_mode=WAL), timeout de
+// contenção de 5000 ms (busy_timeout=5000) e integridade referencial (foreign_keys=ON).
 func configureSQLitePragmas(db *sql.DB) error {
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL;",
@@ -140,8 +156,10 @@ func configureSQLitePragmas(db *sql.DB) error {
 	return nil
 }
 
+// migrate executa de maneira idempotente a criação das 13 tabelas e índices do core.db.
 func (s *SQLiteStore) migrate() error {
 	stmts := []string{
+		// 1. tasks: tarefas, subtarefas (parent_task_id em cascata) e contador de adiamentos TDAH (RF-TDAH-01 a RF-TDAH-07).
 		`CREATE TABLE IF NOT EXISTS tasks (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			title TEXT NOT NULL,
@@ -157,6 +175,7 @@ func (s *SQLiteStore) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_tasks_status_context ON tasks(status, context);`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id);`,
 
+		// 2. routine_items: checklists diários recorrentes com reset por data (RF-TDAH-06).
 		`CREATE TABLE IF NOT EXISTS routine_items (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			title TEXT NOT NULL,
@@ -165,6 +184,7 @@ func (s *SQLiteStore) migrate() error {
 			sort_order INTEGER NOT NULL DEFAULT 0
 		);`,
 
+		// 3. calendar_events: compromissos, buffers de transição e UIDs iCalendar .ics (RF-CAL-01 a RF-CAL-05).
 		`CREATE TABLE IF NOT EXISTS calendar_events (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			title TEXT NOT NULL,
@@ -178,6 +198,7 @@ func (s *SQLiteStore) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_calendar_events_range ON calendar_events(start_time, end_time);`,
 		`CREATE INDEX IF NOT EXISTS idx_calendar_events_ics_uid ON calendar_events(ics_uid);`,
 
+		// 4. academic_hierarchy: árvore Instituição -> Curso -> Disciplina -> Turma/Semestre (RF-DOC-01).
 		`CREATE TABLE IF NOT EXISTS academic_hierarchy (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			parent_id INTEGER REFERENCES academic_hierarchy(id) ON DELETE CASCADE,
@@ -186,6 +207,7 @@ func (s *SQLiteStore) migrate() error {
 			semester TEXT NOT NULL DEFAULT ''
 		);`,
 
+		// 5. lesson_plans: planejamento de aulas e diário de conteúdos ministrados (RF-DOC-02, RF-DOC-03).
 		`CREATE TABLE IF NOT EXISTS lesson_plans (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			class_id INTEGER NOT NULL REFERENCES academic_hierarchy(id) ON DELETE CASCADE,
@@ -201,6 +223,7 @@ func (s *SQLiteStore) migrate() error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_lesson_plans_class ON lesson_plans(class_id);`,
 
+		// 6. student_grades: planilha de notas, pesos e controle de faltas por turma (RF-DOC-04).
 		`CREATE TABLE IF NOT EXISTS student_grades (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			class_id INTEGER NOT NULL REFERENCES academic_hierarchy(id) ON DELETE CASCADE,
@@ -212,6 +235,7 @@ func (s *SQLiteStore) migrate() error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_student_grades_class ON student_grades(class_id);`,
 
+		// 7. teaching_materials: repositório de slides, listas e provas indexado por tags JSON (RF-DOC-05).
 		`CREATE TABLE IF NOT EXISTS teaching_materials (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			subject_id INTEGER NOT NULL REFERENCES academic_hierarchy(id) ON DELETE CASCADE,
@@ -222,6 +246,7 @@ func (s *SQLiteStore) migrate() error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_teaching_materials_subject ON teaching_materials(subject_id);`,
 
+		// 8. dev_cards: cards do board Kanban e snapshot JSON de retomada de contexto (RF-DEV-01, RF-DEV-02).
 		`CREATE TABLE IF NOT EXISTS dev_cards (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			repo_path TEXT NOT NULL DEFAULT '',
@@ -233,6 +258,7 @@ func (s *SQLiteStore) migrate() error {
 			created_at TEXT NOT NULL
 		);`,
 
+		// 9. code_snippets: cofre pesquisável de trechos de código e conceitos técnicos (RF-DEV-04).
 		`CREATE TABLE IF NOT EXISTS code_snippets (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			title TEXT NOT NULL,
@@ -243,6 +269,7 @@ func (s *SQLiteStore) migrate() error {
 			created_at TEXT NOT NULL
 		);`,
 
+		// 10. health_personal_logs: registro diário de saúde pessoal fora do cofre clínico (RF-PSI-05).
 		`CREATE TABLE IF NOT EXISTS health_personal_logs (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			date TEXT NOT NULL UNIQUE,
@@ -254,6 +281,7 @@ func (s *SQLiteStore) migrate() error {
 			notes TEXT NOT NULL DEFAULT ''
 		);`,
 
+		// 11. entity_links: grafo polimórfico de vínculos cruzados entre módulos (RF-CORE-03).
 		`CREATE TABLE IF NOT EXISTS entity_links (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			source_type TEXT NOT NULL,
@@ -267,6 +295,7 @@ func (s *SQLiteStore) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_entity_links_src ON entity_links(source_type, source_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_entity_links_tgt ON entity_links(target_type, target_id);`,
 
+		// 12. file_bookmarks: tags e atalhos virtuais de diretórios/arquivos (RF-ARQ-04).
 		`CREATE TABLE IF NOT EXISTS file_bookmarks (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			path TEXT NOT NULL,
@@ -275,6 +304,7 @@ func (s *SQLiteStore) migrate() error {
 			created_at TEXT NOT NULL
 		);`,
 
+		// 13. search_index: índice lexical global não clínico para a paleta Ctrl+K (RF-CORE-02, RF-PSI-06).
 		`CREATE TABLE IF NOT EXISTS search_index (
 			id TEXT PRIMARY KEY,
 			module TEXT NOT NULL,
@@ -294,8 +324,9 @@ func (s *SQLiteStore) migrate() error {
 	return nil
 }
 
-// SeedDefaultsIfEmpty inserts minimal ASCII-safe default routines and example
-// academic hierarchy nodes when those tables are empty.
+// SeedDefaultsIfEmpty insere rotinas iniciais padrão e nós de exemplo na
+// hierarquia acadêmica de forma transacional e idempotente quando essas tabelas
+// estão vazias, utilizando exclusivamente texto ASCII seguro (RNF-02, RF-TDAH-06, RF-DOC-01).
 func (s *SQLiteStore) SeedDefaultsIfEmpty(today string) error {
 	dateStr := strings.TrimSpace(today)
 	if dateStr == "" {
@@ -383,8 +414,10 @@ func (s *SQLiteStore) SeedDefaultsIfEmpty(today string) error {
 	return nil
 }
 
-// --- TaskStore implementation ---
+// --- Implementação de TaskStore (RF-TDAH-01 a RF-TDAH-08) ---
 
+// CreateTask insere uma nova tarefa ou subtarefa em tasks (contexto padrão TDAH,
+// status padrão INBOX e CreatedAt normalizado para UTC) (RF-TDAH-01, RF-TDAH-03).
 func (s *SQLiteStore) CreateTask(t contracts.Task) (contracts.Task, error) {
 	if strings.TrimSpace(t.Context) == "" {
 		t.Context = contracts.CtxTDAH
@@ -423,6 +456,8 @@ func (s *SQLiteStore) CreateTask(t contracts.Task) (contracts.Task, error) {
 	return t, nil
 }
 
+// UpdateTask atualiza os campos mutáveis de uma tarefa existente em tasks,
+// retornando sql.ErrNoRows quando o ID não é encontrado.
 func (s *SQLiteStore) UpdateTask(t contracts.Task) error {
 	var dueVal sql.NullString
 	if t.DueDate != nil && !t.DueDate.IsZero() {
@@ -449,6 +484,7 @@ func (s *SQLiteStore) UpdateTask(t contracts.Task) error {
 	return nil
 }
 
+// GetTask recupera uma tarefa pelo ID ou retorna erro envolvendo sql.ErrNoRows.
 func (s *SQLiteStore) GetTask(id int64) (contracts.Task, error) {
 	row := s.db.QueryRow(
 		`SELECT id, title, description, context, status, priority, due_date, postpone_count, parent_task_id, created_at
@@ -465,6 +501,8 @@ func (s *SQLiteStore) GetTask(id int64) (contracts.Task, error) {
 	return t, nil
 }
 
+// ListTasks consulta tarefas aplicando filtros opcionais de status, contexto e
+// tarefa-pai, excluindo DONE e ARCHIVED por padrão quando Status está vazio e IncludeDone é false.
 func (s *SQLiteStore) ListTasks(filter contracts.TaskFilter) ([]contracts.Task, error) {
 	var clauses []string
 	var args []any
@@ -511,6 +549,7 @@ func (s *SQLiteStore) ListTasks(filter contracts.TaskFilter) ([]contracts.Task, 
 	return out, nil
 }
 
+// DeleteTask remove uma tarefa (e em cascata suas subtarefas via foreign_keys=ON) pelo ID.
 func (s *SQLiteStore) DeleteTask(id int64) error {
 	if _, err := s.db.Exec(`DELETE FROM tasks WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("delete task %d: %w", id, err)
@@ -518,6 +557,8 @@ func (s *SQLiteStore) DeleteTask(id int64) error {
 	return nil
 }
 
+// IncrementPostpone incrementa atomicamente o contador postpone_count de uma
+// tarefa para detecção de "Tarefas Zumbis" (RF-TDAH-07) e devolve o estado atualizado.
 func (s *SQLiteStore) IncrementPostpone(id int64) (contracts.Task, error) {
 	res, err := s.db.Exec(`UPDATE tasks SET postpone_count = postpone_count + 1 WHERE id = ?`, id)
 	if err != nil {
@@ -530,6 +571,7 @@ func (s *SQLiteStore) IncrementPostpone(id int64) (contracts.Task, error) {
 	return s.GetTask(id)
 }
 
+// ListSubtasks retorna os micro-passos vinculados a parentID ordenados por prioridade e ID (RF-TDAH-03).
 func (s *SQLiteStore) ListSubtasks(parentID int64) ([]contracts.Task, error) {
 	rows, err := s.db.Query(
 		`SELECT id, title, description, context, status, priority, due_date, postpone_count, parent_task_id, created_at
@@ -555,6 +597,7 @@ func (s *SQLiteStore) ListSubtasks(parentID int64) ([]contracts.Task, error) {
 	return out, nil
 }
 
+// ListRoutines retorna os itens do checklist de rotina recorrente ordenados por sort_order e ID (RF-TDAH-06).
 func (s *SQLiteStore) ListRoutines(today string) ([]contracts.RoutineItem, error) {
 	_ = today
 	rows, err := s.db.Query(
@@ -581,6 +624,7 @@ func (s *SQLiteStore) ListRoutines(today string) ([]contracts.RoutineItem, error
 	return out, nil
 }
 
+// ToggleRoutine alterna o estado de conclusão de um item de rotina e atualiza reset_date quando today é informado (RF-TDAH-06).
 func (s *SQLiteStore) ToggleRoutine(id int64, today string) error {
 	var res sql.Result
 	var err error
@@ -605,6 +649,7 @@ func (s *SQLiteStore) ToggleRoutine(id int64, today string) error {
 	return nil
 }
 
+// ResetRoutinesIfNewDay desmarca todos os itens de rotina cujo reset_date difere de today na virada do dia (RF-TDAH-06).
 func (s *SQLiteStore) ResetRoutinesIfNewDay(today string) error {
 	dateStr := strings.TrimSpace(today)
 	if dateStr == "" {
@@ -619,6 +664,7 @@ func (s *SQLiteStore) ResetRoutinesIfNewDay(today string) error {
 	return nil
 }
 
+// CreateRoutine adiciona um novo item ao final da lista de rotinas recorrentes (RF-TDAH-06).
 func (s *SQLiteStore) CreateRoutine(title string, today string) (contracts.RoutineItem, error) {
 	var nextOrder int
 	if err := s.db.QueryRow(`SELECT COALESCE(MAX(sort_order), 0) + 1 FROM routine_items`).Scan(&nextOrder); err != nil {
@@ -644,8 +690,10 @@ func (s *SQLiteStore) CreateRoutine(title string, today string) (contracts.Routi
 	}, nil
 }
 
-// --- CalendarStore implementation ---
+// --- Implementação de CalendarStore (RF-CAL-01 a RF-CAL-05) ---
 
+// CreateEvent persiste um evento de calendário ou buffer de transição em calendar_events
+// (contexto padrão PESSOAL e EndTime ajustado para StartTime se zero) (RF-CAL-02, RF-CAL-03).
 func (s *SQLiteStore) CreateEvent(ev contracts.CalendarEvent) (contracts.CalendarEvent, error) {
 	if strings.TrimSpace(ev.Context) == "" {
 		ev.Context = contracts.CtxPESSOAL
@@ -675,6 +723,8 @@ func (s *SQLiteStore) CreateEvent(ev contracts.CalendarEvent) (contracts.Calenda
 	return ev, nil
 }
 
+// UpdateEvent atualiza os dados de um evento de calendário existente, retornando
+// sql.ErrNoRows quando o ID não existe.
 func (s *SQLiteStore) UpdateEvent(ev contracts.CalendarEvent) error {
 	var linkedVal sql.NullInt64
 	if ev.LinkedTaskID != nil && *ev.LinkedTaskID > 0 {
@@ -697,6 +747,7 @@ func (s *SQLiteStore) UpdateEvent(ev contracts.CalendarEvent) error {
 	return nil
 }
 
+// DeleteEvent exclui um evento de calendar_events pelo ID.
 func (s *SQLiteStore) DeleteEvent(id int64) error {
 	if _, err := s.db.Exec(`DELETE FROM calendar_events WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("delete calendar event %d: %w", id, err)
@@ -704,6 +755,8 @@ func (s *SQLiteStore) DeleteEvent(id int64) error {
 	return nil
 }
 
+// ListEventsBetween retorna eventos que sobrepõem o intervalo [start, end) (ou
+// contêm o instante quando start == end), ordenados por start_time e ID (RF-CAL-01).
 func (s *SQLiteStore) ListEventsBetween(start, end time.Time) ([]contracts.CalendarEvent, error) {
 	if end.Before(start) {
 		return nil, nil
@@ -747,6 +800,8 @@ func (s *SQLiteStore) ListEventsBetween(start, end time.Time) ([]contracts.Calen
 	return out, nil
 }
 
+// FindByICSUID localiza um evento pelo UID iCalendar para deduplicação na
+// importação de arquivos .ics (RF-CAL-05), retornando nil sem erro se ausente.
 func (s *SQLiteStore) FindByICSUID(uid string) (*contracts.CalendarEvent, error) {
 	if strings.TrimSpace(uid) == "" {
 		return nil, nil
@@ -766,8 +821,9 @@ func (s *SQLiteStore) FindByICSUID(uid string) (*contracts.CalendarEvent, error)
 	return &ev, nil
 }
 
-// --- BookmarkStore implementation ---
+// --- Implementação de BookmarkStore (RF-ARQ-04) ---
 
+// AddBookmark persiste um marcador virtual de arquivo ou diretório com tags JSON em file_bookmarks (RF-ARQ-04).
 func (s *SQLiteStore) AddBookmark(b contracts.FileBookmark) (contracts.FileBookmark, error) {
 	if b.CreatedAt.IsZero() {
 		b.CreatedAt = time.Now().UTC()
@@ -791,6 +847,7 @@ func (s *SQLiteStore) AddBookmark(b contracts.FileBookmark) (contracts.FileBookm
 	return b, nil
 }
 
+// RemoveBookmark exclui um marcador virtual de file_bookmarks pelo ID (RF-ARQ-04).
 func (s *SQLiteStore) RemoveBookmark(id int64) error {
 	if _, err := s.db.Exec(`DELETE FROM file_bookmarks WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("remove bookmark %d: %w", id, err)
@@ -798,6 +855,7 @@ func (s *SQLiteStore) RemoveBookmark(id int64) error {
 	return nil
 }
 
+// ListBookmarks retorna todos os marcadores virtuais ordenados por ID crescente (RF-ARQ-04).
 func (s *SQLiteStore) ListBookmarks() ([]contracts.FileBookmark, error) {
 	rows, err := s.db.Query(`SELECT id, path, alias, tags, created_at FROM file_bookmarks ORDER BY id ASC`)
 	if err != nil {
@@ -824,8 +882,10 @@ func (s *SQLiteStore) ListBookmarks() ([]contracts.FileBookmark, error) {
 	return out, nil
 }
 
-// --- PersonalHealthStore implementation ---
+// --- Implementação de PersonalHealthStore (RF-PSI-05, isolado dos prontuários clínicos) ---
 
+// UpsertHealthLog insere ou atualiza o registro diário de saúde pessoal do usuário
+// em health_personal_logs (sono, energia, humor e medicação), usando a data YYYY-MM-DD como chave única (RF-PSI-05).
 func (s *SQLiteStore) UpsertHealthLog(log contracts.HealthPersonalLog) (contracts.HealthPersonalLog, error) {
 	if strings.TrimSpace(log.Date) == "" {
 		log.Date = time.Now().Format("2006-01-02")
@@ -851,6 +911,8 @@ func (s *SQLiteStore) UpsertHealthLog(log contracts.HealthPersonalLog) (contract
 	return log, nil
 }
 
+// ListRecentHealthLogs retorna os registros recentes de saúde pessoal em ordem
+// decrescente de data, limitados por limit quando positivo (RF-PSI-05).
 func (s *SQLiteStore) ListRecentHealthLogs(limit int) ([]contracts.HealthPersonalLog, error) {
 	query := `SELECT id, date, sleep_hours, sleep_quality, energy_level, mood_score, medication_taken, notes
 		FROM health_personal_logs ORDER BY date DESC, id DESC`
@@ -879,6 +941,8 @@ func (s *SQLiteStore) ListRecentHealthLogs(limit int) ([]contracts.HealthPersona
 	return out, nil
 }
 
+// GetHealthLogByDate busca o registro de saúde pessoal de uma data específica
+// (YYYY-MM-DD), retornando nil sem erro quando inexistente (RF-PSI-05).
 func (s *SQLiteStore) GetHealthLogByDate(date string) (*contracts.HealthPersonalLog, error) {
 	row := s.db.QueryRow(
 		`SELECT id, date, sleep_hours, sleep_quality, energy_level, mood_score, medication_taken, notes
@@ -895,8 +959,10 @@ func (s *SQLiteStore) GetHealthLogByDate(date string) (*contracts.HealthPersonal
 	return &item, nil
 }
 
-// --- TeachingStore implementation ---
+// --- Implementação de TeachingStore (RF-DOC-01 a RF-DOC-05) ---
 
+// ListAcademicNodes retorna todos os nós da árvore acadêmica (INST -> COURSE -> SUBJECT -> CLASS)
+// ordenados por ID (RF-DOC-01).
 func (s *SQLiteStore) ListAcademicNodes() ([]contracts.AcademicNode, error) {
 	rows, err := s.db.Query(`SELECT id, parent_id, level, name, semester FROM academic_hierarchy ORDER BY id ASC`)
 	if err != nil {
@@ -923,6 +989,7 @@ func (s *SQLiteStore) ListAcademicNodes() ([]contracts.AcademicNode, error) {
 	return out, nil
 }
 
+// CreateAcademicNode insere um novo nó na hierarquia acadêmica com ParentID opcional (RF-DOC-01).
 func (s *SQLiteStore) CreateAcademicNode(node contracts.AcademicNode) (contracts.AcademicNode, error) {
 	var parent sql.NullInt64
 	if node.ParentID != nil && *node.ParentID > 0 {
@@ -943,6 +1010,8 @@ func (s *SQLiteStore) CreateAcademicNode(node contracts.AcademicNode) (contracts
 	return node, nil
 }
 
+// ListLessonPlans lista os planos de aula e registros de diário de classe (filtrando por
+// classID quando positivo), ordenados por data e ID (RF-DOC-02, RF-DOC-03).
 func (s *SQLiteStore) ListLessonPlans(classID int64) ([]contracts.LessonPlan, error) {
 	query := `SELECT id, class_id, date, topic, objectives, methodology, resources, delivered_notes, stop_point, next_pending, status FROM lesson_plans`
 	var args []any
@@ -975,6 +1044,8 @@ func (s *SQLiteStore) ListLessonPlans(classID int64) ([]contracts.LessonPlan, er
 	return out, nil
 }
 
+// SaveLessonPlan insere ou atualiza um plano de aula e suas anotações pós-aula
+// (status padrão "Planejada"), retornando sql.ErrNoRows se ID > 0 não existir (RF-DOC-02, RF-DOC-03).
 func (s *SQLiteStore) SaveLessonPlan(plan contracts.LessonPlan) (contracts.LessonPlan, error) {
 	if strings.TrimSpace(plan.Status) == "" {
 		plan.Status = "Planejada"
@@ -1014,6 +1085,8 @@ func (s *SQLiteStore) SaveLessonPlan(plan contracts.LessonPlan) (contracts.Lesso
 	return plan, nil
 }
 
+// ListStudentGrades retorna notas, pesos e faltas de alunos (filtrando por classID
+// quando positivo), ordenados por identificador de aluno e avaliação (RF-DOC-04).
 func (s *SQLiteStore) ListStudentGrades(classID int64) ([]contracts.StudentGrade, error) {
 	query := `SELECT id, class_id, student_identifier, evaluation_name, score, weight, absences FROM student_grades`
 	var args []any
@@ -1043,6 +1116,8 @@ func (s *SQLiteStore) ListStudentGrades(classID int64) ([]contracts.StudentGrade
 	return out, nil
 }
 
+// SaveStudentGrade insere ou atualiza um lançamento de nota/frequência na planilha
+// docente, retornando sql.ErrNoRows se ID > 0 não existir (RF-DOC-04).
 func (s *SQLiteStore) SaveStudentGrade(grade contracts.StudentGrade) (contracts.StudentGrade, error) {
 	if grade.ID > 0 {
 		res, err := s.db.Exec(
@@ -1077,6 +1152,8 @@ func (s *SQLiteStore) SaveStudentGrade(grade contracts.StudentGrade) (contracts.
 	return grade, nil
 }
 
+// ListMaterials retorna os materiais didáticos indexados em teaching_materials,
+// filtrando por subjectID quando positivo (RF-DOC-05).
 func (s *SQLiteStore) ListMaterials(subjectID int64) ([]contracts.TeachingMaterial, error) {
 	query := `SELECT id, subject_id, title, file_path, tags, created_at FROM teaching_materials`
 	var args []any
@@ -1111,6 +1188,7 @@ func (s *SQLiteStore) ListMaterials(subjectID int64) ([]contracts.TeachingMateri
 	return out, nil
 }
 
+// SaveMaterial insere ou atualiza um material didático com tags em JSON em teaching_materials (RF-DOC-05).
 func (s *SQLiteStore) SaveMaterial(mat contracts.TeachingMaterial) (contracts.TeachingMaterial, error) {
 	if mat.CreatedAt.IsZero() {
 		mat.CreatedAt = time.Now().UTC()
@@ -1149,8 +1227,10 @@ func (s *SQLiteStore) SaveMaterial(mat contracts.TeachingMaterial) (contracts.Te
 	return mat, nil
 }
 
-// --- CodingStore implementation ---
+// --- Implementação de CodingStore (RF-DEV-01, RF-DEV-02, RF-DEV-04) ---
 
+// ListDevCards retorna todos os cards do board Kanban ordenados por prioridade
+// decrescente e ID crescente (RF-DEV-01).
 func (s *SQLiteStore) ListDevCards() ([]contracts.DevCard, error) {
 	rows, err := s.db.Query(
 		`SELECT id, repo_path, title, "column", priority, branch, context_snapshot_json, created_at
@@ -1179,6 +1259,8 @@ func (s *SQLiteStore) ListDevCards() ([]contracts.DevCard, error) {
 	return out, nil
 }
 
+// SaveDevCard insere ou atualiza um card Kanban (coluna padrão "BACKLOG") e seu
+// snapshot de contexto em JSON (RF-DEV-01, RF-DEV-02).
 func (s *SQLiteStore) SaveDevCard(card contracts.DevCard) (contracts.DevCard, error) {
 	if strings.TrimSpace(card.Column) == "" {
 		card.Column = "BACKLOG"
@@ -1219,6 +1301,7 @@ func (s *SQLiteStore) SaveDevCard(card contracts.DevCard) (contracts.DevCard, er
 	return card, nil
 }
 
+// DeleteDevCard exclui um card Kanban de dev_cards pelo ID (RF-DEV-01).
 func (s *SQLiteStore) DeleteDevCard(id int64) error {
 	if _, err := s.db.Exec(`DELETE FROM dev_cards WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("delete dev card %d: %w", id, err)
@@ -1226,6 +1309,8 @@ func (s *SQLiteStore) DeleteDevCard(id int64) error {
 	return nil
 }
 
+// ListSnippets lista os snippets técnicos filtrando por query (case-insensitive)
+// em título, linguagem, tags, resumo e código (RF-DEV-04).
 func (s *SQLiteStore) ListSnippets(query string) ([]contracts.CodeSnippet, error) {
 	rows, err := s.db.Query(
 		`SELECT id, title, language, tags, code, summary, created_at FROM code_snippets ORDER BY id ASC`,
@@ -1261,6 +1346,7 @@ func (s *SQLiteStore) ListSnippets(query string) ([]contracts.CodeSnippet, error
 	return out, nil
 }
 
+// SaveSnippet insere ou atualiza um snippet técnico e suas tags JSON em code_snippets (RF-DEV-04).
 func (s *SQLiteStore) SaveSnippet(sn contracts.CodeSnippet) (contracts.CodeSnippet, error) {
 	if sn.CreatedAt.IsZero() {
 		sn.CreatedAt = time.Now().UTC()
@@ -1299,6 +1385,7 @@ func (s *SQLiteStore) SaveSnippet(sn contracts.CodeSnippet) (contracts.CodeSnipp
 	return sn, nil
 }
 
+// DeleteSnippet remove um snippet técnico de code_snippets pelo ID (RF-DEV-04).
 func (s *SQLiteStore) DeleteSnippet(id int64) error {
 	if _, err := s.db.Exec(`DELETE FROM code_snippets WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("delete snippet %d: %w", id, err)
@@ -1306,8 +1393,11 @@ func (s *SQLiteStore) DeleteSnippet(id int64) error {
 	return nil
 }
 
-// --- SearchRegistry implementation with strict Clinical Privacy Barrier ---
+// --- Implementação de SearchRegistry com barreira estrita de privacidade clínica (RF-CORE-02, RF-PSI-06) ---
 
+// isClinicalSearchItem verifica se o item pertence ao módulo clínico (ModHealthPsi),
+// usa prefixo "psi:", referencia tipos de prontuário ("patient", "clinical_session")
+// ou menciona o ponto de montagem do cofre clínico (RF-PSI-06).
 func (s *SQLiteStore) isClinicalSearchItem(item contracts.SearchItem) bool {
 	if item.Module == contracts.ModHealthPsi ||
 		strings.EqualFold(strings.TrimSpace(string(item.Module)), string(contracts.ModHealthPsi)) {
@@ -1332,8 +1422,10 @@ func (s *SQLiteStore) isClinicalSearchItem(item contracts.SearchItem) bool {
 	return false
 }
 
-// Upsert indexes or updates an item globally. Clinical items (ModHealthPsi,
-// psi: IDs, or references to vaultMountPoint) are silently ignored and never stored.
+// Upsert indexa ou atualiza um item na busca global (search_index) (RF-CORE-02).
+// Barreira clínica (RF-PSI-06): itens do módulo ModHealthPsi, IDs com prefixo
+// "psi:", tipos clínicos ou citações a vaultMountPoint são silenciosamente
+// ignorados (e removidos se já existirem), sem nunca serem persistidos.
 func (s *SQLiteStore) Upsert(item contracts.SearchItem) error {
 	if s.isClinicalSearchItem(item) {
 		if strings.TrimSpace(item.ID) != "" {
@@ -1364,6 +1456,7 @@ func (s *SQLiteStore) Upsert(item contracts.SearchItem) error {
 	return nil
 }
 
+// Delete remove um item do índice de busca global pelo identificador.
 func (s *SQLiteStore) Delete(id string) error {
 	if _, err := s.db.Exec(`DELETE FROM search_index WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("delete search item %s: %w", id, err)
@@ -1371,6 +1464,10 @@ func (s *SQLiteStore) Delete(id string) error {
 	return nil
 }
 
+// Query executa busca lexical por múltiplos tokens (conjunção AND, sem diferenciar
+// maiúsculas/minúsculas) sobre título, trecho, tipo, módulo e tags de search_index
+// (RF-CORE-02). Aplica dupla filtragem (em SQL e via isClinicalSearchItem em memória)
+// para garantir a barreira clínica mesmo diante de registros inseridos fora da API (RF-PSI-06).
 func (s *SQLiteStore) Query(text string, limit int) ([]contracts.SearchItem, error) {
 	rows, err := s.db.Query(
 		`SELECT id, module, entity_type, title, snippet, tags
@@ -1428,12 +1525,16 @@ func (s *SQLiteStore) Query(text string, limit int) ([]contracts.SearchItem, err
 	return out, nil
 }
 
-// --- LinkGraph implementation ---
+// --- Implementação de LinkGraph (RF-CORE-03) ---
 
+// Link cria um vínculo polimórfico sem rótulo de relação entre duas entidades em entity_links (RF-CORE-03).
 func (s *SQLiteStore) Link(sourceType, sourceID, targetType, targetID string) error {
 	return s.LinkWithRelation(sourceType, sourceID, targetType, targetID, "")
 }
 
+// LinkWithRelation cria de forma idempotente um vínculo polimórfico rotulado por
+// relation em entity_links (RF-CORE-03). Rejeita referências clínicas com
+// contracts.ErrClinicalPrivacyViolation para preservar o isolamento do cofre (RF-PSI-06).
 func (s *SQLiteStore) LinkWithRelation(sourceType, sourceID, targetType, targetID, relation string) error {
 	st := strings.TrimSpace(sourceType)
 	sid := strings.TrimSpace(sourceID)
@@ -1459,6 +1560,9 @@ func (s *SQLiteStore) LinkWithRelation(sourceType, sourceID, targetType, targetI
 	return nil
 }
 
+// GetLinks consulta bidirecionalmente entity_links para entityType/entityID,
+// deduplica os pares conectados, resolve seus metadados e filtra qualquer
+// referência clínica (RF-CORE-03, RF-PSI-06).
 func (s *SQLiteStore) GetLinks(entityType, entityID string) ([]contracts.SearchItem, error) {
 	et := strings.TrimSpace(entityType)
 	eid := strings.TrimSpace(entityID)
@@ -1526,6 +1630,8 @@ func (s *SQLiteStore) GetLinks(entityType, entityID string) ([]contracts.SearchI
 	return out, nil
 }
 
+// resolveLinkedItem tenta obter título, módulo e snippet da entidade vinculada
+// primeiro em search_index e, se ausente, nas tabelas de domínio do core.db.
 func (s *SQLiteStore) resolveLinkedItem(entityType, entityID, relation string) contracts.SearchItem {
 	candidates := []string{entityType + ":" + entityID, entityID}
 	for _, cand := range candidates {
@@ -1545,7 +1651,7 @@ func (s *SQLiteStore) resolveLinkedItem(entityType, entityID, relation string) c
 		}
 	}
 
-	// Best-effort lookup in domain tables if not indexed in search_index yet.
+	// Consulta de fallback nas tabelas de domínio quando o item ainda não foi indexado em search_index.
 	switch strings.ToLower(entityType) {
 	case "task":
 		var title, ctx string
@@ -1627,6 +1733,8 @@ func (s *SQLiteStore) resolveLinkedItem(entityType, entityID, relation string) c
 	}
 }
 
+// isClinicalLinkRef identifica referências a entidades ou identificadores clínicos
+// que não podem participar do grafo de vínculos em core.db (RF-PSI-06).
 func isClinicalLinkRef(entityType, entityID string) bool {
 	et := strings.ToLower(strings.TrimSpace(entityType))
 	eid := strings.ToLower(strings.TrimSpace(entityID))
@@ -1636,6 +1744,8 @@ func isClinicalLinkRef(entityType, entityID string) bool {
 	return strings.HasPrefix(eid, "psi:")
 }
 
+// moduleFromContext mapeia um código de contexto (DOC, DEV, TDAH) para o ModuleID
+// correspondente, usando fallback quando não há correspondência direta.
 func moduleFromContext(ctx string, fallback contracts.ModuleID) contracts.ModuleID {
 	switch strings.ToUpper(strings.TrimSpace(ctx)) {
 	case contracts.CtxDOC:
@@ -1649,12 +1759,14 @@ func moduleFromContext(ctx string, fallback contracts.ModuleID) contracts.Module
 	}
 }
 
-// --- Scanning & encoding helpers ---
+// --- Auxiliares de leitura (scan) e codificação ---
 
+// rowScanner abstrai *sql.Row e *sql.Rows para reutilizar funções de leitura.
 type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+// scanTask lê uma linha da tabela tasks convertendo datas opcionais e ParentTaskID nulo.
 func scanTask(sc rowScanner) (contracts.Task, error) {
 	var t contracts.Task
 	var dueNull sql.NullString
@@ -1682,6 +1794,8 @@ func scanTask(sc rowScanner) (contracts.Task, error) {
 	return t, nil
 }
 
+// scanCalendarEvent lê uma linha de calendar_events convertendo horários UTC,
+// flag de buffer de transição e LinkedTaskID opcional.
 func scanCalendarEvent(sc rowScanner) (contracts.CalendarEvent, error) {
 	var ev contracts.CalendarEvent
 	var startRaw, endRaw string
@@ -1707,6 +1821,7 @@ func scanCalendarEvent(sc rowScanner) (contracts.CalendarEvent, error) {
 	return ev, nil
 }
 
+// scanHealthLog lê uma linha de health_personal_logs convertendo medication_taken para bool.
 func scanHealthLog(sc rowScanner) (contracts.HealthPersonalLog, error) {
 	var h contracts.HealthPersonalLog
 	var medInt int
@@ -1719,10 +1834,12 @@ func scanHealthLog(sc rowScanner) (contracts.HealthPersonalLog, error) {
 	return h, nil
 }
 
+// formatTime serializa um time.Time em UTC usando timeStorageLayout (ordenação lexicográfica preservada).
 func formatTime(t time.Time) string {
 	return t.UTC().Format(timeStorageLayout)
 }
 
+// parseTime interpreta instantes persistidos em timeStorageLayout, RFC3339Nano ou RFC3339.
 func parseTime(s string) (time.Time, error) {
 	if t, err := time.Parse(timeStorageLayout, s); err == nil {
 		return t, nil
@@ -1733,6 +1850,7 @@ func parseTime(s string) (time.Time, error) {
 	return time.Parse(time.RFC3339, s)
 }
 
+// boolToInt converte booleano Go para inteiro SQLite (1 ou 0).
 func boolToInt(b bool) int {
 	if b {
 		return 1
@@ -1740,6 +1858,7 @@ func boolToInt(b bool) int {
 	return 0
 }
 
+// encodeStringSlice serializa uma lista de tags em array JSON ("[]" quando vazia).
 func encodeStringSlice(items []string) string {
 	if len(items) == 0 {
 		return "[]"
@@ -1751,6 +1870,7 @@ func encodeStringSlice(items []string) string {
 	return string(raw)
 }
 
+// decodeStringSlice desserializa um array JSON de tags, retornando nil se vazio ou inválido.
 func decodeStringSlice(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return nil

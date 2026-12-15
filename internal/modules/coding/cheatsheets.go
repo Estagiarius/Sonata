@@ -7,6 +7,8 @@ import (
 	"tui-workspace/internal/ui"
 )
 
+// cheatSheet representa um guia técnico embutido para consulta offline
+// instantânea na aba de Manuais e na busca rápida do Board (RF-DEV-03).
 type cheatSheet struct {
 	ID       string
 	Category string
@@ -17,6 +19,8 @@ type cheatSheet struct {
 	Body     string
 }
 
+// embeddedCheatSheets contém os cinco guias técnicos offline (Git, Linux/Bash,
+// SQL/SQLite, Go e Python) disponíveis mesmo sem man/tldr instalados (RF-DEV-03, RNF-06).
 var embeddedCheatSheets = []cheatSheet{
 	{
 		ID:       "cs:git-workflow",
@@ -161,7 +165,9 @@ with sqlite3.connect("core.db") as conn:
 	},
 }
 
-// highlightCode applies RNF-02-safe, theme-token-based syntax highlighting using Lipgloss.
+// highlightCode aplica realce de sintaxe léxico próprio (alternativa leve
+// equivalente ao Chroma, sem dependências externas) usando exclusivamente tokens
+// de tema Lipgloss para compatibilidade TrueColor/ANSI 16 e RNF-02 (RF-DEV-03, RF-DEV-04, RNF-01).
 func highlightCode(styles *ui.Styles, lang string, code string) string {
 	if styles == nil {
 		styles = ui.NewStyles(nil)
@@ -180,6 +186,8 @@ func highlightCode(styles *ui.Styles, lang string, code string) string {
 	return strings.Join(out, "\n")
 }
 
+// normalizeLang padroniza apelidos de linguagem ("golang", "sh", "sqlite3", "py")
+// para os analisadores suportados por highlightLine (RF-DEV-04).
 func normalizeLang(lang string) string {
 	l := strings.ToLower(strings.TrimSpace(lang))
 	switch l {
@@ -196,18 +204,20 @@ func normalizeLang(lang string) string {
 	}
 }
 
+// highlightLine tokeniza uma linha de código ou cheat sheet destacando títulos
+// Markdown, comentários, strings literais, palavras-chave, números e flags CLI (RF-DEV-04).
 func highlightLine(styles *ui.Styles, lang string, line string) string {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
 		return line
 	}
 
-	// Markdown/section headings inside cheat sheets.
+	// Cabeçalhos Markdown / seções internas dos cheat sheets.
 	if strings.HasPrefix(trimmed, "# ") || strings.HasPrefix(trimmed, "## ") || strings.HasPrefix(trimmed, "### ") {
 		return styles.CtxDev.Bold(true).Render(line)
 	}
 
-	// Full-line comments.
+	// Comentários de linha inteira conforme a linguagem.
 	if (lang == "go" && strings.HasPrefix(trimmed, "//")) ||
 		(lang == "sql" && strings.HasPrefix(trimmed, "--")) ||
 		((lang == "bash" || lang == "python" || lang == "") && strings.HasPrefix(trimmed, "#")) {
@@ -218,7 +228,7 @@ func highlightLine(styles *ui.Styles, lang string, line string) string {
 	i := 0
 	n := len(line)
 	for i < n {
-		// Inline comments.
+		// Comentários inline até o fim da linha.
 		if lang == "go" && i+1 < n && line[i] == '/' && line[i+1] == '/' {
 			b.WriteString(styles.TextMuted.Render(line[i:]))
 			break
@@ -232,7 +242,7 @@ func highlightLine(styles *ui.Styles, lang string, line string) string {
 			break
 		}
 
-		// String literals ("...", '...', `...`).
+		// Literais de string ("...", '...', `...`).
 		if line[i] == '"' || line[i] == '\'' || line[i] == '`' {
 			quote := line[i]
 			j := i + 1
@@ -252,7 +262,7 @@ func highlightLine(styles *ui.Styles, lang string, line string) string {
 			continue
 		}
 
-		// Identifiers / keywords.
+		// Identificadores, palavras-chave e comandos CLI iniciais.
 		if isIdentStart(line[i]) {
 			j := i + 1
 			for j < n && isIdentPart(line[j]) {
@@ -270,7 +280,7 @@ func highlightLine(styles *ui.Styles, lang string, line string) string {
 			continue
 		}
 
-		// Numbers.
+		// Literais numéricos.
 		if unicode.IsDigit(rune(line[i])) {
 			j := i + 1
 			for j < n && (unicode.IsDigit(rune(line[j])) || line[j] == '.' || line[j] == '_') {
@@ -281,7 +291,7 @@ func highlightLine(styles *ui.Styles, lang string, line string) string {
 			continue
 		}
 
-		// Flags like --porcelain or -C in bash.
+		// Flags de linha de comando como --porcelain ou -C em bash.
 		if lang == "bash" && line[i] == '-' && (i == 0 || line[i-1] == ' ') && i+1 < n && isIdentPart(line[i+1]) {
 			j := i + 1
 			for j < n && (isIdentPart(line[j]) || line[j] == '-' || line[j] == '=') {
@@ -292,7 +302,7 @@ func highlightLine(styles *ui.Styles, lang string, line string) string {
 			continue
 		}
 
-		// Other punctuation / whitespace.
+		// Demais pontuações e espaços em branco.
 		j := i + 1
 		for j < n && !isTokenBoundary(line[j]) {
 			j++
@@ -303,6 +313,7 @@ func highlightLine(styles *ui.Styles, lang string, line string) string {
 	return b.String()
 }
 
+// firstNonSpaceIdx retorna o índice do primeiro caractere não branco em s.
 func firstNonSpaceIdx(s string) int {
 	for i := 0; i < len(s); i++ {
 		if s[i] != ' ' && s[i] != '\t' {
@@ -312,18 +323,22 @@ func firstNonSpaceIdx(s string) int {
 	return len(s)
 }
 
+// isTokenBoundary indica se o byte b inicia um novo token léxico no realce.
 func isTokenBoundary(b byte) bool {
 	return b == '"' || b == '\'' || b == '`' || b == '#' || b == '/' || b == '-' || isIdentStart(b) || (b >= '0' && b <= '9')
 }
 
+// isIdentStart verifica se b pode iniciar um identificador ASCII.
 func isIdentStart(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
 }
 
+// isIdentPart verifica se b pode compor o corpo de um identificador ASCII.
 func isIdentPart(b byte) bool {
 	return isIdentStart(b) || (b >= '0' && b <= '9')
 }
 
+// isCommandOrBuiltin identifica utilitários comuns de terminal em linhas bash para destaque.
 func isCommandOrBuiltin(lang, tok string) bool {
 	if lang != "bash" {
 		return false
@@ -335,6 +350,7 @@ func isCommandOrBuiltin(lang, tok string) bool {
 	return false
 }
 
+// isLangKeyword verifica se tok é palavra reservada em Go, SQL, Python ou Bash.
 func isLangKeyword(lang, tok string) bool {
 	switch lang {
 	case "go":
@@ -361,7 +377,8 @@ func isLangKeyword(lang, tok string) bool {
 	return false
 }
 
-// stripOverstrikes cleans groff/nroff backspace formatting (e.g., "N\bNA\bAM\bME\bE" or "_\bx").
+// stripOverstrikes remove formatação de backspace do groff/nroff (ex.: "N\bNA\bAM\bME\bE"
+// ou "_\bx") em páginas `man` para leitura limpa no terminal (RF-DEV-03, RNF-02).
 func stripOverstrikes(s string) string {
 	if !strings.ContainsRune(s, '\b') {
 		return s
