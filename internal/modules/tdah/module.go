@@ -807,12 +807,20 @@ func (m *Module) handleFocusPickerKey(msg tea.KeyMsg) tea.Cmd {
 			if m.pickerCursor < len(cands)-1 {
 				m.pickerCursor++
 			}
+		case "q":
+			m.mode = modeNormal
+			return nil
 		case "n":
 			m.mode = modeNewTask
 			m.textInput.Reset()
 			m.textInput.Focus()
 		case "enter", " ", "space":
-			if len(cands) == 0 || m.pickerCursor < 0 || m.pickerCursor >= len(cands) {
+			if len(cands) == 0 {
+				m.mode = modeNormal
+				m.setStatus("Nenhuma tarefa em TODO/INBOX para promover.", false)
+				return nil
+			}
+			if m.pickerCursor < 0 || m.pickerCursor >= len(cands) {
 				return nil
 			}
 			cand := cands[m.pickerCursor]

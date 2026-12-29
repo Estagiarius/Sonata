@@ -252,6 +252,10 @@ func (m *Module) handlePlansKey(msg tea.KeyMsg) tea.Cmd {
 
 // openLessonFormModal abre o modal de criação ou edição de plano de aula (RF-DOC-02).
 func (m *Module) openLessonFormModal(existing *contracts.LessonPlan) {
+	if existing == nil && m.activeClassID <= 0 {
+		m.statusMsg = "[!] Selecione uma Turma"
+		return
+	}
 	m.modal = modalLessonForm
 	m.modalField = 0
 	m.lessonStatusIdx = 0

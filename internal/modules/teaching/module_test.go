@@ -482,7 +482,15 @@ func seedDefaultAcademicStore() *mockTeachingStore {
 // [1..4], conformidade RNF-02 de cabeçalhos/dicas e proteção de dígitos em IsCapturingText.
 func TestModuleContractsAndSubTabs(t *testing.T) {
 	styles := newTestStyles(t, false)
-	mod := teaching.New(teaching.Config{Styles: styles})
+	store := newMockTeachingStore()
+	if _, err := store.CreateAcademicNode(contracts.AcademicNode{
+		Level: "CLASS",
+		Name:  "Turma Teste",
+	}); err != nil {
+		t.Fatalf("CreateAcademicNode failed: %v", err)
+	}
+	mod := teaching.New(teaching.Config{Styles: styles, Teaching: store})
+	execCmds(t, mod, mod.Init())
 
 	if mod.ID() != contracts.ModTeaching {
 		t.Fatalf("ID() = %q, want %q", mod.ID(), contracts.ModTeaching)
@@ -1530,5 +1538,64 @@ func TestTeachingRAGSortingModelsBusyAndUTF8Wrap(t *testing.T) {
 	}
 	if !strings.Contains(ui.StripANSI(vResult), "acaoacao") {
 		t.Fatalf("expected wrapped transliterated text in AI result modal:\n%s", ui.StripANSI(vResult))
+	}
+}
+
+// TestModalsBlockedWithoutActiveClassOrSubject verifica que, com apenas um nó
+// INST selecionado (sem SUBJECT/CLASS), o rótulo exibe "Sem turma selecionada" e
+// os modais de novo plano ([1]Planos), lançamento de nota ([3]Notas) e material
+// ([4]Materiais) são bloqueados com aviso "[!] " em vez de abrirem sobre nó
+// inválido (RF-DOC-01, RF-DOC-02, RF-DOC-04, RF-DOC-05, RNF-02).
+func TestModalsBlockedWithoutActiveClassOrSubject(t *testing.T) {
+	store := newMockTeachingStore()
+	if _, err := store.CreateAcademicNode(contracts.AcademicNode{
+		Level: "INST",
+		Name:  "Instituto Sem Turmas",
+	}); err != nil {
+		t.Fatalf("CreateAcademicNode failed: %v", err)
+	}
+
+	mod := teaching.New(teaching.Config{
+		Styles:   newTestStyles(t, false),
+		Teaching: store,
+	})
+	execCmds(t, mod, mod.Init())
+
+	// Verifica rótulo no painel principal sem turma ativa.
+	viewInit := ui.StripANSI(mod.View(100, 30))
+	if strings.Contains(viewInit, "Turma: Instituto Sem Turmas") {
+		t.Fatalf("expected INST node not to be rendered as Turma label:\n%s", viewInit)
+	}
+	if !strings.Contains(viewInit, "Sem turma selecionada") {
+		t.Fatalf("expected 'Sem turma selecionada' label without active CLASS:\n%s", viewInit)
+	}
+	if err := ui.ValidateRNF02(mod.View(100, 30)); err != nil {
+		t.Fatalf("RNF-02 violation on initial view: %v", err)
+	}
+
+	// Move foco para o painel principal e tenta abrir modais nas abas 1, 3 e 4.
+	sendKey(t, mod, tea.KeyMsg{Type: tea.KeyTab})
+	cases := []struct {
+		tabKey    string
+		modalText string
+		wantMsg   string
+	}{
+		{tabKey: "1", modalText: "NOVO PLANO", wantMsg: "Selecione uma Turma"},
+		{tabKey: "3", modalText: "LANCAR NOTA", wantMsg: "Selecione uma Turma"},
+		{tabKey: "4", modalText: "NOVO MATERIAL", wantMsg: "Selecione Disciplina"},
+	}
+	for _, tc := range cases {
+		sendRune(t, mod, tc.tabKey)
+		sendRune(t, mod, "n")
+		plain := ui.StripANSI(mod.View(100, 30))
+		if strings.Contains(plain, tc.modalText) {
+			t.Fatalf("tab %s: modal %q must stay closed without required active node:\n%s", tc.tabKey, tc.modalText, plain)
+		}
+		if !strings.Contains(plain, "[!] ") || !strings.Contains(plain, tc.wantMsg) {
+			t.Fatalf("tab %s: expected warning mentioning %q in view:\n%s", tc.tabKey, tc.wantMsg, plain)
+		}
+		if err := ui.ValidateRNF02(mod.View(100, 30)); err != nil {
+			t.Fatalf("tab %s: RNF-02 violation: %v", tc.tabKey, err)
+		}
 	}
 }

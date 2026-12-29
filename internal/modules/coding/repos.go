@@ -49,6 +49,26 @@ type RepoStatus struct {
 	Err string
 }
 
+// findEnclosingGitRepo sobe a árvore de diretórios a partir de dir procurando um
+// repositório Git ancestral (.git) para o caso de o workspace ser aberto em um
+// subdiretório interno (RF-DEV-05).
+func findEnclosingGitRepo(dir string) (string, bool) {
+	cur, err := filepath.Abs(dir)
+	if err != nil {
+		cur = filepath.Clean(dir)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			return cur, true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		cur = parent
+	}
+}
+
 // scanGitRepos percorre roots até maxDepth níveis de profundidade em busca de
 // diretórios contendo .git, seguindo symlinks com guarda contra ciclos e
 // retornando os repositórios inspecionados em ordem determinística (RF-DEV-05, RNF-05).
@@ -121,7 +141,20 @@ func scanGitRepos(roots []string, maxDepth int) ([]RepoStatus, error) {
 		if err != nil || !info.IsDir() {
 			continue
 		}
+		before := len(repoPaths)
 		walkDir(expanded, 0)
+		if len(repoPaths) == before {
+			if enclosing, ok := findEnclosingGitRepo(expanded); ok {
+				canon := enclosing
+				if resolved, err := filepath.EvalSymlinks(enclosing); err == nil {
+					canon = resolved
+				}
+				if !seenRepos[canon] {
+					seenRepos[canon] = true
+					repoPaths = append(repoPaths, enclosing)
+				}
+			}
+		}
 	}
 
 	out := make([]RepoStatus, 0, len(repoPaths))

@@ -1452,3 +1452,44 @@ func TestReloadDataPruningMidnightResetFocusCapsAndRitualErrors(t *testing.T) {
 		t.Fatalf("expected rune-truncated localMicroSteps, got %+v", steps)
 	}
 }
+
+// TestEmptyFocusPickerClosesOnEnterOrQAndShowsHint valida que o Focus Picker
+// vazio exibe a dica "[Enter/Esc] Fechar" em conformidade com RNF-02 e fecha
+// retornando a modeNormal ao pressionar Enter, Space ou 'q' (RF-TDAH-02, RNF-03).
+func TestEmptyFocusPickerClosesOnEnterOrQAndShowsHint(t *testing.T) {
+	store := &mockTaskStore{}
+	m := New(Config{
+		Styles: newTestStyles(t, false),
+		Tasks:  store,
+	})
+	drainCmds(t, m, m.Init())
+
+	// Abre Focus Picker sem tarefas candidatas (TODO/INBOX vazio).
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	if m.mode != modeFocusPicker {
+		t.Fatalf("expected modeFocusPicker after 'v', got %v", m.mode)
+	}
+	view := m.View(100, 30)
+	if err := ui.ValidateRNF02(view); err != nil {
+		t.Fatalf("RNF-02 violation in empty Focus Picker: %v", err)
+	}
+	if !strings.Contains(ui.StripANSI(view), "[Enter/Esc] Fechar") {
+		t.Fatalf("expected '[Enter/Esc] Fechar' hint in empty Focus Picker:\n%s", ui.StripANSI(view))
+	}
+
+	// Enter fecha o picker vazio com mensagem discreta.
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.mode != modeNormal {
+		t.Fatalf("expected modeNormal after Enter on empty Focus Picker, got %v", m.mode)
+	}
+	if !strings.Contains(m.statusMsg, "Nenhuma tarefa em TODO/INBOX") {
+		t.Fatalf("expected informative status message after closing empty picker, got %q", m.statusMsg)
+	}
+
+	// 'q' também fecha o picker vazio.
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	sendKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	if m.mode != modeNormal {
+		t.Fatalf("expected modeNormal after 'q' on empty Focus Picker, got %v", m.mode)
+	}
+}

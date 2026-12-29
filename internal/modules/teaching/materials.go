@@ -69,6 +69,10 @@ func (m *Module) handleMaterialsKey(msg tea.KeyMsg) tea.Cmd {
 
 // openAddMaterialModal prepara e abre o modal de catalogação de novo material didático (RF-DOC-05).
 func (m *Module) openAddMaterialModal() {
+	if m.activeSubjectID <= 0 {
+		m.statusMsg = "[!] Selecione Disciplina"
+		return
+	}
 	m.modal = modalAddMaterial
 	m.modalField = 0
 	m.matTitleInput.Reset()

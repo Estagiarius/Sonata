@@ -321,22 +321,18 @@ func (m *Module) triggerClassDataLoad(force bool) tea.Cmd {
 
 // selectedClassLabel devolve o rótulo amigável e sanitizado (RNF-02) da turma e semestre ativos.
 func (m *Module) selectedClassLabel() string {
-	byID := make(map[int64]contracts.AcademicNode, len(m.academicNodes))
-	for _, n := range m.academicNodes {
-		byID[n.ID] = n
+	if m.activeClassID <= 0 {
+		return "Sem turma selecionada"
 	}
-	if c, ok := byID[m.activeClassID]; ok {
-		name := sanitizeRNF02(c.Name)
-		if strings.TrimSpace(c.Semester) != "" {
-			return fmt.Sprintf("%s (%s)", name, sanitizeRNF02(c.Semester))
+	for _, n := range m.academicNodes {
+		if n.ID != m.activeClassID {
+			continue
+		}
+		name := sanitizeRNF02(n.Name)
+		if strings.TrimSpace(n.Semester) != "" {
+			return fmt.Sprintf("%s (%s)", name, sanitizeRNF02(n.Semester))
 		}
 		return name
-	}
-	if s, ok := byID[m.activeSubjectID]; ok {
-		return sanitizeRNF02(s.Name)
-	}
-	if n, ok := m.selectedTreeNode(); ok {
-		return sanitizeRNF02(n.Name)
 	}
 	return "Sem turma selecionada"
 }

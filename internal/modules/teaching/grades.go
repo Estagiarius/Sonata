@@ -407,6 +407,10 @@ func (m *Module) renderGradeCellModalBody(contentWidth int) string {
 
 // openAddGradeModal prepara o modal de criação de novo lançamento (aluno, avaliação, peso, nota e faltas, RF-DOC-04).
 func (m *Module) openAddGradeModal() {
+	if m.activeClassID <= 0 {
+		m.statusMsg = "[!] Selecione uma Turma"
+		return
+	}
 	m.modal = modalAddGrade
 	m.modalField = 0
 	m.addGradeStudentInput.Reset()

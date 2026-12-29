@@ -774,11 +774,15 @@ func (m *Module) renderFocusPickerBody(innerW, maxBodyH int) string {
 			}
 		}
 	}
-	actionDesc := "[Enter] Promover"
-	if len(m.focusTasks) >= maxDailyFocuses {
-		actionDesc = "[Enter] Substituir foco"
+	hint := "[n] Nova tarefa  [Enter/Esc] Fechar"
+	if len(cands) > 0 {
+		actionDesc := "[Enter] Promover"
+		if len(m.focusTasks) >= maxDailyFocuses {
+			actionDesc = "[Enter] Substituir foco"
+		}
+		hint = actionDesc + "  [n] Nova tarefa  [Esc] Fechar"
 	}
-	lines = append(lines, "", m.styles.TextMuted.Render(components.Truncate(actionDesc+"  [n] Nova tarefa  [Esc] Fechar", innerW)))
+	lines = append(lines, "", m.styles.TextMuted.Render(components.Truncate(hint, innerW)))
 	return strings.Join(lines, "\n")
 }
 

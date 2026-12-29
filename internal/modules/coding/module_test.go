@@ -1161,3 +1161,49 @@ func TestBranchMatchLookupTargetNavigateUTF8PathsReposAndSnippetPaste(t *testing
 		t.Fatalf("expected pasted newline and tab preserved in snippet code, got %+v", snips)
 	}
 }
+
+// TestScanGitReposFindsEnclosingRepoFromSubdir verifica que scanGitRepos
+// descobre o repositório Git ancestral quando a raiz configurada aponta para
+// um subdiretório interno (ex.: pwd dentro de a/b/c) sem perder branch e
+// status dirty (RF-DEV-05).
+func TestScanGitReposFindsEnclosingRepoFromSubdir(t *testing.T) {
+	repoRoot := t.TempDir()
+	nestedDir := filepath.Join(repoRoot, "a", "b", "c")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll nestedDir failed: %v", err)
+	}
+	if out, err := exec.Command("git", "-C", repoRoot, "init", "-b", "feat/enclosing").CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v (%s)", err, string(out))
+	}
+	_ = exec.Command("git", "-C", repoRoot, "config", "user.email", "qa@example.com").Run()
+	_ = exec.Command("git", "-C", repoRoot, "config", "user.name", "QA").Run()
+	if err := os.WriteFile(filepath.Join(repoRoot, "README.md"), []byte("# ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", repoRoot, "add", "README.md").CombinedOutput(); err != nil {
+		t.Fatalf("git add failed: %v (%s)", err, string(out))
+	}
+	if out, err := exec.Command("git", "-C", repoRoot, "commit", "-m", "init").CombinedOutput(); err != nil {
+		t.Fatalf("git commit failed: %v (%s)", err, string(out))
+	}
+	if err := os.WriteFile(filepath.Join(nestedDir, "dirty.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	repos, err := scanGitRepos([]string{nestedDir}, 2)
+	if err != nil {
+		t.Fatalf("scanGitRepos failed: %v", err)
+	}
+	if len(repos) != 1 {
+		t.Fatalf("expected 1 enclosing repo discovered from subdir, got %d: %+v", len(repos), repos)
+	}
+	if !sameDirPath(repos[0].Path, repoRoot) {
+		t.Fatalf("expected repo path %q, got %q", repoRoot, repos[0].Path)
+	}
+	if repos[0].Branch != "feat/enclosing" {
+		t.Fatalf("expected branch feat/enclosing, got %q", repos[0].Branch)
+	}
+	if repos[0].DirtyCount < 1 {
+		t.Fatalf("expected DirtyCount >= 1 for untracked file, got %d", repos[0].DirtyCount)
+	}
+}
