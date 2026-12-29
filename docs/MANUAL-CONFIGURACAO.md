@@ -57,6 +57,32 @@ TERM=linux COLORTERM="" tui-workspace --dry-run-ui
 
 A saída esperada encerra com `TUI-WORKSPACE DRY-RUN OK` e imprime o painel inicial (`100x30`) sem erros.
 
+### 2.4 Navegação entre Telas e Atalhos Essenciais
+
+O rodapé da TUI exibe de forma permanente a dica `Alt+1..7/0 Abas/Voltar` (além dos atalhos locais da tela atual). Para a lista exaustiva de atalhos de cada módulo, consulte também `docs/MODULOS-E-FLUXOS.md`.
+
+**Troca entre os 7 módulos (preservando estado):**
+
+| Atalho | Alternativo (TTY/SSH) | Ação |
+| :--- | :--- | :--- |
+| `Alt+1` .. `Alt+7` | `Esc` seguido de `1`..`7` | Ir diretamente para o módulo desejado (`1` Início, `2` Calendário, `3` Arquivos, `4` Saúde/PSI, `5` Docência, `6` Programação, `7` TDAH) |
+| `F9` / `F10` | — | Aba anterior / Próxima aba (circular) |
+| `Alt+0` / `F12` | `Esc` seguido de `0` | **Voltar para a última aba visitada** (toggle rápido entre duas telas) |
+| `Ctrl+K` | — | Paleta de Comandos e Busca Global (também salta para qualquer módulo) |
+| `Ctrl+Space` | `Ctrl+@` | Captura Rápida TDAH sem sair da tela atual |
+| `F11` / `Ctrl+F` | — | Alternar Modo Túnel (foco único) |
+| `?` | — | Abrir/fechar ajuda global com atalhos do módulo atual |
+| `Ctrl+Q` / `Ctrl+C` | — | Encerrar aplicação trancando o Cofre Clínico |
+
+**Retornar e navegar dentro de uma mesma tela:**
+
+| Tecla | Ação |
+| :--- | :--- |
+| `Esc` | Fecha modais, cancela edição, sai do Modo Túnel e volta de **Saúde Pessoal** ao **Cofre Clínico** (`Alt+4`) |
+| `Backspace` / `h` / `←` | No módulo **Arquivos (`Alt+3`)**, sobe ao diretório pai ou fecha o *Preview* |
+| `Tab` / `Shift+Tab` | Alterna entre painéis, quadrantes ou campos de formulário |
+| `1`..`4` / `1`..`3` / `d`/`w`/`m` | Alterna sub-abas em **Docência (`Alt+5`)**, **Programação (`Alt+6`)** e visões em **Calendário (`Alt+2`)** |
+
 ---
 
 ## 3. Flags de CLI, Diretórios XDG e Variáveis de Ambiente
@@ -207,6 +233,7 @@ set -g set-clipboard on
 Em consoles TTY Linux (`tty1`–`tty7`) onde `Alt+número` ou `Ctrl+Space` possam ser interceptados pelo kernel/keymap:
 
 - **Trocar abas:** use `F9` (anterior) / `F10` (próxima) ou pressione `Esc` seguido rapidamente de `1`..`7`.
+- **Voltar à última aba visitada:** use `Alt+0`, `F12` ou `Esc` seguido rapidamente de `0`.
 - **Captura Rápida TDAH:** `Ctrl+Space` ou `Ctrl+@` (código NUL padrão de TTY).
 
 ---
@@ -413,7 +440,7 @@ cp ~/.config/tui-workspace/theme.toml ~/backups/tui-workspace/theme.toml
 | Header mostra `Cofre: [NO-DISK]` mesmo com `/mnt/cofre_clinico` existente | A pasta `/mnt/cofre_clinico` está no mesmo disco/partição de `/` ou o pendrive LUKS não foi montado. | Monte um dispositivo externo separado em `/mnt/cofre_clinico` (ver Seção 5.2) ou aponte `--vault-path` para o ponto de montagem correto. |
 | Cores chapadas ou diferentes via SSH no emulador moderno | `COLORTERM` não está exportado como `truecolor` ou `TERM` está como `linux`/`dumb`. | Exporte `export COLORTERM=truecolor` e `export TERM=xterm-256color` (ou configure `tmux` conforme Seção 4.3). |
 | Caracteres estranhos no TTY puro | Tema ou ambiente alterado manualmente, ou texto vindo de terminal incompatível. | Verifique se `TERM=linux` e `fallback_16_colors = true` no `theme.toml`; valide executando `TERM=linux COLORTERM="" tui-workspace --dry-run-ui`. |
-| `Alt+1..7` não troca de aba no TTY Linux ou via SSH | Captura de `Alt` pelo desktop/emulador ou `escape-time` alto no `tmux`. | Use **`F9` / `F10`** ou **`Esc` seguido do número `1`..`7`**; no `tmux`, configure `set -sg escape-time 10`. |
+| `Alt+1..7` não troca de aba no TTY Linux ou via SSH | Captura de `Alt` pelo desktop/emulador ou `escape-time` alto no `tmux`. | Use **`F9` / `F10`** (`Alt+0` / **`F12`** para voltar à última aba) ou **`Esc` seguido do número `0`..`7`**; no `tmux`, configure `set -sg escape-time 10`. |
 | `Ctrl+Space` não abre a Captura Rápida TDAH | Atalho interceptado pelo gerenciador de janelas/IME (ex.: IBus/Fcitx). | Use **`Ctrl+@`** (equivalente ASCII NUL) ou libere `Ctrl+Space` nas preferências do IME. |
 | Header mostra `Ollama: off` com Ollama instalado | Serviço `ollama` parado ou escutando em outra porta/endereço. | Rode `systemctl start ollama` (ou `ollama serve`) e teste `curl http://localhost:11434/api/tags`; ajuste `--ollama-url` se necessário. |
 | Tecla `o` em Programação avisa `$EDITOR nao configurado` | Variável `EDITOR` vazia ou binário fora do `PATH`. | Defina `export EDITOR=nvim` (ou `vim`, `nano`, `hx`) no perfil do shell (`~/.bashrc`/`~/.zshrc`). |

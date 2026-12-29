@@ -12,7 +12,8 @@ Aplicação de terminal (*TUI*) *local-first* e 100% orientada a teclado para in
 | [docs/MODULOS-E-FLUXOS.md](docs/MODULOS-E-FLUXOS.md) | Humanos & Agentes de IA | Todas as 7 abas (`Alt+1..Alt+7`), overlays globais, máquinas de estado, atalhos reais e fluxos inter-módulos |
 | [docs/SEGURANCA-E-DADOS.md](docs/SEGURANCA-E-DADOS.md) | Humanos & Agentes de IA | Dicionário de dados (`core.db` e `clinica.db`), criptografia Pure-Go AES-256-GCM + Argon2id, `MountGuard` e barreiras `RF-PSI-06` |
 | [docs/MAPA-DO-CODIGO.md](docs/MAPA-DO-CODIGO.md) | Humanos & Agentes de IA | Inventário completo dos 16 pacotes Go (incluindo `doc.go`) e matriz de rastreabilidade `RF/RNF -> pacote -> símbolo -> teste` |
-| [docs/MANUAL-CONFIGURACAO.md](docs/MANUAL-CONFIGURACAO.md) | Usuários & Operadores | Manual completo de compilação, flags CLI, diretórios XDG, `theme.toml`, TTY/`tmux`, Cofre Clínico LUKS, Ollama, backup e solução de problemas |
+| [docs/MANUAL-CONFIGURACAO.md](docs/MANUAL-CONFIGURACAO.md) | Usuários & Operadores | Manual completo de compilação, flags CLI, diretórios XDG, `theme.toml`, navegação, TTY/`tmux`, Cofre Clínico LUKS, Ollama, backup e solução de problemas |
+| [docs/PROTOCOLO-TESTES-QA.md](docs/PROTOCOLO-TESTES-QA.md) | Testers Humanos & QA | Suite algorítmica `TA-00`–`TA-12`, oráculos verificáveis, rúbricas (`D1`–`D6`), critério Go/No-Go e ficha de registro |
 | [docs/especificacao-requisitos-tui-workspace-v2.md](docs/especificacao-requisitos-tui-workspace-v2.md) | Humanos & Agentes de IA | Especificação original de requisitos funcionais (`RF-*`), não funcionais (`RNF-*`), paleta e contratos |
 | [docs/wireframes-ascii-tui-workspace.md](docs/wireframes-ascii-tui-workspace.md) | Humanos & Agentes de UI | Wireframes ASCII de referência em `100x30` e degradação para `80x24` |
 
@@ -54,6 +55,7 @@ Flags disponíveis:
 | :--- | :--- |
 | `Alt+1` .. `Alt+7` (ou `Esc` seguido de `1`..`7`) | Alternar entre os 7 módulos preservando estado |
 | `F9` / `F10` | Aba anterior / Próxima aba (fallback para TTY Linux) |
+| `Alt+0` / `F12` (`Esc` seguido de `0`) | Voltar à última aba visitada |
 | `Ctrl+Space` (`Ctrl+@`) | Captura Rápida TDAH (`#psi`, `#doc`, `#dev`, `#tdah`, `#arq`, `@hoje`) |
 | `Ctrl+K` | Paleta de Comandos & Busca Global |
 | `F11` / `Ctrl+F` | Alternar Modo Túnel (Foco Único) |

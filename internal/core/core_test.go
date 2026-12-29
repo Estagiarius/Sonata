@@ -1771,3 +1771,101 @@ func TestWaitBusEventCmdStopsOnCloseAndQuitKey(t *testing.T) {
 		t.Fatalf("expected nil cmd on busWakeupMsg after Close")
 	}
 }
+
+// TestLastTabHistoryShortcutAndFooterHint valida o atalho Alt+0 / F12 para
+// retornar à última aba visitada (inclusive após EvtNavigateModule), a dica
+// discreta "Alt+1..7/0" no rodapé, a listagem no modal de ajuda '?' e a
+// conformidade RNF-02 em 80x24 e 100x30 (RF-CORE-01, RNF-01, RNF-02, RNF-03).
+func TestLastTabHistoryShortcutAndFooterHint(t *testing.T) {
+	alt0 := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}, Alt: true}
+	f12 := tea.KeyMsg{Type: tea.KeyF12}
+	if act, idx := ClassifyGlobalKey(alt0); act != ActionLastTab || idx != -1 {
+		t.Fatalf("Alt+0 expected ActionLastTab/-1, got %v/%d", act, idx)
+	}
+	if act, idx := ClassifyGlobalKey(f12); act != ActionLastTab || idx != -1 {
+		t.Fatalf("F12 expected ActionLastTab/-1, got %v/%d", act, idx)
+	}
+
+	bus := NewEventBus()
+	m0 := &mockModule{id: contracts.ModDashboard, title: "INICIO", token: "ctx_doc"}
+	m4 := &mockModule{id: contracts.ModTeaching, title: "DOCENCIA", token: "ctx_doc"}
+	m6 := &mockModule{id: contracts.ModTDAH, title: "TDAH", token: "ctx_tdah"}
+	reg := NewRegistry(
+		m0,
+		&mockModule{id: contracts.ModCalendar, title: "CALENDARIO", token: "ctx_doc"},
+		&mockModule{id: contracts.ModFiles, title: "ARQUIVOS", token: "ctx_files"},
+		&mockModule{id: contracts.ModHealthPsi, title: "SAUDE", token: "ctx_psi"},
+		m4,
+		&mockModule{id: contracts.ModCoding, title: "PROGRAMACAO", token: "ctx_dev"},
+		m6,
+	)
+	app := NewApp(AppConfig{
+		Styles:        newTestStyles(t),
+		Bus:           bus,
+		Registry:      reg,
+		InitialWidth:  100,
+		InitialHeight: 30,
+	})
+	defer app.Close()
+
+	// Antes de qualquer troca, Alt+0 é no-op seguro mantendo aba 0.
+	app.Update(alt0)
+	if reg.ActiveIndex() != 0 {
+		t.Fatalf("expected Alt+0 before any switch to keep index 0, got %d", reg.ActiveIndex())
+	}
+
+	// Alterna 0 -> 4 (Alt+5), depois Alt+0 volta para 0 e F12 retorna para 4.
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}, Alt: true})
+	if reg.ActiveIndex() != 4 {
+		t.Fatalf("expected Alt+5 to switch to index 4, got %d", reg.ActiveIndex())
+	}
+	blurBefore := m4.blurCount
+	focusBefore := m0.focusCount
+	app.Update(alt0)
+	if reg.ActiveIndex() != 0 || m4.blurCount != blurBefore+1 || m0.focusCount != focusBefore+1 {
+		t.Fatalf("expected Alt+0 to return to 0 with OnBlur/OnFocus (idx=%d, blur=%d->%d, focus=%d->%d)",
+			reg.ActiveIndex(), blurBefore, m4.blurCount, focusBefore, m0.focusCount)
+	}
+	app.Update(f12)
+	if reg.ActiveIndex() != 4 {
+		t.Fatalf("expected F12 to toggle back to index 4, got %d", reg.ActiveIndex())
+	}
+
+	// Troca via EvtNavigateModule (4 -> 6) e retorna para 4 com Alt+0.
+	bus.Publish(contracts.DomainEvent{
+		Topic:  contracts.EvtNavigateModule,
+		Source: contracts.ModTeaching,
+		Payload: contracts.NavigateModulePayload{
+			Target: contracts.ModTDAH,
+		},
+	})
+	app.Update(busWakeupMsg{})
+	if reg.ActiveIndex() != 6 {
+		t.Fatalf("expected EvtNavigateModule to switch to index 6, got %d", reg.ActiveIndex())
+	}
+	app.Update(alt0)
+	if reg.ActiveIndex() != 4 {
+		t.Fatalf("expected Alt+0 after EvtNavigateModule to return to index 4, got %d", reg.ActiveIndex())
+	}
+
+	// Verifica dica permanente no rodapé, ajuda global '?' e RNF-02 em 80x24 e 100x30.
+	for _, sz := range [][2]int{{80, 24}, {100, 30}} {
+		app.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		v := app.View()
+		if err := ui.ValidateRNF02(v); err != nil {
+			t.Fatalf("RNF-02 violation at %dx%d: %v", sz[0], sz[1], err)
+		}
+		if sz[0] == 100 && !strings.Contains(ui.StripANSI(v), "Alt+1..7/0") {
+			t.Fatalf("expected persistent footer hint 'Alt+1..7/0' at 100x30:\n%s", ui.StripANSI(v))
+		}
+	}
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	helpView := app.View()
+	if err := ui.ValidateRNF02(helpView); err != nil {
+		t.Fatalf("RNF-02 violation in help modal: %v", err)
+	}
+	if !strings.Contains(ui.StripANSI(helpView), "Alt+0 / F12") {
+		t.Fatalf("expected 'Alt+0 / F12' in help modal:\n%s", ui.StripANSI(helpView))
+	}
+}

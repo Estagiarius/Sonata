@@ -76,6 +76,8 @@ type App struct {
 	height     int
 	modal      modalMode
 	tunnelMode bool
+	// lastTabIdx guarda o índice da última aba visitada para retorno rápido com Alt+0/F12 (RF-CORE-01).
+	lastTabIdx int
 
 	// Estado dos modais de Captura Rápida e Paleta de Comandos.
 	quickInput     lineInput
@@ -198,6 +200,7 @@ func NewApp(cfg AppConfig) *App {
 		eventSignal:  make(chan struct{}, 1),
 		quitCh:       make(chan struct{}),
 		vaultStatus:  contracts.VaultDiskMissing,
+		lastTabIdx:   -1,
 	}
 
 	if app.bus != nil {
@@ -594,6 +597,14 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 
+	if IsLastTabKey(msg) {
+		if a.lastTabIdx >= 0 && a.lastTabIdx < a.registry.Count() {
+			a.exitTunnelMode()
+			return a.switchToIndex(a.lastTabIdx)
+		}
+		return nil
+	}
+
 	// Só abre a Ajuda com '?' se o módulo ativo não estiver digitando em um input textual.
 	if IsHelpKey(msg) && !capturing {
 		a.modal = modalHelp
@@ -793,9 +804,13 @@ func (a *App) executePaletteSelection(entries []paletteEntry) tea.Cmd {
 // do Cofre Clínico e dispara os hooks ergonômicos OnBlur (aba anterior) e
 // OnFocus (nova aba) preservando o estado em memória de ambas (RF-CORE-01, RF-PSI-03).
 func (a *App) switchToIndex(idx int) tea.Cmd {
+	prevIdx := a.registry.ActiveIndex()
 	prev, next, changed := a.registry.SwitchToIndex(idx)
 	if !changed {
 		return nil
+	}
+	if prevIdx >= 0 {
+		a.lastTabIdx = prevIdx
 	}
 	a.refreshVaultStatus()
 	var cmds []tea.Cmd
@@ -1000,7 +1015,7 @@ func (a *App) renderWorkspaceBase() string {
 	}
 	if len(hints) == 0 {
 		hints = []contracts.KeyHint{
-			{Key: "Alt+1..7", Desc: "Modulos"},
+			{Key: "Alt+1..7/0", Desc: "Abas/Voltar"},
 			{Key: "Ctrl+Space", Desc: "Captura"},
 			{Key: "Ctrl+K", Desc: "Busca"},
 			{Key: "?", Desc: "Ajuda"},
@@ -1037,18 +1052,29 @@ func (a *App) renderWorkspaceBase() string {
 		return fitExactHeight(header, a.width, 1)
 	}
 
-	effectiveHints := hints
+	effectiveHints := make([]contracts.KeyHint, 0, len(hints)+2)
 	if a.statusText != "" {
 		tag := "INFO"
 		if a.statusIsErr {
 			tag = "ERRO"
 		}
-		effectiveHints = make([]contracts.KeyHint, 0, len(hints)+1)
 		effectiveHints = append(effectiveHints, contracts.KeyHint{
 			Key:  tag,
 			Desc: a.statusText,
 		})
-		effectiveHints = append(effectiveHints, hints...)
+	}
+	hasGlobalTabHint := false
+	for _, h := range hints {
+		if strings.Contains(h.Key, "Alt+1") {
+			hasGlobalTabHint = true
+		}
+		effectiveHints = append(effectiveHints, h)
+	}
+	if a.statusText == "" && !hasGlobalTabHint {
+		effectiveHints = append(effectiveHints, contracts.KeyHint{
+			Key:  "Alt+1..7/0",
+			Desc: "Abas/Voltar",
+		})
 	}
 
 	footer := components.RenderFooter(a.styles, effectiveHints, a.width)
@@ -1230,6 +1256,7 @@ func (a *App) renderHelpBody(contentWidth int) string {
 		"ATALHOS GLOBAIS:",
 		"  Alt+1..Alt+7   Alternar entre modulos (sem perder estado)",
 		"  F9 / F10       Aba anterior / Proxima aba (TTY Linux)",
+		"  Alt+0 / F12    Voltar para a ultima aba visitada",
 		"  Ctrl+Space     Captura Rapida TDAH (Brain Dump)",
 		"  Ctrl+K         Paleta de Comandos & Busca Global",
 		"  F11 / Ctrl+F   Alternar Modo Tunel (Foco Unico)",

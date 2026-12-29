@@ -20,6 +20,7 @@ O `core.Registry` registra as 7 abas em ordem canônica. Toda troca chama `prev.
 | `Alt+6` | `Esc` seguido de `6` | `coding` | `PROGRAMACAO` | `internal/modules/coding` |
 | `Alt+7` | `Esc` seguido de `7` | `tdah` | `ORGANIZACAO & TDAH` | `internal/modules/tdah` |
 | `F9` / `F10` | — | — | Aba anterior / próxima (circular) | `internal/core/app.go` |
+| `Alt+0` / `F12` | `Esc` seguido de `0` | — | Voltar para a última aba visitada | `internal/core/app.go` |
 | `Ctrl+C` / `Ctrl+Q` | — | — | Encerrar aplicação (`tea.Quit`, `vault.Lock()`, `store.Close()`) | `cmd/workspace/main.go` |
 
 ### 1.2 Overlays Globais

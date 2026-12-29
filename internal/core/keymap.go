@@ -17,6 +17,8 @@ const (
 	ActionPrevTab
 	// ActionNextTab navega para a próxima aba com wrap-around (F10, RNF-01).
 	ActionNextTab
+	// ActionLastTab retorna à última aba visitada (Alt+0 ou F12, RF-CORE-01, RNF-01).
+	ActionLastTab
 	// ActionQuickCapture abre o modal flutuante de Captura Rápida TDAH (Ctrl+Space, RF-TDAH-01).
 	ActionQuickCapture
 	// ActionPalette abre a Paleta de Comandos e Busca Global (Ctrl+K, RF-CORE-02).
@@ -39,6 +41,10 @@ const (
 	KeyPrevTab = "f9"
 	// KeyNextTab representa F10 para avançar uma aba em TTYs onde Alt+número seja interceptado.
 	KeyNextTab = "f10"
+	// KeyLastTabAlt0 representa Alt+0 (ou Esc+0) para retornar à última aba visitada (RF-CORE-01).
+	KeyLastTabAlt0 = "alt+0"
+	// KeyLastTabF12 representa F12 como fallback em TTYs para retornar à última aba visitada (RF-CORE-01, RNF-01).
+	KeyLastTabF12 = "f12"
 	// KeyQuickCaptureAt representa "ctrl+@", sequência ASCII NUL emitida por Ctrl+Space na maioria dos terminais/TTYs.
 	KeyQuickCaptureAt = "ctrl+@"
 	// KeyQuickCaptureSpace representa "ctrl+space" emitido por terminais modernos com protocolo estendido.
@@ -125,6 +131,18 @@ func IsNextTabKey(msg tea.KeyMsg) bool {
 	return msg.Type == tea.KeyF10 || msg.String() == KeyNextTab
 }
 
+// IsLastTabKey informa se msg solicita retorno à última aba visitada
+// (Alt+0, Esc+0 ou F12, RF-CORE-01, RNF-01, RNF-03).
+func IsLastTabKey(msg tea.KeyMsg) bool {
+	if msg.Type == tea.KeyF12 || msg.String() == KeyLastTabF12 {
+		return true
+	}
+	if msg.Alt && msg.Type == tea.KeyRunes && len(msg.Runes) == 1 && msg.Runes[0] == '0' {
+		return true
+	}
+	return msg.String() == KeyLastTabAlt0
+}
+
 // IsQuitKey informa se msg solicita encerramento da aplicação (Ctrl+C ou Ctrl+Q).
 func IsQuitKey(msg tea.KeyMsg) bool {
 	if msg.Type == tea.KeyCtrlC || msg.Type == tea.KeyCtrlQ {
@@ -158,6 +176,9 @@ func ClassifyGlobalKey(msg tea.KeyMsg) (GlobalAction, int) {
 	}
 	if IsNextTabKey(msg) {
 		return ActionNextTab, -1
+	}
+	if IsLastTabKey(msg) {
+		return ActionLastTab, -1
 	}
 	if IsQuickCaptureKey(msg) {
 		return ActionQuickCapture, -1
